@@ -44,7 +44,8 @@ class Session:
         self.rx = Decoder()
         self.pose = Posture()
         self.queue = deque()
-        self.seq = self.echo = 0
+        self.acks = deque()
+        self.seq = 0
         self.previous = self.pending = self.info = self.desc = None
         self.hello = self.created = self.connected = self.ended = False
         self.legacy = self.interactive = False
@@ -90,6 +91,7 @@ class Session:
             self.ended = True
             self.created = self.connected = False
             self.queue.clear()
+            self.acks.clear()
             self.rx = Decoder()
             self.pose = Posture()
             self.pending = self.info = self.desc = self.lock = self.published = None
@@ -108,11 +110,21 @@ class Session:
     def wakeup(self):
         # D c294..c2a0 clears both ready bytes, cache and sleep marker.
         # A wake notification alone is neither a display event nor an unlock.
-        self.pose = Posture()
-        self.published = None
+        self.reset_pose()
         self.monitor.asleep = False
 
+    def reset_pose(self):
+        self.pose = Posture()
+        self.published = None
+
     def observation(self, line, axes):
+        if line is None:
+            # A gap invalidates the batch, not the ordering of this sensor.
+            last = self.pose.last
+            self.reset_pose()
+            self.pose.last = last
+            self._sync()
+            return None
         self.pose.observation(line, axes)
         return self.decide()
 
@@ -137,7 +149,7 @@ class Session:
 
     def screen(self, on):
         if self.require_pose and not on:
-            self.wakeup()
+            self.reset_pose()
         self.interactive = bool(on)
         if self.connected:
             self.queue.append(status(11, self.interactive))
@@ -145,7 +157,7 @@ class Session:
 
     def hall(self, mask):
         if self.require_pose and mask & 1:
-            self.wakeup()
+            self.reset_pose()
         self.closed = bool(mask & 1)
         if self.connected:
             self.queue.append(status(10, self.closed))
@@ -173,8 +185,7 @@ class Session:
             if body.startswith(b'\x3a\xff'):
                 continue
             if flags & 16:
-                self.echo = peer
-                self.queue.appendleft(ACK)
+                self.acks.append(peer)
             if peer == self.previous:
                 continue
             self.previous = peer
@@ -296,11 +307,14 @@ class Session:
             # D b150 blocks the sole writer. Incoming ACK requests can
             # preempt queued work, never the current transaction.
             return False
-        if not self.queue:
+        if self.acks:
+            body, echo = ACK, self.acks.popleft()
+        elif self.queue:
+            body, echo = self.queue.popleft(), 0
+        else:
             return False
-        body = self.queue.popleft()
         self.monitor.before(body, now_ms())
-        packet = outgoing(body, self.seq, self.echo)
+        packet = outgoing(body, self.seq, echo)
         write(packet)
         if packet[6] & 16:
             self.pending = self.seq, packet, now_ms()+23, 0

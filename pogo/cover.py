@@ -3,6 +3,7 @@
 from pathlib import Path
 import re
 import os
+import select
 import subprocess
 import time
 
@@ -42,8 +43,9 @@ def lock(call=login, pause=time.sleep):
     return 'LOCK_UNCONFIRMED'
 
 
-def observe(path):
-    count, _, _, _, value, _, _ = map(int, path.read_text().split())
+def observe(watch):
+    watch.seek(0)
+    count, _, _, _, value, _, _ = map(int, watch.read().split())
     if count < 1 or not 0 <= value < 2**32:
         raise ValueError('invalid Hall observation')
     return bool(value & 1)
@@ -68,14 +70,17 @@ def run():
             if path is None:
                 path, = (p.parent/'observation' for p in Path('/sys/bus/iio/devices').glob('iio:device*/name')
                          if p.read_text().strip() == 'ylp-qsh-hall')
-            previous = transition(previous, observe(path))
+            with path.open() as watch:
+                poll = select.poll()
+                poll.register(watch, select.POLLPRI)
+                while True:
+                    previous = transition(previous, observe(watch))
+                    poll.poll()
         except (OSError, ValueError) as exc:
             if path is not None:
                 log('HALL_UNAVAILABLE', type(exc).__name__)
             path = None
             time.sleep(1)
-        else:
-            time.sleep(.1)
 
 
 if __name__ == '__main__':

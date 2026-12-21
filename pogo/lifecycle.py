@@ -128,7 +128,7 @@ class Monitor:
             self.irq_requested = self.asleep = True
             self.activity = False
             self.notify('message_enable_int', 'ON')
-        elif self.off and body and body[0] != 58 and body[1] != 11:
+        elif self.off and body and body != ACK and body[0] != 58 and body[1] != 11:
             # D b438..b47c tests the two bytes separately.
             self.activity = True
             self.asleep = False

@@ -3,7 +3,7 @@
 This collection has no single repository-wide license. Keep the original
 notices, copyright lines and SPDX identifiers with each file.
 
-* **board/** — Ten DTS/DTSI files specify BSD-3-Clause.
+* **board/** — Twelve DTS/DTSI files specify BSD-3-Clause.
   `honor-ylp-w00-reserved.dtsi` has no standalone SPDX declaration.
   It is included as Linux board source under the kernel's default
   GPL-2.0-only terms. No separate BSD grant is asserted for that file.
@@ -16,11 +16,13 @@ notices, copyright lines and SPDX identifiers with each file.
   authors and trailers for third-party contributions. Those reviews and
   sign-offs apply to the original changes only.
 * **pogo/** — GPL-2.0-only as marked in the Python sources.
-* **tools/** — The build and preparation scripts specify GPL-2.0-only.
-  The diagnostic helper has no separate license declaration in its source.
-* **nixos/**, **shell.nix** and project documentation — The source project
-  supplied no separate license for these files. No additional license is
-  asserted here. Nixpkgs packages retain their own terms.
+* **tools/** — The preparation, build, DT check and test scripts specify
+  GPL-2.0-only. The diagnostic helper has no separate license declaration.
+* **nixos/** — The Python helpers and tests are GPL-2.0-only as marked.
+  The Nix files and shell snippets carry no separate license declaration.
+  Nixpkgs packages retain their own terms.
+* **shell.nix** and project documentation — The source project supplied no
+  separate license for these files. No additional license is asserted here.
 
 Local reference texts are available for [GPL-2.0](LICENSES/GPL-2.0),
 [BSD-2-Clause](LICENSES/BSD-2-Clause), [BSD-3-Clause](LICENSES/BSD-3-Clause)

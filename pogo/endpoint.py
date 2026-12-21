@@ -77,7 +77,7 @@ class Endpoint:
                 pass
         if s.pending:
             timeout = min(timeout, max(0, s.pending[2]-self.clock()))
-        if s.queue and not s.pending:
+        if (s.acks or s.queue) and not s.pending:
             timeout = 0
         events = self.poll.poll(timeout)
         s.monitor.advance(self.clock(), defer_beat=True)

@@ -206,7 +206,8 @@ with patch.object(Path, 'is_dir', return_value=True), patch.object(auto.subproce
     auto.load_modules('/insmod')
     load.assert_not_called()
 with patch.object(auto, 'sensor'), patch.object(auto, 'read_counts', side_effect=[idle, EOFError]), \
-        patch.object(auto.time, 'sleep'), patch.object(Path, 'write_text') as write:
+        patch.object(Path, 'open'), patch.object(auto.select, 'poll'), \
+        patch.object(Path, 'write_text') as write:
     try:
         auto.run(resume=True)
     except EOFError:

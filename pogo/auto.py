@@ -4,6 +4,7 @@ from contextlib import ExitStack
 from pathlib import Path
 import errno
 import os
+import select
 import subprocess
 import sys
 import time
@@ -34,9 +35,16 @@ def display():
             and int((panel/'bl_power').read_text()) == 0)
 
 
-def read_counts():
-    c = {k: int(v) for k, v in (pair.split('=') for pair in
-                                 (PORT/'counts').read_text().split())}
+def snapshot(path, watch):
+    if watch is None:
+        return path.read_text()
+    watch.seek(0)
+    return watch.read()
+
+
+def read_counts(watch=None):
+    text = snapshot(PORT/'counts', watch)
+    c = {k: int(v) for k, v in (pair.split('=') for pair in text.split())}
     if c['fault'] or c['level'] not in (0, 1):
         raise OSError('relay fault')
     return c
@@ -71,11 +79,20 @@ def stable(c):
     return pending(after) and not after.get('late') and after['edges'] == c['edges']
 
 
-def mask(path):
-    count, _, _, _, value, _, _ = map(int, path.read_text().split())
+def mask(path, watch=None):
+    count, _, _, _, value, _, _ = map(int, snapshot(path, watch).split())
     if count < 1 or not 0 <= value < 2**32:
         raise ValueError('invalid hall observation')
     return value
+
+
+def read_accel(path):
+    try:
+        return path.read_text()
+    except OSError as exc:
+        if exc.errno != errno.ENODATA:
+            raise
+        return None
 
 
 class Inputs:
@@ -120,7 +137,7 @@ class Inputs:
                 s.hall(hall)
                 self.cover = hall & 1
             if on and not self.cover:
-                s.observation(self.accel.read_text(), (1, 2, 3))
+                s.observation(read_accel(self.accel), (1, 2, 3))
         return True
 
 
@@ -186,6 +203,35 @@ def attachment(inputs, relay, uhid):
         controller.close()
 
 
+def wait_request(hall):
+    # Read the same file we poll. An edge during debounce stays pending
+    # because the independent stability check opens its own descriptor.
+    with (PORT/'counts').open() as counts:
+        poll = select.poll()
+        poll.register(counts, select.POLLPRI)
+        while True:
+            c = read_counts(counts)
+            if not pending(c):
+                poll.poll()
+                continue
+            if not stable(c):
+                continue
+            if not (c.get('oem') and mask(hall) & 1):
+                return c
+            if c['startup']:
+                # No new probe or open UART while the cover stays closed.
+                print('YLP_POGO DEFER', flush=True)
+                with hall.open() as cover:
+                    poll.register(cover, select.POLLPRI)
+                    if mask(hall, cover) & 1:
+                        poll.poll()
+                    poll.unregister(cover)
+                # Repeat both the relay debounce and final Hall check.
+                continue
+            confirm_event('cancel')
+            print('YLP_POGO CANCEL', flush=True)
+
+
 def run(resume=False):
     hall, accel = sensor('hall'), sensor('accel')
     if resume:
@@ -194,28 +240,9 @@ def run(resume=False):
         raise OSError('short ready')
     print('YLP_POGO READY', flush=True)
     while True:
-        c = read_counts()
-        if not stable(c):
-            time.sleep(.02)
-            continue
-        cover = mask(hall)
-        if c.get('oem') and cover & 1:
-            if c['startup']:
-                # Keep the already-budgeted software probe. No open file,
-                # rail change or new request while the cover stays closed.
-                print('YLP_POGO DEFER', flush=True)
-                while mask(hall) & 1:
-                    time.sleep(.02)
-                # Re-read the relay and repeat its normal debounce and
-                # final Hall check. Never connect using the old snapshot.
-                continue
-            # An IRQ arriving under a closed cover is not a software probe.
-            if (PORT/'confirm').write_text('cancel\n') != 7:
-                raise OSError('short cancel')
-            print('YLP_POGO CANCEL', flush=True)
-            continue
+        c = wait_request(hall)
         if display():
-            accel.read_text()
+            read_accel(accel)
         with ExitStack() as stack:
             def acquire(path):
                 fd = os.open(path, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
