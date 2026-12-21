@@ -22,10 +22,10 @@ index 6ec8a4c5e..fa8516e8d 100644
  
  	/*
 diff --git a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c b/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c
-index 679a7d35d..4e4f44f1f 100644
+index 042b31b997b7c4b952fd7c8975cd70d4e8174190..56cded123491b8d99b8fe4f247882766fa028180 100644
 --- a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c
 +++ b/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c
-@@ -6,12 +6,14 @@
+@@ -6,6 +6,7 @@
  
  #include <linux/bitfield.h>
  #include <linux/clk.h>
@@ -33,16 +33,17 @@ index 679a7d35d..4e4f44f1f 100644
  #include <linux/gpio/driver.h>
  #include <linux/module.h>
  #include <linux/of.h>
- #include <linux/platform_device.h>
+@@ -13,6 +14,7 @@
+ #include <linux/property.h>
  #include <linux/seq_file.h>
  #include <linux/cleanup.h>
 +#include <linux/ylp_sleep.h>
  
  #include <linux/pinctrl/pinconf-generic.h>
  #include <linux/pinctrl/pinconf.h>
-@@ -37,6 +39,10 @@ struct lpi_pinctrl {
- 	struct mutex lock;
- 	DECLARE_BITMAP(ever_gpio, MAX_NR_GPIO);
+@@ -40,6 +42,10 @@ struct lpi_pinctrl {
+ 	/* Pins in gpio-reserved-ranges, possibly protected by the firmware */
+ 	DECLARE_BITMAP(reserved, MAX_NR_GPIO);
  	const struct lpi_pinctrl_variant_data *data;
 +	struct clk_bulk_data *clks;
 +	int num_clks;
@@ -51,7 +52,7 @@ index 679a7d35d..4e4f44f1f 100644
  };
  
  static void __iomem *lpi_gpio_reg(struct lpi_pinctrl *state,
-@@ -535,13 +541,35 @@ int lpi_pinctrl_probe(struct platform_device *pdev)
+@@ -593,13 +599,35 @@ int lpi_pinctrl_probe(struct platform_device *pdev)
  					     "Slew resource not provided\n");
  	}
  
@@ -93,7 +94,7 @@ index 679a7d35d..4e4f44f1f 100644
  
  	pm_runtime_set_autosuspend_delay(dev, 100);
  	pm_runtime_use_autosuspend(dev);
-@@ -591,6 +619,84 @@ int lpi_pinctrl_probe(struct platform_device *pdev)
+@@ -649,6 +677,84 @@ int lpi_pinctrl_probe(struct platform_device *pdev)
  }
  EXPORT_SYMBOL_GPL(lpi_pinctrl_probe);
  

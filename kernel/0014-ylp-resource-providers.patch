@@ -3721,10 +3721,18 @@ index 39441a25af9ba91e92210d8bd031510ac2dcf377..8e67391bd2aeda4b47138852eafbaf18
  
  #endif /* __RPM_INTERNAL_H__ */
 diff --git a/drivers/soc/qcom/rpmh-rsc.c b/drivers/soc/qcom/rpmh-rsc.c
-index f7d9a3e0e16b766afa78bf38bc0be4f6400e3deb..76f831ee6efecf35db9f3a54dcd015e05783b85c 100644
+index 02b74c510c3fd2950965420bf7460087e1a2fbc2..72ad7733e559d36c09ac0f98aa2943df7e030ab1 100644
 --- a/drivers/soc/qcom/rpmh-rsc.c
 +++ b/drivers/soc/qcom/rpmh-rsc.c
-@@ -206,12 +206,6 @@ tcs_cmd_addr(const struct rsc_drv *drv, int reg, int tcs_id, int cmd_id)
+@@ -6,6 +6,7 @@
+ 
+ #define pr_fmt(fmt) "%s " fmt, KBUILD_MODNAME
+ 
++#include <linux/ylp_sleep.h>
+ #include <linux/atomic.h>
+ #include <linux/bitfield.h>
+ #include <linux/cpu_pm.h>
+@@ -205,12 +206,6 @@ tcs_cmd_addr(const struct rsc_drv *drv, int reg, int tcs_id, int cmd_id)
  	return tcs_reg_addr(drv, reg, tcs_id) + drv->regs[RSC_DRV_CMD_OFFSET] * cmd_id;
  }
  
@@ -3737,7 +3745,7 @@ index f7d9a3e0e16b766afa78bf38bc0be4f6400e3deb..76f831ee6efecf35db9f3a54dcd015e0
  static u32 read_tcs_reg(const struct rsc_drv *drv, int reg, int tcs_id)
  {
  	return readl_relaxed(tcs_reg_addr(drv, reg, tcs_id));
-@@ -229,7 +223,7 @@ static void write_tcs_reg(const struct rsc_drv *drv, int reg, int tcs_id,
+@@ -228,7 +223,7 @@ static void write_tcs_reg(const struct rsc_drv *drv, int reg, int tcs_id,
  	writel_relaxed(data, tcs_reg_addr(drv, reg, tcs_id));
  }
  
@@ -3746,7 +3754,7 @@ index f7d9a3e0e16b766afa78bf38bc0be4f6400e3deb..76f831ee6efecf35db9f3a54dcd015e0
  			       u32 data)
  {
  	int i;
-@@ -242,11 +236,12 @@ static void write_tcs_reg_sync(const struct rsc_drv *drv, int reg, int tcs_id,
+@@ -241,11 +236,12 @@ static void write_tcs_reg_sync(const struct rsc_drv *drv, int reg, int tcs_id,
  	 */
  	for (i = 0; i < USEC_PER_SEC; i++) {
  		if (readl(tcs_reg_addr(drv, reg, tcs_id)) == data)
@@ -3760,7 +3768,7 @@ index f7d9a3e0e16b766afa78bf38bc0be4f6400e3deb..76f831ee6efecf35db9f3a54dcd015e0
  }
  
  /**
-@@ -260,20 +255,27 @@ static void write_tcs_reg_sync(const struct rsc_drv *drv, int reg, int tcs_id,
+@@ -259,20 +255,27 @@ static void write_tcs_reg_sync(const struct rsc_drv *drv, int reg, int tcs_id,
   * The caller must ensure that no other RPMH actions are happening when this
   * function is called, since otherwise the device may immediately become
   * used again even before this function exits.
@@ -3793,7 +3801,7 @@ index f7d9a3e0e16b766afa78bf38bc0be4f6400e3deb..76f831ee6efecf35db9f3a54dcd015e0
  }
  
  /**
-@@ -283,11 +285,18 @@ static void tcs_invalidate(struct rsc_drv *drv, int type)
+@@ -282,11 +285,18 @@ static void tcs_invalidate(struct rsc_drv *drv, int type)
   * The caller must ensure that no other RPMH actions are happening when this
   * function is called, since otherwise the device may immediately become
   * used again even before this function exits.
@@ -3815,7 +3823,7 @@ index f7d9a3e0e16b766afa78bf38bc0be4f6400e3deb..76f831ee6efecf35db9f3a54dcd015e0
  }
  
  /**
-@@ -334,35 +343,19 @@ static struct tcs_group *get_tcs_for_msg(struct rsc_drv *drv,
+@@ -333,35 +343,19 @@ static struct tcs_group *get_tcs_for_msg(struct rsc_drv *drv,
  	return tcs;
  }
  
@@ -3861,7 +3869,7 @@ index f7d9a3e0e16b766afa78bf38bc0be4f6400e3deb..76f831ee6efecf35db9f3a54dcd015e0
  }
  
  /**
-@@ -382,7 +375,7 @@ static const struct tcs_request *get_req_from_tcs(struct rsc_drv *drv,
+@@ -381,7 +375,7 @@ static const struct tcs_request *get_req_from_tcs(struct rsc_drv *drv,
   * Note that the AP is only in charge of triggering active-only transfers.
   * The AP never triggers sleep/wake values using this function.
   */
@@ -3870,7 +3878,7 @@ index f7d9a3e0e16b766afa78bf38bc0be4f6400e3deb..76f831ee6efecf35db9f3a54dcd015e0
  {
  	u32 enable;
  	u32 reg = drv->regs[RSC_DRV_CONTROL];
-@@ -394,17 +387,22 @@ static void __tcs_set_trigger(struct rsc_drv *drv, int tcs_id, bool trigger)
+@@ -393,17 +387,22 @@ static void __tcs_set_trigger(struct rsc_drv *drv, int tcs_id, bool trigger)
  	 */
  	enable = read_tcs_reg(drv, reg, tcs_id);
  	enable &= ~TCS_AMC_MODE_TRIGGER;
@@ -3896,7 +3904,7 @@ index f7d9a3e0e16b766afa78bf38bc0be4f6400e3deb..76f831ee6efecf35db9f3a54dcd015e0
  }
  
  /**
-@@ -442,46 +440,54 @@ static void enable_tcs_irq(struct rsc_drv *drv, int tcs_id, bool enable)
+@@ -441,46 +440,54 @@ static void enable_tcs_irq(struct rsc_drv *drv, int tcs_id, bool enable)
  static irqreturn_t tcs_tx_done(int irq, void *p)
  {
  	struct rsc_drv *drv = p;
@@ -3976,7 +3984,7 @@ index f7d9a3e0e16b766afa78bf38bc0be4f6400e3deb..76f831ee6efecf35db9f3a54dcd015e0
  	}
  
  	return IRQ_HANDLED;
-@@ -497,7 +503,7 @@ static irqreturn_t tcs_tx_done(int irq, void *p)
+@@ -496,7 +503,7 @@ static irqreturn_t tcs_tx_done(int irq, void *p)
   *
   * This is used for all types of transfers (active, sleep, and wake).
   */
@@ -3985,7 +3993,7 @@ index f7d9a3e0e16b766afa78bf38bc0be4f6400e3deb..76f831ee6efecf35db9f3a54dcd015e0
  			       const struct tcs_request *msg)
  {
  	u32 msgid;
-@@ -534,7 +540,7 @@ static void __tcs_buffer_write(struct rsc_drv *drv, int tcs_id, int cmd_id,
+@@ -535,7 +542,7 @@ static void __tcs_buffer_write(struct rsc_drv *drv, int tcs_id, int cmd_id,
  	}
  
  	cmd_enable |= read_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], tcs_id);
@@ -3994,7 +4002,7 @@ index f7d9a3e0e16b766afa78bf38bc0be4f6400e3deb..76f831ee6efecf35db9f3a54dcd015e0
  }
  
  /**
-@@ -554,24 +560,21 @@ static void __tcs_buffer_write(struct rsc_drv *drv, int tcs_id, int cmd_id,
+@@ -555,24 +562,21 @@ static void __tcs_buffer_write(struct rsc_drv *drv, int tcs_id, int cmd_id,
   *
   * Return: 0 if nothing in flight or -EBUSY if we should try again later.
   *         The caller must re-enable interrupts between tries since that's
@@ -4026,7 +4034,7 @@ index f7d9a3e0e16b766afa78bf38bc0be4f6400e3deb..76f831ee6efecf35db9f3a54dcd015e0
  					return -EBUSY;
  			}
  		}
-@@ -637,13 +640,13 @@ static int claim_tcs_for_req(struct rsc_drv *drv, struct tcs_group *tcs,
+@@ -638,13 +642,13 @@ static int claim_tcs_for_req(struct rsc_drv *drv, struct tcs_group *tcs,
   * rpmh_rsc_send_data() - Write / trigger active-only message.
   * @drv: The controller.
   * @msg: The data to be sent.
@@ -4042,7 +4050,7 @@ index f7d9a3e0e16b766afa78bf38bc0be4f6400e3deb..76f831ee6efecf35db9f3a54dcd015e0
   * - This function will not wait for the commands to be finished, only for
   *   data to be programmed into the RPMh. See rpmh_tx_done() which will
   *   be called when the transfer is fully complete.
-@@ -655,23 +658,51 @@ static int claim_tcs_for_req(struct rsc_drv *drv, struct tcs_group *tcs,
+@@ -656,23 +660,51 @@ static int claim_tcs_for_req(struct rsc_drv *drv, struct tcs_group *tcs,
   *
   * Return: 0 on success, -EINVAL on error.
   */
@@ -4100,7 +4108,7 @@ index f7d9a3e0e16b766afa78bf38bc0be4f6400e3deb..76f831ee6efecf35db9f3a54dcd015e0
  
  	tcs->req[tcs_id - tcs->offset] = msg;
  	set_bit(tcs_id, drv->tcs_in_use);
-@@ -681,7 +712,12 @@ int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg)
+@@ -682,7 +714,12 @@ int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg)
  		 * repurposed TCS to avoid triggering them. tcs->slots will be
  		 * cleaned from rpmh_flush() by invoking rpmh_rsc_invalidate()
  		 */
@@ -4114,7 +4122,7 @@ index f7d9a3e0e16b766afa78bf38bc0be4f6400e3deb..76f831ee6efecf35db9f3a54dcd015e0
  		enable_tcs_irq(drv, tcs_id, true);
  	}
  	spin_unlock_irq(&drv->lock);
-@@ -694,10 +730,20 @@ int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg)
+@@ -695,10 +732,20 @@ int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg)
  	 * - The interrupt can't go off until we trigger w/ the last line
  	 *   of __tcs_set_trigger() below.
  	 */
@@ -4138,7 +4146,7 @@ index f7d9a3e0e16b766afa78bf38bc0be4f6400e3deb..76f831ee6efecf35db9f3a54dcd015e0
  }
  
  /**
-@@ -765,7 +811,7 @@ int rpmh_rsc_write_ctrl_data(struct rsc_drv *drv, const struct tcs_request *msg)
+@@ -766,7 +813,7 @@ int rpmh_rsc_write_ctrl_data(struct rsc_drv *drv, const struct tcs_request *msg)
  	/* find the TCS id and the command in the TCS to write to */
  	ret = find_slots(tcs, msg, &tcs_id, &cmd_id);
  	if (!ret)
@@ -4147,16 +4155,42 @@ index f7d9a3e0e16b766afa78bf38bc0be4f6400e3deb..76f831ee6efecf35db9f3a54dcd015e0
  
  	return ret;
  }
-@@ -953,7 +999,7 @@ static int rpmh_rsc_pd_callback(struct notifier_block *nfb,
+@@ -953,10 +1000,30 @@ static int rpmh_rsc_pd_callback(struct notifier_block *nfb,
+ {
  	struct rsc_drv *drv = container_of(nfb, struct rsc_drv, genpd_nb);
  
- 	if (action == GENPD_NOTIFY_PRE_OFF) {
--		bool guard = drv->id == 2 && ylp_sleep_active();
+-	/* We don't need to lock as genpd on/off are serialized */
+-	if ((action == GENPD_NOTIFY_PRE_OFF) &&
+-	    (rpmh_rsc_ctrlr_is_busy(drv) || rpmh_flush(&drv->client)))
+-		return NOTIFY_BAD;
++	if (action == GENPD_NOTIFY_PRE_OFF) {
 +		bool guard = drv->id == 2;
- 		int ret;
++		int ret;
++
++		/* Serialize the idle test and cache flush with active transfers. */
++		if (guard && !spin_trylock(&drv->lock)) {
++			ylp_sleep_count(YLP_BUSY);
++			return NOTIFY_BAD;
++		}
++		if (rpmh_rsc_ctrlr_is_busy(drv)) {
++			if (guard)
++				spin_unlock(&drv->lock);
++			if (drv->id == 2)
++				ylp_sleep_count(YLP_BUSY);
++			return NOTIFY_BAD;
++		}
++		ret = rpmh_flush(&drv->client);
++		if (guard)
++			spin_unlock(&drv->lock);
++		if (drv->id == 2)
++			ylp_sleep_count(ret ? YLP_FLUSH_FAIL : YLP_FLUSH_OK);
++		if (ret)
++			return NOTIFY_BAD;
++	}
  
- 		/* Serialize the idle test and cache flush with active transfers. */
-@@ -1131,6 +1177,13 @@ static int rpmh_rsc_probe(struct platform_device *pdev)
+ 	return NOTIFY_OK;
+ }
+@@ -1112,6 +1179,13 @@ static int rpmh_rsc_probe(struct platform_device *pdev)
  	init_waitqueue_head(&drv->tcs_wait);
  	bitmap_zero(drv->tcs_in_use, MAX_TCS_NR);
  
@@ -4170,7 +4204,18 @@ index f7d9a3e0e16b766afa78bf38bc0be4f6400e3deb..76f831ee6efecf35db9f3a54dcd015e0
  	irq = platform_get_irq(pdev, drv->id);
  	if (irq < 0)
  		return irq;
-@@ -1176,12 +1229,7 @@ static int rpmh_rsc_probe(struct platform_device *pdev)
+@@ -1130,6 +1204,10 @@ static int rpmh_rsc_probe(struct platform_device *pdev)
+ 	solver_config = readl_relaxed(drv->base + drv->regs[DRV_SOLVER_CONFIG]);
+ 	solver_config &= DRV_HW_SOLVER_MASK << DRV_HW_SOLVER_SHIFT;
+ 	solver_config = solver_config >> DRV_HW_SOLVER_SHIFT;
++	if (IS_ENABLED(CONFIG_YLP_SLEEP_TRACE) && drv->id == 2 &&
++	    of_machine_is_compatible("honor,ylp-w00"))
++		dev_info(&pdev->dev, "YLP DRV2 autonomous=%u domain=%d\n",
++			 solver_config, !!pdev->dev.pm_domain);
+ 	if (!solver_config) {
+ 		if (pdev->dev.pm_domain) {
+ 			ret = rpmh_rsc_pd_attach(drv, &pdev->dev);
+@@ -1153,12 +1231,7 @@ static int rpmh_rsc_probe(struct platform_device *pdev)
  	writel_relaxed(drv->tcs[ACTIVE_TCS].mask,
  		       drv->tcs_base + drv->regs[RSC_DRV_IRQ_ENABLE]);
  

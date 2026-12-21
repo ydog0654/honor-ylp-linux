@@ -50,6 +50,23 @@ Their intended callers provide the matching device nodes and services.
 | [Capture](../nixos/readiness/mic-ready.sh) | Trigger on the capture PCM device, including coldplug. Wait for the corresponding ALSA status file. Missing capture hardware fails the check. Speaker preflight is a separate step. |
 | [USB](../nixos/readiness/usb-ready.sh) | Run after NCM reconciliation. Use telemetry and UDC state to decide whether to publish a one-time handoff marker. A configured host does not require extra cable property queries. |
 
+After a successful service stop and removal of the QSH module, the
+integrator can call `reuse_ready(root, secure)` before reattaching to
+a resident FastRPC channel. The caller supplies the sysfs root and a
+callback that checks the secure device. A failed stop must not arm reuse.
+The helper checks the running ADSP, channel identity and bound compute
+bank without loading a second module or waiting for a new bind event.
+
+[The optional light module](../nixos/readiness/light.nix) selects the QSH
+illuminance channel for iio-sensor-proxy. Its udev rule avoids starting
+another FastRPC sensor client. Import it only with the corresponding QSH
+integration. The public example leaves it disabled.
+
+[The closure comparison tool](../tools/compare-closures.py) reports system
+and application changes separately using `nix store diff-closures`. Pass
+four built store paths in order, old system, new system, old applications
+and new applications. It leaves generation selection to the caller.
+
 The host tests substitute disposable files and callbacks. Use
 [the test runner](../tools/test.sh) for offline checks. The helpers
 themselves expect a specific system and some write runtime state.

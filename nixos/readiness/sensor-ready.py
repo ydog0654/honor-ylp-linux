@@ -27,6 +27,22 @@ def active_channel(root):
     return channels[0] if len(channels) == 1 else None
 
 
+def reuse_ready(root, secure):
+    """A loaded channel has no new bind event. Recheck its actual suppliers."""
+    channel = active_channel(root)
+    if channel is None or not (root/'sys/module/fastrpc').is_dir():
+        raise RuntimeError('no resident ADSP channel')
+    original = channel.stat()
+    driver = root/'sys/bus/platform/drivers/qcom,fastrpc-cb'
+    nodes = root/'sys/firmware/devicetree/base'
+    banks = [p for p in channel.iterdir() if (p/'driver').is_symlink()
+             and (p/'driver').resolve() == driver
+             and (p/'of_node').resolve() in {nodes/name[1:] for name in BANKS}]
+    if not banks or not secure() or active_channel(root) != channel or not os.path.samestat(original, channel.stat()):
+        raise RuntimeError('resident FastRPC suppliers unavailable')
+    print('YLP FastRPC resident secure channel bound', len(banks), flush=True)
+
+
 def wait_ready(root, event, insert, secure):
     # A remoteproc state change need not emit a uevent.
     timeout = 0.05

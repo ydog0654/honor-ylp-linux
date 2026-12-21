@@ -2,10 +2,25 @@
 
 [Overview](../README.md) · [Build scope](build.md) · [Integration](integration.md) · [Patch guide](sources.md)
 
+## Linux 7.4 · 2026-12-22
+
+The integrated tablet used [the Linux port revision](sources.md), a composed
+DTB, private firmware and an existing desktop. The public base DTB leaves
+several devices disabled. These measurements apply only to the integrated
+system on one YLP-W00 VB.
+
+| Area | Observation | Limit |
+| --- | --- | --- |
+| Sensors | A clean service stop removed the four IIO devices. Restart reused the resident FastRPC channel and restored all four. Acceleration, angular velocity and ambient light samples advanced. | The generated systemd unit ran on the existing boot. The next NixOS generation has yet to boot. |
+| Ambient light | The QSH raw reading scaled by 0.001 yielded values from 0 to 8 lux. The proxy identified the sensor on an isolated bus. | The bus lacked PolicyKit. Continuous desktop readings and automatic brightness remain unverified. |
+| Audio | Six seconds of stereo capture at 48 kHz produced 288,000 frames. Playback completed and both PCM devices closed. | The recorder exited with status 1 at the expected byte count. Capture quality remains open. |
+| Video | Firefox used the Iris decoder. Later the picture froze while audio continued. The interrupt count stopped and runtime power management reported suspended. Playback recovered in the same decoder process and interrupts advanced again. | The cause remains open. This observation does not isolate the kernel, FFmpeg or Firefox. |
+| USB-connected sleep | CPU7 returned zero from PSCI state `0x0200c354`. APSS recorded 97.287388 seconds. The display, touch, keyboard and Wi-Fi returned. | PCIe reported an L2 entry timeout before the Gen3 ×2 link returned. Battery-only wake was not tested. |
+
 ## Fifth integration run · 2026-12-21
 
 The owner accepted this batch on one YLP-W00 VB. Two quality issues remain
-open. The integrated system used the [Linux revision listed here](sources.md),
+open. The integrated system used Linux port `714522e97` based on v7.4-rc6,
 a composed device tree, firmware, stage 1, additional modules and an existing
 NixOS desktop. The desktop kept its own FFmpeg and Firefox builds. **The
 public preview has only been built and checked offline.**
@@ -35,6 +50,8 @@ HEVC, VP9 and AV1. The encode check compared dimensions, frame order and
 color regions, allowing for lossy encoding.
 
 ## Suspend and wake
+
+The following measurements are from the fifth run on v7.4-rc6.
 
 **USB connected, Pogo attached, cover open** — one `s2idle` cycle returned
 on the power key. CPU4 requested PSCI state `0x0200c354` and returned zero.

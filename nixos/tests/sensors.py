@@ -84,3 +84,25 @@ with tempfile.TemporaryDirectory() as tmp:
     for case in ('ok','gone','lost-node','replaced','stale','parent'):
         check(Path(tmp)/case,case)
 print('PASS sensors, late bind, withdrawal, replaced channel and stale events')
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    check(root, 'ok')
+    channel = ns['active_channel'](root)
+    bank = channel/'compute-cb@3'
+    (root/'sys/module/fastrpc').mkdir(parents=True)
+    (bank/'of_node').symlink_to(root/('sys/firmware/devicetree/base'+ns['CHANNEL']+'/compute-cb@3'))
+    ns['reuse_ready'](root, lambda: True)
+    for missing in ('secure', 'bank', 'channel'):
+        if missing == 'bank':
+            (bank/'driver').unlink()
+        if missing == 'channel':
+            (bank/'driver').symlink_to(root/'sys/bus/platform/drivers/qcom,fastrpc-cb')
+            (root/'sys/class/remoteproc/remoteproc8/state').write_text('offline')
+        try:
+            ns['reuse_ready'](root, lambda: missing != 'secure')
+        except RuntimeError:
+            continue
+        raise AssertionError(missing)
+print('PASS resident channel reuse after clean shutdown and missing supplier checks')

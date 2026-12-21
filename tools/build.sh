@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-only
 set -euo pipefail
+export LANG=C.UTF-8 LC_ALL=C.UTF-8
 root=$(cd "$(dirname "$0")/.." && pwd)
 test "$#" = 3 || { echo "usage: $0 SOURCE OUTPUT check|full" >&2; exit 2; }
 src=$(realpath "$1")
@@ -43,6 +44,7 @@ objects=(
     drivers/firmware/arm_scmi/driver.o
     drivers/soc/qcom/icc-bwmon.o
     drivers/soc/qcom/rpmh-rsc.o
+    drivers/misc/fastrpc.o
     drivers/pmdomain/qcom/rpmhpd.o
     drivers/iio/adc/qcom-spmi-adc5-gen3.o
     drivers/thermal/qcom/qcom-spmi-temp-alarm.o

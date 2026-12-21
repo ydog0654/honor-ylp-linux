@@ -8,7 +8,7 @@ notices, copyright lines and SPDX identifiers with each file.
   It is included as Linux board source under the kernel's default
   GPL-2.0-only terms. No separate BSD grant is asserted for that file.
 * **kernel/** — Apply patches under the terms of each affected Linux file.
-  The upstream [COPYING](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/COPYING?h=v7.4-rc6)
+  The upstream [COPYING](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/COPYING?h=v7.4)
   and LICENSES directory explain the kernel default and exceptions.
   Preserve dual-license choices in bindings, BSD-3-Clause-Clear in wireless
   code and GPL version choices where specified. The config, series and

@@ -1,6 +1,6 @@
 # Mainline Linux on HONOR MagicPad 3 Pro
 
-**YLP-W00 VB · SM8850P · Linux v7.4-rc6 · ARM64 · source preview**
+**YLP-W00 VB · SM8850P · Linux v7.4 · ARM64 · source preview**
 
 [中文导览](docs/zh-CN.md) · [Build](docs/build.md) · [U-Boot](u-boot/README.md) · [Hardware results](docs/hardware.md) · [Integration](docs/integration.md) · [Patch guide](docs/sources.md)
 
@@ -20,8 +20,8 @@ a working tablet.
 | --- | --- |
 | Public source | A clean replay of 28 patches and the board files matched 445 source digests. The ARM64 kernel, base DTB, 34 in-tree modules and two external relay modules built. The NixOS root filesystem derivation evaluated. |
 | [U-Boot source](u-boot/README.md) | Five patches against the pinned upstream commit reproduce 68 port files. The board ELF links and the in-memory read test passes. The deployed loader uses a separate integration. |
-| Integrated tablet | The fifth integration run on one VB tablet covered NixOS boot, root filesystem reads, Wi-Fi traffic, Bluetooth, video, audio, touch, the keyboard and one USB-connected suspend and wake. [Read the measurements and limits](docs/hardware.md). |
-| Still open | Unplugged wake remains unresolved. The owner accepted this batch with two follow-ups, occasional single-frame corruption and quiet microphone capture. The public build has no on-device result. |
+| Integrated tablet | On one VB tablet, Linux 7.4 booted NixOS, reconnected the sensor service, recorded and played audio, decoded video and returned from one USB-connected suspend. [Read the measurements and limits](docs/hardware.md). |
+| Still open | Unplugged wake remains unresolved. Firefox video stalled once while audio continued, then recovered. Occasional single-frame corruption and quiet microphone capture remain open. The public build has no on-device result. |
 
 ## Try the source
 

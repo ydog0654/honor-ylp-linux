@@ -7,10 +7,10 @@ patch series, build and verification record.
 
 | Input | Revision |
 | --- | --- |
-| Linux v7.4-rc6 | `292ac9b693fa0ccb541abb54c60a8507507ce364` |
-| Linux port main | `714522e97f6f545dfd961f3eb20f3681a86ec67e` |
-| Integration main at export | `6fb9105fa628b5419693fb62be2d9dc1839db99c` |
-| Previous public snapshot | [4c5e8da](https://github.com/ydog0654/honor-ylp-linux/tree/4c5e8daf145bb95cf51e7c39ba7df6243b5cfd88) |
+| Linux v7.4 | `87b69755cfd30f028f8f8822a7f1ea88036f7d88` |
+| Linux port main | `7c13f432e5ffe915c0c2d36b1cdb129c829bec65` |
+| Integration main at export | `6f2b8498989da9b79eb67cbd878a8337db825385` |
+| Previous public snapshot | [935e496](https://github.com/ydog0654/honor-ylp-linux/tree/935e49638fe079691dc80fa9292a21901caf3cb0) |
 
 The two port hashes identify source snapshots in separate repositories.
 Only the [upstream commit](../kernel/upstream) is needed to build this
@@ -19,6 +19,14 @@ the historical gap before 0004. The order matters. Use the complete series
 and the matching [board files](../board/) together.
 
 ## What changed
+
+The base is the final Linux 7.4 release. Patch 0012 keeps the upstream
+GPIO checks. Patch 0014 uses the upstream RPMh message encoding and
+preserves the board's pre-off flush. Patch 0017 keeps the upstream
+FastRPC interruption and deferred release paths together with QSH
+listener wake protection, disconnect serialization and DMA setup.
+The RPMh and FastRPC changes formerly split across 0001 and later
+patches now appear in their respective subsystem patches.
 
 Changes after 0013 are grouped by subsystem. The resulting source bytes
 for every listed path match the Linux port revision above. The new device
@@ -43,7 +51,7 @@ tree fragments are copied with the board, outside the patch sequence.
 
 The four final patches preserve the individual changes from the tested
 kernel. Their normal and error paths have offline coverage. The tablet
-observations are limited to [one connected cycle](hardware.md#suspend-and-wake).
+returned from one connected cycle on [each integrated build](hardware.md).
 
 | Patch | Behavior |
 | --- | --- |
@@ -71,9 +79,9 @@ preserves details of earlier tests and their original limits.
 ## Public verification
 
 The clean source replay used `git apply --whitespace=error` and checked
-[445 SHA-256 entries](../kernel/files.sha256). Both the normal and
-`YLP_TRACE=1` configurations completed `check` and `full`, including both
-DT compositions and external modules. The two resolved configurations
+[445 SHA-256 entries](../kernel/files.sha256). The normal build completed
+`full`, including the external modules. The `YLP_TRACE=1` build completed
+`check`. Both checked the base and dual-radio DT compositions. The two resolved configurations
 differed only in `CONFIG_YLP_SLEEP_TRACE`. The six host test scripts passed.
 The minimal NixOS root filesystem was evaluated. This export has no
 root filesystem build, full schema sweep, QEMU boot or tablet deployment
@@ -84,6 +92,6 @@ shell. The source manifest is the comparison to use before building.
 
 | Public output | SHA-256 |
 | --- | --- |
-| Normal `.config` | `9a3956e62fee966575abfa43fb57771c992e1a35620750cfb18abb0e85236829` |
-| Normal ARM64 `Image` | `bda960cce6c4614f4ff21e530b53b5989882ca872a386164ab976b2083d8e7db` |
+| Normal `.config` | `fed5e82ec33e7a823e5ff982d082a87bc2c1eea9d07dc7b4785c471db9034914` |
+| Normal ARM64 `Image` | `cef07482522e3ca2ffa71d3b59b8840d0776fbd2a782a298db9a359890a32475` |
 | Base DTB in both builds | `2a83629b064d91b282bcf8fc582b8143200bc7a28969ab255146a4a94a2ff138` |

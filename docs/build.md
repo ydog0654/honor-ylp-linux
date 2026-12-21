@@ -14,7 +14,7 @@ It uses its own source repository, shell, compiler and output directory.
 ```sh
 nix-shell --pure
 work=$(mktemp -d)
-git clone --depth 1 --branch v7.4-rc6 --no-checkout \
+git clone --depth 1 --branch v7.4 --no-checkout \
   https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git "$work/upstream"
 tools/prepare.sh "$work/upstream" "$work/linux"
 ```
@@ -48,7 +48,7 @@ They do not load drivers or communicate with a tablet.
 [The build script](../tools/build.sh) verifies the digests again and
 replaces the **output** `.config` with the [preview configuration](../kernel/preview.config).
 Use a dedicated output directory. It checks the selected options, compiles
-40 objects and builds the base DTB. [The DT check](../tools/check-dtb.sh)
+41 objects and builds the base DTB. [The DT check](../tools/check-dtb.sh)
 resolves the supply phandles and PMIC temperature channel in the base tree
 and a temporary dual-radio composition. The temporary variant is discarded.
 The check uses Kbuild's usual warning settings for inherited node addresses.
@@ -63,7 +63,7 @@ wc -l "$work/obj/modules.order"
 ```
 
 `full` includes `check`. The normal release string is
-`7.4.0-rc6-ylp-preview`. Look under `"$work/obj"` for these outputs.
+`7.4.0-ylp-preview`. Look under `"$work/obj"` for these outputs.
 
 | File | Meaning |
 | --- | --- |
