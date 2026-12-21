@@ -1,0 +1,1447 @@
+diff --git a/board/emulation/qemu-arm/qemu-arm.c b/board/emulation/qemu-arm/qemu-arm.c
+index 529bffa3e49b899b53e86f8818a91684f15dca1b..011df6b5cd1545091c04a8b5dd7837202beb1557 100644
+--- a/board/emulation/qemu-arm/qemu-arm.c
++++ b/board/emulation/qemu-arm/qemu-arm.c
+@@ -12,6 +12,9 @@
+ #include <init.h>
+ #include <log.h>
+ #include <usb.h>
++#ifdef CONFIG_YLP_ARMD_QEMU
++#include <ylp_armd_virt.h>
++#endif
+ #include <virtio_types.h>
+ #include <virtio.h>
+ #include <wdt.h>
+@@ -151,8 +154,21 @@ int dram_init_banksize(void)
+ 
+ int board_fdt_blob_setup(void **fdtp)
+ {
++#ifdef CONFIG_YLP_ARMD_QEMU
++	const void *input = (const void *)saved_args[0];
++
++	/* Keep the original x0 tree out of U-Boot's writable control tree. */
++	if (saved_args[0] != YLP_RUNTIME_FDT || saved_args[1] ||
++	    saved_args[2] || saved_args[3] ||
++	    fdt_totalsize(input) > YLP_INPUT_LIMIT ||
++	    fdt_check_full(input, fdt_totalsize(input)))
++		return -EINVAL;
++	*fdtp = (void *)YLP_CONTROL_COPY;
++	memcpy(*fdtp, input, fdt_totalsize(input));
++#else
+ 	/* QEMU loads a generated DTB for us at the start of RAM. */
+ 	*fdtp = (void *)CFG_SYS_SDRAM_BASE;
++#endif
+ 
+ 	return 0;
+ }
+diff --git a/cmd/Kconfig b/cmd/Kconfig
+index 894fb776eebb0d4afb43fe18ccb7bc5aa1637af9..972c3e40fcbf96cfb397b9eda358739b12826a43 100644
+--- a/cmd/Kconfig
++++ b/cmd/Kconfig
+@@ -3306,3 +3306,21 @@ config CMD_SPAWN_NUM_JOBS
+ 	  spawn command.
+ 
+ endif
++
++config CMD_YLP_QEMU
++	bool "Offline YLP boot volume experiment (virt PCI UFS only)"
++	depends on TARGET_QEMU_ARM_64BIT && UFS_PCI && FS_EXT4 && !EXT4_WRITE
++	depends on EFI_PARTITION && SHA256 && !CMO_BY_VA_ONLY
++	help
++	  Restrict the UFS SCSI transport to a simulated read-only LUN.
++	  Try a bounded manifest and transfer control at EL1 on QEMU virt.
++	  This option is incompatible with normal SCSI and board operation.
++
++config YLP_ARMD_QEMU
++	bool "Run the virtual UFS command inside the YLP ARMd RAM image"
++	depends on CMD_YLP_QEMU && ARM64 && BLOBLIST && POSITION_INDEPENDENT
++	depends on OF_BOARD && !SAVE_PREV_BL_FDT_ADDR && !SAVE_PREV_BL_INITRAMFS_START_ADDR
++	help
++	  Accept the EL1 entry register ABI, retain the runtime virt tree
++	  and return through the enclosing ARMd image after reading the boot volume.
++	  This requires the 3 GiB virt fixture and cannot run standalone.
+diff --git a/cmd/Makefile b/cmd/Makefile
+index 7c3db81e5249b7cd1de02af4afcdda5d14ee5259..2fab2132c9b9a9f4b6430d894b9d0f398823ec24 100644
+--- a/cmd/Makefile
++++ b/cmd/Makefile
+@@ -302,3 +302,4 @@ $(obj)/license_data_size.h: $(srctree)/Licenses/gpl-2.0.txt FORCE
+ 	$(call filechk,data_size)
+ 
+ CFLAGS_ethsw.o := -Wno-enum-conversion
++obj-$(CONFIG_CMD_YLP_QEMU) += ylp_qemu.o
+diff --git a/cmd/ylp_qemu.c b/cmd/ylp_qemu.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..b2b2cb155a7c561504a9c8098a7ea793b651532e
+--- /dev/null
++++ b/cmd/ylp_qemu.c
+@@ -0,0 +1,348 @@
++// SPDX-License-Identifier: GPL-2.0+
++/* QEMU virt LE / PCI UFS only. Never build this into a Qualcomm target. */
++#include <blk.h>
++#include <command.h>
++#include <cpu_func.h>
++#include <dm.h>
++#include <ylp_boot.h>
++#include <part.h>
++#include <part_efi.h>
++#include <scsi.h>
++#include <asm/global_data.h>
++#include <asm/system.h>
++#include <asm/u-boot-arm.h>
++#include <linux/libfdt.h>
++#include <u-boot/crc.h>
++#include "../drivers/ufs/ufs.h"
++#ifdef CONFIG_YLP_ARMD_QEMU
++#include <ylp_armd_virt.h>
++#endif
++
++DECLARE_GLOBAL_DATA_PTR;
++
++#define BLOCK		4096
++#define CAPACITY	17408
++#define PART_START	256
++#define PART_BLOCKS	16384
++#ifdef CONFIG_YLP_ARMD_QEMU
++#define IMAGE_ADDR	0xaa000000UL
++#define INITRD_ADDR	0xac000000UL
++#define FDT_ADDR	0xae000000UL
++#define DTB_ADDR	0xae200000UL
++#define IMAGE_LIMIT	(32 << 20)
++#define RAM_BYTES	0xc0000000UL
++#define STACK_FLOOR	0xf4000000UL
++static u32 kernel_bytes, initrd_bytes;
++#else
++#define IMAGE_ADDR	0x42000000UL
++#define INITRD_ADDR	0x46000000UL
++#define DTB_ADDR	0x48000000UL
++#define FDT_ADDR	0x48200000UL
++#define IMAGE_LIMIT	(64 << 20)
++#define RAM_BYTES	0x20000000UL
++#define STACK_FLOOR	0x50000000UL
++#endif
++#define DT_SIZE		0x200000
++
++#ifndef CONFIG_YLP_UFS_READER
++static u8 sector[BLOCK] __aligned(ARCH_DMA_MINALIGN);
++static gpt_entry table[128] __aligned(ARCH_DMA_MINALIGN);
++static gpt_entry backup[128] __aligned(ARCH_DMA_MINALIGN);
++
++/* Two independent header CRCs and array CRCs. No GPT recovery path. */
++static int read_gpt(struct blk_desc *blk, int second, gpt_entry *entries,
++		    gpt_header *hdr)
++{
++	u64 last = CAPACITY - 1, lba = second ? last : 1;
++	u64 array = second ? last - 4 : 2;
++	u32 crc;
++
++	if (blk_dread(blk, lba, 1, sector) != 1)
++		return -EIO;
++	memcpy(hdr, sector, sizeof(*hdr));
++	crc = hdr->header_crc32;
++	hdr->header_crc32 = 0;
++	if (hdr->signature != GPT_HEADER_SIGNATURE_UBOOT ||
++	    hdr->revision != GPT_HEADER_REVISION_V1 || hdr->reserved1 ||
++	    hdr->header_size != sizeof(*hdr) ||
++	    crc != crc32(0, (void *)hdr, sizeof(*hdr)) ||
++	    hdr->my_lba != lba || hdr->alternate_lba != (second ? 1 : last) ||
++	    hdr->first_usable_lba < 6 || hdr->first_usable_lba > PART_START ||
++	    hdr->last_usable_lba < PART_START + PART_BLOCKS - 1 ||
++	    hdr->last_usable_lba >= last - 4 ||
++	    hdr->partition_entry_lba != array ||
++	    hdr->num_partition_entries != ARRAY_SIZE(table) ||
++	    hdr->sizeof_partition_entry != sizeof(*entries))
++		return -EINVAL;
++	if (blk_dread(blk, array, 4, entries) != 4 ||
++	    crc32(0, (void *)entries, sizeof(table)) != hdr->partition_entry_array_crc32)
++		return -EIO;
++	return 0;
++}
++
++static int find_volume(struct blk_desc *blk, struct disk_partition *part)
++{
++	static const efi_guid_t type = PARTITION_LINUX_FILE_SYSTEM_DATA_GUID;
++	static const efi_guid_t disk = EFI_GUID(0x4b7a913a, 0xc2dc, 0x5495,
++					       0xa0, 0xfc, 0x70, 0xe8, 0x47, 0x84, 0x25, 0x5b);
++	static const efi_guid_t id = EFI_GUID(0xac84d5e1, 0x911b, 0x5233,
++					     0xa0, 0x76, 0x11, 0x0d, 0xa2, 0xc4, 0x1f, 0xd5);
++	static const u16 name[36] = u"recovery_b";
++	gpt_header primary, mirror;
++	gpt_entry *p = table;
++
++	/* Protective MBR on the 17,408-block fixture. */
++	if (blk_dread(blk, 0, 1, sector) != 1 || sector[446] || sector[450] != 0xee ||
++	    memcmp(sector + 454, "\x01\0\0\0\xff\x43\0\0", 8) ||
++	    memchr_inv(sector + 462, 0, 48) || sector[510] != 0x55 || sector[511] != 0xaa)
++		return -EINVAL;
++	if (read_gpt(blk, 0, table, &primary) || read_gpt(blk, 1, backup, &mirror) ||
++	    memcmp(table, backup, sizeof(table)) ||
++	    memcmp(&primary.disk_guid, &disk, sizeof(disk)) ||
++	    memcmp(&mirror.disk_guid, &disk, sizeof(disk)) ||
++	    primary.first_usable_lba != mirror.first_usable_lba ||
++	    primary.last_usable_lba != mirror.last_usable_lba ||
++	    memcmp(&p->partition_type_guid, &type, sizeof(type)) ||
++	    memcmp(&p->unique_partition_guid, &id, sizeof(id)) ||
++	    memcmp(p->partition_name, name, sizeof(name)) || p->attributes.raw ||
++	    p->starting_lba != PART_START ||
++	    p->ending_lba != PART_START + PART_BLOCKS - 1 ||
++	    memchr_inv(p + 1, 0, sizeof(table) - sizeof(*p)))
++		return -EINVAL;
++	if (part_get_info_by_type(blk, 1, PART_TYPE_EFI, part) ||
++	    part->start != PART_START ||
++	    part->size != PART_BLOCKS || part->blksz != BLOCK ||
++	    strcmp(part->name, "recovery_b"))
++		return -EINVAL;
++	return 0;
++}
++
++#endif
++
++#ifdef CONFIG_YLP_ARMD_QEMU
++/* Both trees passed fdt_check_full(). Compare tokens in order. Padding
++ * bytes after e.g. stdout-path are outside the property's declared length.
++ */
++static bool same_tree(const void *a, const void *b)
++{
++	int i = 0, j = 0, next_i, next_j, alen, blen;
++	const char *aname, *bname;
++	const void *av, *bv;
++	u32 tag;
++
++	if (fdt_boot_cpuid_phys(a) != fdt_boot_cpuid_phys(b) ||
++	    fdt_num_mem_rsv(a) || fdt_num_mem_rsv(b))
++		return false;
++	for (;;) {
++		tag = fdt_next_tag(a, i, &next_i);
++		if (tag != fdt_next_tag(b, j, &next_j) || next_i <= i || next_j <= j)
++			return false;
++		switch (tag) {
++		case FDT_BEGIN_NODE:
++			aname = fdt_get_name(a, i, NULL);
++			bname = fdt_get_name(b, j, NULL);
++			if (!aname || !bname || strcmp(aname, bname))
++				return false;
++			break;
++		case FDT_PROP:
++			av = fdt_getprop_by_offset(a, i, &aname, &alen);
++			bv = fdt_getprop_by_offset(b, j, &bname, &blen);
++			if (!av || !bv || alen < 0 || alen != blen ||
++			    strcmp(aname, bname) || memcmp(av, bv, alen))
++				return false;
++			break;
++		case FDT_END_NODE:
++			break;
++		case FDT_END:
++			return true;
++		default:
++			return false;
++		}
++		i = next_i;
++		j = next_j;
++	}
++}
++
++/*
++ * Match the complete, verified template against this boot's machine.
++ * Only RAM length and the two QEMU-generated seed properties can differ.
++ * Normalize a scratch copy, then start over from the untouched x0 tree.
++ */
++static int runtime_tree(void *out, const void *disk, const void *disk_ram)
++{
++	const void *live = (const void *)saved_args[0];
++	const fdt32_t *ram;
++	int chosen, mem, n;
++
++	if (saved_args[0] != YLP_RUNTIME_FDT ||
++	    fdt_totalsize(live) > YLP_INPUT_LIMIT ||
++	    fdt_check_full(live, fdt_totalsize(live)) ||
++	    fdt_open_into(live, out, DT_SIZE))
++		return -EINVAL;
++
++	mem = fdt_path_offset(out, "/memory");
++	ram = fdt_getprop(out, mem, "reg", &n);
++	if (!ram || n != 16 || fdt32_ld(ram) ||
++	    fdt32_ld(ram + 1) != 0x40000000 || fdt32_ld(ram + 2) ||
++	    fdt32_ld(ram + 3) != RAM_BYTES)
++		return -EINVAL;
++	if (fdt_setprop_inplace(out, mem, "reg", disk_ram, 16))
++		return -EINVAL;
++	chosen = fdt_path_offset(out, "/chosen");
++	if (chosen < 0 || fdt_delprop(out, chosen, "kaslr-seed") ||
++	    fdt_delprop(out, chosen, "rng-seed") || !same_tree(out, disk))
++		return -EINVAL;
++	printf("YLP RUNTIME x0=%lx template=match RAM=%lx\n",
++	       saved_args[0], RAM_BYTES);
++	return fdt_open_into(live, out, DT_SIZE);
++}
++#endif
++
++static int finish_slot(bool candidate, const u32 sizes[3])
++{
++	const char *slot = candidate ? "candidate" : "stable";
++	const u64 *image = (void *)IMAGE_ADDR;
++	void *dt = (void *)DTB_ADDR, *out = (void *)FDT_ADDR;
++	const fdt32_t *reg;
++	const char *method;
++	char args[128];
++	int chosen, n;
++
++	if (sizes[0] < 64 || memcmp((void *)(IMAGE_ADDR + 56), "ARM\x64", 4) ||
++	    image[1] || image[2] < sizes[0] || image[2] > IMAGE_LIMIT ||
++	    image[3] != 10 || fdt_check_full(dt, sizes[1]) ||
++	    fdt_totalsize(dt) != sizes[1] ||
++	    fdt_node_check_compatible(dt, 0, "linux,dummy-virt") ||
++	    fdt_num_mem_rsv(dt) != 0 || fdt_path_offset(dt, "/reserved-memory") >= 0)
++		return -EINVAL;
++	/* QEMU omits PL061 when a BIOS is supplied. A non-BIOS DTB
++	 * would cause an external abort during AMBA enumeration.
++	 */
++	method = fdt_getprop(dt, fdt_path_offset(dt, "/psci"), "method", &n);
++	if (!method || n != 4 || memcmp(method, "hvc", 4) ||
++	    fdt_path_offset(dt, "/pl061@9030000") >= 0 ||
++	    fdt_path_offset(dt, "/gpio-keys") >= 0 ||
++	    fdt_path_offset(dt, "/pl011@9000000") < 0)
++		return -EINVAL;
++	reg = fdt_getprop(dt, fdt_path_offset(dt, "/memory"), "reg", &n);
++	if (!reg || n != 16 || fdt32_ld(reg) || fdt32_ld(reg + 1) != 0x40000000 ||
++	    fdt32_ld(reg + 2) || fdt32_ld(reg + 3) != 0x20000000)
++		return -EINVAL;
++#ifdef CONFIG_YLP_ARMD_QEMU
++	if (runtime_tree(out, dt, reg))
++#else
++	if (fdt_open_into(dt, out, DT_SIZE))
++#endif
++		return -EINVAL;
++	chosen = fdt_path_offset(out, "/chosen");
++	snprintf(args, sizeof(args), "console=ttyAMA0 rdinit=/init panic=-1 ylp.slot=%s", slot);
++	if (chosen < 0 || fdt_setprop_string(out, chosen, "bootargs", args) ||
++	    fdt_setprop_u64(out, chosen, "linux,initrd-start", INITRD_ADDR) ||
++	    fdt_setprop_u64(out, chosen, "linux,initrd-end", INITRD_ADDR + sizes[2]) ||
++	    fdt_pack(out) || fdt_check_full(out, fdt_totalsize(out)))
++		return -EINVAL;
++#ifdef CONFIG_YLP_ARMD_QEMU
++	kernel_bytes = sizes[0];
++	initrd_bytes = sizes[2];
++#endif
++	printf("YLP READY %s\n", slot);
++	return 0;
++}
++
++static const struct ylp_load_plan plan = {
++	.addr = { IMAGE_ADDR, DTB_ADDR, INITRD_ADDR },
++	.limit = { IMAGE_LIMIT, DT_SIZE, 32 << 20 },
++	.finish = finish_slot,
++	/* UUID of the synthetic ext4 volume only. */
++	.fs_uuid = {
++		0xf3, 0x00, 0x44, 0x38, 0x59, 0x51, 0x55, 0x1f,
++		0xa4, 0x40, 0x04, 0xb4, 0x7a, 0xa3, 0x7e, 0x13,
++	},
++};
++
++static int read_media(struct udevice *bus)
++{
++#ifdef CONFIG_YLP_UFS_READER
++	return ylp_ufs_read(bus, &plan);
++#else
++	struct scsi_plat *plat = dev_get_uclass_plat(bus);
++	struct disk_partition part = {};
++	struct blk_desc *blk;
++
++	/* This VM provisions target 0, LUN 0 only. Do not probe other LUs. */
++	plat->max_lun = 1;
++	plat->max_id = 1;
++	if (scsi_scan_dev(bus, false) || blk_get_desc(UCLASS_SCSI, 0, &blk) ||
++	    blk->bdev->parent != bus || blk->target || blk->lun ||
++	    blk->blksz != BLOCK || blk->lba != CAPACITY) {
++		puts("YLP STOP geometry\n");
++		return -ENODEV;
++	}
++	if (find_volume(blk, &part)) {
++		puts("YLP STOP GPT\n");
++		return -EINVAL;
++	}
++	return ylp_read_volume(blk, &part, &plan);
++#endif
++}
++
++static int stop_virt(struct ufs_hba *hba)
++{
++	if (ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL))
++		return -EBUSY;
++	ufshcd_writel(hba, 0, REG_INTERRUPT_ENABLE);
++	ufshcd_writel(hba, 0, REG_UTP_TRANSFER_REQ_LIST_RUN_STOP);
++	if (ufshcd_readl(hba, REG_INTERRUPT_ENABLE) ||
++	    ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_LIST_RUN_STOP))
++		return -EIO;
++	ufshcd_writel(hba, 0, REG_CONTROLLER_ENABLE);
++	if (ufshcd_readl(hba, REG_CONTROLLER_ENABLE))
++		return -EIO;
++	puts("YLP IDLE DBR=0 IE=0 RSR=0 HCE=0\n");
++	return 0;
++}
++
++static int do_ylp(struct cmd_tbl *cmdtp, int flag, int argc, char *const argv[])
++{
++	struct udevice *dev, *bus = NULL;
++	int rc;
++
++	if (current_el() != 1 || gd->ram_base != 0x40000000 ||
++	    gd->ram_size != RAM_BYTES || gd->start_addr_sp < STACK_FLOOR ||
++#ifdef CONFIG_YLP_ARMD_QEMU
++	    gd->start_addr_sp >= 0x100000000UL || saved_args[0] != YLP_RUNTIME_FDT ||
++#endif
++	    uclass_get_device(UCLASS_UFS, 0, &dev) ||
++	    strcmp(dev->driver->name, "ufs_pci"))
++		return CMD_RET_FAILURE;
++	device_find_first_child(dev, &bus);
++	rc = bus ? read_media(bus) : -ENODEV;
++	if (stop_virt(dev_get_uclass_priv(dev)) || rc) {
++		puts("YLP HALT\n");
++		return CMD_RET_FAILURE;
++	}
++	puts("YLP ENTER EL1\n");
++	flush_dcache_range(IMAGE_ADDR, max(FDT_ADDR, DTB_ADDR) + DT_SIZE);
++#ifdef CONFIG_YLP_ARMD_QEMU
++	/* Save arguments now. Do not fetch globals through a dead mapping. */
++	register ulong tree = FDT_ADDR;
++	register ulong bytes = kernel_bytes;
++	register ulong rd = initrd_bytes;
++
++	cleanup_before_linux();
++	asm volatile("msr daifset, #15\n dsb sy\n isb\n"
++		     "mov x0, %0\n mov x1, %1\n mov x2, %2\n br %3"
++		     : : "r"(tree), "r"(bytes), "r"(rd), "r"(YLP_ARM_RESUME)
++		     : "x0", "x1", "x2", "memory");
++#else
++	cleanup_before_linux();
++	asm volatile("msr daifset, #15\n"
++		     "dsb sy\n isb\n"
++		     "mov x0, %0\n mov x1, xzr\n mov x2, xzr\n mov x3, xzr\n"
++		     "br %1" : : "r"(FDT_ADDR), "r"(IMAGE_ADDR)
++		     : "x0", "x1", "x2", "x3", "memory");
++#endif
++	__builtin_unreachable();
++}
++
++U_BOOT_CMD(ylp, 1, 0, do_ylp, "boot the read-only PCI UFS fixture", "");
+diff --git a/disk/Makefile b/disk/Makefile
+index c16876e207315be7a5514b7f7607810a718a813a..ae92bf120b5067019eea9db9291e118ad8da68e6 100644
+--- a/disk/Makefile
++++ b/disk/Makefile
+@@ -16,3 +16,4 @@ obj-$(CONFIG_$(PHASE_)DOS_PARTITION)   += part_dos.o
+ obj-$(CONFIG_$(PHASE_)ISO_PARTITION)   += part_iso.o
+ obj-$(CONFIG_$(PHASE_)EFI_PARTITION)   += part_efi.o
+ endif
++obj-$(CONFIG_YLP_UFS_READER) += ylp_gpt.o
+diff --git a/disk/ylp_gpt.c b/disk/ylp_gpt.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..04ad37c52250637c76dcb4b852dfce8042ad7ef1
+--- /dev/null
++++ b/disk/ylp_gpt.c
+@@ -0,0 +1,223 @@
++// SPDX-License-Identifier: GPL-2.0+
++/* YLP-W00 entry181cd, 4 KiB logical blocks. No partition scan or GPT repair. */
++#include <blk.h>
++#include <part.h>
++#include <part_efi.h>
++#include <stdio.h>
++#include <ylp_gpt.h>
++#include <ylp_boot.h>
++#include <asm/byteorder.h>
++#include <asm/cache.h>
++#include <linux/kernel.h>
++#include <linux/string.h>
++#include <u-boot/crc.h>
++
++#define BLOCK_BYTES 4096
++
++static const struct layout {
++	u32 sectors;
++	u32 mirror;
++	u32 pages;
++	u32 used;
++} layout[6] = {
++	{ 124483584, 124483072, 3, 66 },
++	{ 4096, 4091, 1, 10 },
++	{ 4096, 4091, 1, 10 },
++	{ 8192, 8187, 1, 3 },
++	{ 425984, 425979, 4, 98 },
++	{ 24576, 24571, 1, 6 },
++};
++
++bool ylp_gpt_extent(unsigned int lu, u32 start, u32 blocks)
++{
++	const struct layout *l;
++
++	if (lu >= ARRAY_SIZE(layout))
++		return false;
++	l = &layout[lu];
++	return (!start && blocks == 2 + l->pages) ||
++	       (start == l->mirror && blocks == l->pages) ||
++	       (start == l->sectors - 1 && blocks == 1);
++}
++
++/* Reuse DMA storage across LUs. Only checked primary entries enter the index. */
++static u8 front[6 * BLOCK_BYTES] __aligned(ARCH_DMA_MINALIGN);
++static u8 mirror[4 * BLOCK_BYTES] __aligned(ARCH_DMA_MINALIGN);
++static u8 tail[BLOCK_BYTES] __aligned(ARCH_DMA_MINALIGN);
++static efi_guid_t disks[6];
++static gpt_entry seen[193];
++static unsigned int count;
++
++static bool new_guid(const void *id, unsigned int ndisks)
++{
++	unsigned int i;
++
++	if (!memchr_inv(id, 0, sizeof(efi_guid_t)))
++		return false;
++	for (i = 0; i < ndisks; i++)
++		if (!guidcmp(id, &disks[i]))
++			return false;
++	for (i = 0; i < count; i++)
++		if (!guidcmp(id, seen[i].unique_partition_guid.b))
++			return false;
++	return true;
++}
++
++static bool valid_header(const gpt_header *h, const struct layout *l, bool backup)
++{
++	gpt_header copy = *h;
++	u32 slots = l->pages * BLOCK_BYTES / sizeof(gpt_entry);
++	u32 end = l->sectors - 1;
++
++	copy.header_crc32 = 0;
++	return le64_to_cpu(h->signature) == GPT_HEADER_SIGNATURE_UBOOT &&
++		le32_to_cpu(h->revision) == GPT_HEADER_REVISION_V1 &&
++		le32_to_cpu(h->header_size) == sizeof(copy) && !h->reserved1 &&
++		le32_to_cpu(h->header_crc32) == crc32(0, (u8 *)&copy, sizeof(copy)) &&
++		le64_to_cpu(h->my_lba) == (backup ? end : 1) &&
++		le64_to_cpu(h->alternate_lba) == (backup ? 1 : end) &&
++		le64_to_cpu(h->first_usable_lba) == 6 &&
++		le64_to_cpu(h->last_usable_lba) == l->mirror - 1 &&
++		le64_to_cpu(h->partition_entry_lba) == (backup ? l->mirror : 2) &&
++		le32_to_cpu(h->num_partition_entries) == slots &&
++		le32_to_cpu(h->sizeof_partition_entry) == sizeof(gpt_entry);
++}
++
++/* The 193 labels use ASCII in UTF-16LE, with canonical zero padding. */
++static bool valid_name(const gpt_entry *e)
++{
++	unsigned int i;
++	bool end = false;
++
++	for (i = 0; i < PARTNAME_SZ; i++) {
++		u16 c = le16_to_cpu(e->partition_name[i]);
++
++		if (!c)
++			end = true;
++		else if (end || c < 0x20 || c > 0x7e)
++			return false;
++	}
++	return e->partition_name[0] != 0;
++}
++
++struct selection {
++	const struct ylp_target *target;
++	struct disk_partition part;
++	unsigned int entry;
++};
++
++static int index_lu(unsigned int lu, const gpt_header *h, struct selection *sel)
++{
++	static const u16 names[][PARTNAME_SZ] = { u"recovery_a", u"recovery_b" };
++	struct disk_partition *out = &sel->part;
++	bool previous = !sel->target || sel->target->generation == YLP_PREVIOUS_MANUAL;
++	const gpt_entry *table = (const void *)(front + 2 * BLOCK_BYTES);
++	unsigned int base = count, i, j;
++
++	if (!new_guid(h->disk_guid.b, lu))
++		return -EEXIST;
++	disks[lu] = h->disk_guid;
++	for (i = 0; i < le32_to_cpu(h->num_partition_entries); i++) {
++		const gpt_entry *e = &table[i];
++		u64 first = le64_to_cpu(e->starting_lba);
++		u64 last = le64_to_cpu(e->ending_lba);
++
++		if (!memchr_inv(e->partition_type_guid.b, 0, sizeof(efi_guid_t)))
++			continue;
++		if (count >= ARRAY_SIZE(seen) || !valid_name(e) ||
++		    !new_guid(e->unique_partition_guid.b, lu + 1))
++			return -EINVAL;
++		if (first < le64_to_cpu(h->first_usable_lba) || first > last ||
++		    last > le64_to_cpu(h->last_usable_lba))
++			return -ERANGE;
++		for (j = 0; j < count; j++) {
++			if (!memcmp(e->partition_name, seen[j].partition_name,
++				    sizeof(e->partition_name)))
++				return -EEXIST;
++			if (j >= base && first <= le64_to_cpu(seen[j].ending_lba) &&
++			    le64_to_cpu(seen[j].starting_lba) <= last)
++				return -ERANGE;
++		}
++		seen[count++] = *e;
++		if (memcmp(e->partition_name, names[previous], sizeof(names[0])))
++			continue;
++		if (lu != 4 || last - first + 1 != 16384)
++			return -ERANGE;
++		if (sel->target &&
++		    memcmp(e->unique_partition_guid.b, sel->target->guid, 16))
++			return -ESTALE;
++		sel->entry = i + 1;
++		out->start = first;
++		out->size = last - first + 1;
++		out->blksz = BLOCK_BYTES;
++		memcpy(out->name, previous ? "recovery_b" : "recovery_a", sizeof("recovery_a"));
++	}
++	if (lu == 4 && !out->size)
++		return -ENOENT;
++	return count - base == layout[lu].used ? 0 : -EINVAL;
++}
++
++static int read_lu(struct blk_desc *blk, unsigned int lu, struct selection *sel)
++{
++	const struct layout *l = &layout[lu];
++	const legacy_mbr *m = (const void *)front;
++	const dos_partition_t *r = m->partition_record;
++	const gpt_header *p = (const void *)(front + BLOCK_BYTES);
++	const gpt_header *b = (const void *)tail;
++	const u8 *entries = front + 2 * BLOCK_BYTES;
++	u32 bytes = l->pages * BLOCK_BYTES, pc, bc, stored;
++	int ret;
++
++	if (!blk || blk->blksz != BLOCK_BYTES || blk->lba != l->sectors)
++		return -EINVAL;
++	/* Five LUs have gaps before the final header. Never fetch those gaps. */
++	if (blk_dread(blk, 0, 2 + l->pages, front) != 2 + l->pages ||
++	    blk_dread(blk, l->mirror, l->pages, mirror) != l->pages ||
++	    blk_dread(blk, l->sectors - 1, 1, tail) != 1)
++		return -EIO;
++	if (le16_to_cpu(m->signature) != MSDOS_MBR_SIGNATURE || r->boot_ind ||
++	    r->sys_ind != EFI_PMBR_OSTYPE_EFI_GPT || le32_to_cpu(r->start_sect) != 1 ||
++	    le32_to_cpu(r->nr_sects) != 0xffffffff || memchr_inv(r + 1, 0, 3 * sizeof(*r)))
++		return -EINVAL;
++	if (!valid_header(p, l, false) || !valid_header(b, l, true) ||
++	    guidcmp(p->disk_guid.b, b->disk_guid.b))
++		return -EBADMSG;
++	pc = crc32(0, entries, bytes);
++	bc = crc32(0, mirror, bytes);
++	stored = le32_to_cpu(b->partition_entry_array_crc32);
++	/* A failed LU4 mirror CRC is diagnostic only. Never use it as a source. */
++	if (pc != le32_to_cpu(p->partition_entry_array_crc32) ||
++	    (bc != stored ? lu != 4 : memcmp(entries, mirror, bytes)))
++		return -EBADMSG;
++	ret = index_lu(lu, p, sel);
++	if (ret)
++		return ret;
++	printf("YLP GPT lu=%u primary=OK backup=%s entries=%u pcrc=%08x bcrc=%08x stored=%08x\n",
++	       lu, bc == stored ? "OK" : "BAD_CRC", l->used, pc, bc, stored);
++	return 0;
++}
++
++int ylp_find_recovery(struct blk_desc *lus[6], struct disk_partition *part,
++		      const struct ylp_target *target)
++{
++	struct selection sel = { .target = target };
++	unsigned int lu;
++	int ret;
++
++	if (!lus || !part || (IS_ENABLED(CONFIG_YLP_SM8850_BACKEND) && !target) ||
++	    (target && target->generation != YLP_CURRENT &&
++	     target->generation != YLP_PREVIOUS_MANUAL))
++		return -EINVAL;
++	count = 0;
++	for (lu = 0; lu < ARRAY_SIZE(layout); lu++) {
++		ret = read_lu(lus[lu], lu, &sel);
++		if (ret) {
++			printf("YLP GPT STOP lu=%u rc=%d\n", lu, ret);
++			return ret;
++		}
++	}
++	*part = sel.part;
++	printf("YLP GPT %s lu=4 entry=%u start=" LBAFU " blocks=" LBAFU "\n",
++	       part->name, sel.entry, part->start, part->size);
++	return 0;
++}
+diff --git a/drivers/block/blk-uclass.c b/drivers/block/blk-uclass.c
+index 41b4f192c9f00d71dd2a7e299bbc51fa1c0e8e70..dacd0d90135e3a59a4321463ed2add1e2b2c461a 100644
+--- a/drivers/block/blk-uclass.c
++++ b/drivers/block/blk-uclass.c
+@@ -828,6 +828,11 @@ static int part_create_block_devices(struct udevice *blk_dev)
+ 
+ static int blk_post_probe(struct udevice *dev)
+ {
++	/* Explicit YLP geometry/GPT checks precede any filesystem access. */
++	if (IS_ENABLED(CONFIG_YLP_BOOT_VOLUME) &&
++	    device_get_uclass_id(dev->parent) == UCLASS_SCSI)
++		return 0;
++
+ 	if (CONFIG_IS_ENABLED(PARTITIONS) && blk_enabled()) {
+ 		struct blk_desc *desc = dev_get_uclass_plat(dev);
+ 
+diff --git a/drivers/scsi/scsi-uclass.c b/drivers/scsi/scsi-uclass.c
+index 39b4c7476d45ca15528325a0f35789488a5f7ba0..a59050432ace59fb5827ab6f32ff974e2358ea73 100644
+--- a/drivers/scsi/scsi-uclass.c
++++ b/drivers/scsi/scsi-uclass.c
+@@ -14,11 +14,18 @@
+ #include <dm.h>
+ #include <part.h>
+ #include <scsi.h>
++#include <ylp_boot.h>
+ 
+ int scsi_exec(struct udevice *dev, struct scsi_cmd *pccb)
+ {
+ 	struct scsi_ops *ops = scsi_get_ops(dev);
+ 
++	if (IS_ENABLED(CONFIG_YLP_UFS_READER)) {
++		int rc = ylp_check_scsi(dev, pccb);
++
++		if (rc)
++			return rc;
++	}
+ 	if (!ops->exec)
+ 		return -ENOSYS;
+ 
+diff --git a/drivers/scsi/scsi.c b/drivers/scsi/scsi.c
+index 736dccfcbff7aa63984f2854fb248e68fb3feeef..3fdbea0816bb3ef81116bc7eb49e3ab0182e9cb7 100644
+--- a/drivers/scsi/scsi.c
++++ b/drivers/scsi/scsi.c
+@@ -632,8 +632,11 @@ int scsi_scan_dev(struct udevice *dev, bool verbose)
+ 	uc_plat = dev_get_uclass_plat(dev);
+ 
+ 	for (i = 0; i < uc_plat->max_id; i++)
+-		for (lun = 0; lun < uc_plat->max_lun; lun++)
+-			do_scsi_scan_one(dev, i, lun, verbose);
++		for (lun = 0; lun < uc_plat->max_lun; lun++) {
++			ret = do_scsi_scan_one(dev, i, lun, verbose);
++			if (IS_ENABLED(CONFIG_YLP_UFS_READER) && ret)
++				return ret;
++		}
+ 
+ 	return 0;
+ }
+diff --git a/drivers/ufs/Kconfig b/drivers/ufs/Kconfig
+index f174ca0841d1d94685c80e15acd84ccd03b4d767..388348e77f70dedfd889385ae5cb1e458f358d27 100644
+--- a/drivers/ufs/Kconfig
++++ b/drivers/ufs/Kconfig
+@@ -8,6 +8,37 @@ config UFS
+ 	  This selects support for Universal Flash Subsystem (UFS).
+ 	  Say Y here if you want UFS Support.
+ 
++config YLP_UFS_READER
++	bool "YLP-W00 six-LU read-only UFS profile"
++	depends on ARM64 && UFS && FS_EXT4 && !EXT4_WRITE && EFI_PARTITION && SHA256
++	help
++	  Restrict the SCSI bus to the six YLP-W00 logical units. Parse
++	  the primary GPTs and read the selected recovery_b boot files.
++	  This is a dedicated loader profile, not a general-purpose disk
++	  driver. It supplies no SM8850 device or DMA permissions.
++
++config YLP_SM8850_BACKEND
++	bool "YLP-W00 SM8850 dedicated UFS backend"
++	depends on YLP_UFS_READER && ARCH_SNAPDRAGON && !CMD_YLP_QEMU
++	depends on QCOM_COMMAND_DB && QCOM_RPMH && !QCOM_HYP_SMMU
++	depends on !UFS_QCOM && !UFS_PCI && !EFI_LOADER
++	help
++	  Explicit EL1 board entry only. Requires independent live delegation,
++	  strictly translated coherent DMA, platform votes and a private IRQ.
++	  No automatic probe, inherited DMA, command or firmware I/O fallback.
++
++config YLP_ARMD_BOARD
++	bool "YLP-W00 dedicated ARMd EL1 entry"
++	depends on YLP_SM8850_BACKEND && POSITION_INDEPENDENT && !LTO
++	depends on !QCOM_EL2_GUNYAH_EXIT_SUPPORT && !USB
++	help
++	  Static EL1 caller for an offline fixed-base ARMd package. Use the
++	  ylp_armd_entry ELF entry point and the corresponding pre-relocator.
++	  No default platform owner or device discovery is provided.
++
++config YLP_BOOT_VOLUME
++	def_bool CMD_YLP_QEMU || YLP_UFS_READER
++
+ config UFS_AMD_VERSAL2
+ 	bool "AMD Versal Gen 2 UFS controller platform driver"
+ 	depends on UFS && ARCH_VERSAL2
+diff --git a/drivers/ufs/Makefile b/drivers/ufs/Makefile
+index d60440ca119f234b8369e3f52946e5642e3736b7..1061f80805705a0e6edf2ad70f9ca1837942d243 100644
+--- a/drivers/ufs/Makefile
++++ b/drivers/ufs/Makefile
+@@ -14,3 +14,8 @@ obj-$(CONFIG_UFS_RENESAS_GEN5) += ufs-renesas-rcar-gen5.o
+ obj-$(CONFIG_UFS_ROCKCHIP) += ufs-rockchip.o
+ obj-$(CONFIG_UFS_TI_J721E) += ti-j721e-ufs.o
+ obj-$(CONFIG_SUPPORT_UFS_RPMB) += ufs-rpmb.o
++obj-$(CONFIG_YLP_BOOT_VOLUME) += ylp_volume.o
++obj-$(CONFIG_YLP_UFS_READER) += ylp_read.o ylp_sm8850.o
++obj-$(CONFIG_YLP_SM8850_BACKEND) += ylp_board.o ylp_resources.o ylp_link.o ylp_power.o ylp_clocks.o ylp_qmp.o
++obj-$(CONFIG_YLP_ARMD_BOARD) += ylp_entry.o ylp_screen.o ylp_armd.o ylp_layout.o ylp_tree.o ylp_gic.o \
++	ylp_owner.o ylp_suppliers.o ylp_spi.o ylp_pages.o ylp_s1.o
+diff --git a/drivers/ufs/ufs-uclass.c b/drivers/ufs/ufs-uclass.c
+index 2ca4fb2a0209769ece8e627fbf5acfdc963460c7..59a1c14d592daf43500abc753dafeab53913e862 100644
+--- a/drivers/ufs/ufs-uclass.c
++++ b/drivers/ufs/ufs-uclass.c
+@@ -401,7 +401,8 @@ int ufshcd_dme_reset(struct ufs_hba *hba)
+  */
+ static inline void ufshcd_disable_intr_aggr(struct ufs_hba *hba)
+ {
+-	ufshcd_writel(hba, 0, REG_UTP_TRANSFER_REQ_INT_AGG_CONTROL);
++	if (!IS_ENABLED(CONFIG_CMD_YLP_QEMU))
++		ufshcd_writel(hba, 0, REG_UTP_TRANSFER_REQ_INT_AGG_CONTROL);
+ }
+ 
+ /**
+@@ -419,8 +420,9 @@ static inline int ufshcd_get_lists_status(u32 reg)
+  */
+ static void ufshcd_enable_run_stop_reg(struct ufs_hba *hba)
+ {
+-	ufshcd_writel(hba, UTP_TASK_REQ_LIST_RUN_STOP_BIT,
+-		      REG_UTP_TASK_REQ_LIST_RUN_STOP);
++	if (!IS_ENABLED(CONFIG_CMD_YLP_QEMU))
++		ufshcd_writel(hba, UTP_TASK_REQ_LIST_RUN_STOP_BIT,
++			      REG_UTP_TASK_REQ_LIST_RUN_STOP);
+ 	ufshcd_writel(hba, UTP_TRANSFER_REQ_LIST_RUN_STOP_BIT,
+ 		      REG_UTP_TRANSFER_REQ_LIST_RUN_STOP);
+ }
+@@ -471,10 +473,13 @@ static int ufshcd_make_hba_operational(struct ufs_hba *hba)
+ 		      REG_UTP_TRANSFER_REQ_LIST_BASE_L);
+ 	ufshcd_writel(hba, upper_32_bits(dev_phys_to_bus(hba->dev, (phys_addr_t)(uintptr_t)(hba->utrdl))),
+ 		      REG_UTP_TRANSFER_REQ_LIST_BASE_H);
+-	ufshcd_writel(hba, lower_32_bits(dev_phys_to_bus(hba->dev, (phys_addr_t)(uintptr_t)(hba->utmrdl))),
+-		      REG_UTP_TASK_REQ_LIST_BASE_L);
+-	ufshcd_writel(hba, upper_32_bits(dev_phys_to_bus(hba->dev, (phys_addr_t)(uintptr_t)(hba->utmrdl))),
+-		      REG_UTP_TASK_REQ_LIST_BASE_H);
++	/* No task list exists in the single-tag PCI fixture. */
++	if (!IS_ENABLED(CONFIG_CMD_YLP_QEMU)) {
++		ufshcd_writel(hba, lower_32_bits(dev_phys_to_bus(hba->dev, (phys_addr_t)(uintptr_t)(hba->utmrdl))),
++			      REG_UTP_TASK_REQ_LIST_BASE_L);
++		ufshcd_writel(hba, upper_32_bits(dev_phys_to_bus(hba->dev, (phys_addr_t)(uintptr_t)(hba->utmrdl))),
++			      REG_UTP_TASK_REQ_LIST_BASE_H);
++	}
+ 
+ 	/*
+ 	 * Make sure base address and interrupt setup are updated before
+@@ -926,8 +931,9 @@ static int ufshcd_send_command(struct ufs_hba *hba, unsigned int task_tag)
+ 		enabled_intr_status = intr_status & hba->intr_mask;
+ 		ufshcd_writel(hba, intr_status, REG_INTERRUPT_STATUS);
+ 
+-		if (hba->max_pwr_info.info.pwr_rx != SLOWAUTO_MODE &&
+-		    hba->max_pwr_info.info.pwr_tx != SLOWAUTO_MODE) {
++		if (IS_ENABLED(CONFIG_CMD_YLP_QEMU) ||
++		    (hba->max_pwr_info.info.pwr_rx != SLOWAUTO_MODE &&
++		     hba->max_pwr_info.info.pwr_tx != SLOWAUTO_MODE)) {
+ 			if (get_timer(start) > QUERY_REQ_TIMEOUT) {
+ 				dev_err(hba->dev,
+ 					"Timedout waiting for UTP response\n");
+@@ -943,6 +949,10 @@ static int ufshcd_send_command(struct ufs_hba *hba, unsigned int task_tag)
+ 		}
+ 	} while (!(enabled_intr_status & UTP_TRANSFER_REQ_COMPL));
+ 
++	if (IS_ENABLED(CONFIG_CMD_YLP_QEMU) &&
++	    ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL))
++		panic("YLP STOP outstanding UTP request");
++
+ 	return 0;
+ }
+ 
+@@ -1035,6 +1045,8 @@ static int ufshcd_exec_dev_cmd(struct ufs_hba *hba, enum dev_cmd_type cmd_type,
+ 		return err;
+ 
+ 	err = ufshcd_send_command(hba, TASK_TAG);
++	if (IS_ENABLED(CONFIG_CMD_YLP_QEMU) && err)
++		panic("YLP STOP management transport %d", err);
+ 	if (err)
+ 		return err;
+ 
+@@ -1045,6 +1057,11 @@ static int ufshcd_exec_dev_cmd(struct ufs_hba *hba, enum dev_cmd_type cmd_type,
+ 	}
+ 
+ 	resp = ufshcd_get_req_rsp(hba->ucd_rsp_ptr);
++	if (IS_ENABLED(CONFIG_CMD_YLP_QEMU) &&
++	    (resp != (cmd_type == DEV_CMD_TYPE_NOP ? UPIU_TRANSACTION_NOP_IN :
++		      UPIU_TRANSACTION_QUERY_RSP) ||
++	     (be32_to_cpu(hba->ucd_rsp_ptr->header.dword_0) & 0xff) != TASK_TAG))
++		panic("YLP STOP mismatched management response");
+ 	switch (resp) {
+ 	case UPIU_TRANSACTION_NOP_IN:
+ 		break;
+@@ -1390,10 +1407,15 @@ static void ufshcd_init_desc_sizes(struct ufs_hba *hba)
+ 	if (err)
+ 		hba->desc_size.interc_desc = QUERY_DESC_INTERCONNECT_DEF_SIZE;
+ 
+-	err = ufshcd_read_desc_length(hba, QUERY_DESC_IDN_CONFIGURATION, 0,
+-				      &hba->desc_size.conf_desc);
+-	if (err)
+-		hba->desc_size.conf_desc = QUERY_DESC_CONFIGURATION_DEF_SIZE;
++	/* QEMU 11.1.2 rejects IDN 1. No configuration descriptor is
++	 * consumed by this restricted profile. Keep the unused default.
++	 */
++	if (!IS_ENABLED(CONFIG_CMD_YLP_QEMU)) {
++		err = ufshcd_read_desc_length(hba, QUERY_DESC_IDN_CONFIGURATION, 0,
++					      &hba->desc_size.conf_desc);
++		if (err)
++			hba->desc_size.conf_desc = QUERY_DESC_CONFIGURATION_DEF_SIZE;
++	}
+ 
+ 	err = ufshcd_read_desc_length(hba, QUERY_DESC_IDN_UNIT, 0,
+ 				      &hba->desc_size.unit_desc);
+@@ -1620,6 +1642,8 @@ static inline void prepare_prdt_desc(struct ufs_hba *hba,
+ {
+ 	dma_addr_t da = dev_phys_to_bus(hba->dev, (phys_addr_t)(uintptr_t)buf);
+ 
++	if (IS_ENABLED(CONFIG_CMD_YLP_QEMU))
++		entry->reserved = 0;
+ 	entry->size = cpu_to_le32(len) | GENMASK(1, 0);
+ 	entry->base_addr = cpu_to_le32(lower_32_bits(da));
+ 	entry->upper_addr = cpu_to_le32(upper_32_bits(da));
+@@ -1680,6 +1704,24 @@ static int ufs_scsi_exec(struct udevice *scsi_dev, struct scsi_cmd *pccb)
+ 	int ocs, result = 0;
+ 	u8 scsi_status;
+ 
++	if (IS_ENABLED(CONFIG_CMD_YLP_QEMU)) {
++		if (pccb->datalen > UFS_MAX_BYTES || pccb->datalen % 4)
++			return -EINVAL;
++		if (pccb->dma_dir != (pccb->datalen ? DMA_FROM_DEVICE : DMA_NONE))
++			return -EINVAL;
++		if (pccb->lun >= (IS_ENABLED(CONFIG_YLP_UFS_READER) ? 6 : 1) || pccb->target)
++			return -ENODEV;
++		switch (pccb->cmd[0]) {
++		case SCSI_INQUIRY:
++		case SCSI_TST_U_RDY:
++		case SCSI_RD_CAPAC10:
++		case SCSI_READ10:
++			break;
++		default:
++			return -EROFS;
++		}
++	}
++
+ 	pccb->status = 0;
+ 	pccb->sensedatalen = 0;
+ 
+@@ -1689,7 +1731,9 @@ static int ufs_scsi_exec(struct udevice *scsi_dev, struct scsi_cmd *pccb)
+ 
+ 	ufshcd_cache_flush(pccb->pdata, pccb->datalen);
+ 
+-	ufshcd_send_command(hba, TASK_TAG);
++	result = ufshcd_send_command(hba, TASK_TAG);
++	if (IS_ENABLED(CONFIG_CMD_YLP_QEMU) && result)
++		panic("YLP STOP SCSI transport %d", result);
+ 
+ 	ufshcd_cache_invalidate(pccb->pdata, pccb->datalen);
+ 
+@@ -1697,10 +1741,19 @@ static int ufs_scsi_exec(struct udevice *scsi_dev, struct scsi_cmd *pccb)
+ 	switch (ocs) {
+ 	case OCS_SUCCESS:
+ 		result = ufshcd_get_req_rsp(hba->ucd_rsp_ptr);
++		if (IS_ENABLED(CONFIG_CMD_YLP_QEMU) &&
++		    (result != UPIU_TRANSACTION_RESPONSE ||
++		     (be32_to_cpu(hba->ucd_rsp_ptr->header.dword_0) & 0xffff) !=
++		     ((pccb->lun << 8) | TASK_TAG)))
++			panic("YLP STOP mismatched SCSI response");
+ 		switch (result) {
+ 		case UPIU_TRANSACTION_RESPONSE:
+ 			result = ufshcd_get_rsp_upiu_result(hba->ucd_rsp_ptr);
+ 
++			if (IS_ENABLED(CONFIG_CMD_YLP_QEMU) &&
++			    pccb->cmd[0] != SCSI_TST_U_RDY &&
++			    (result || hba->ucd_rsp_ptr->sr.residual_transfer_count))
++				panic("YLP STOP incomplete read");
+ 			scsi_status = result & MASK_SCSI_STATUS;
+ 			if (scsi_status) {
+ 				pccb->status = scsi_status;
+@@ -1723,6 +1776,8 @@ static int ufs_scsi_exec(struct udevice *scsi_dev, struct scsi_cmd *pccb)
+ 		}
+ 		break;
+ 	default:
++		if (IS_ENABLED(CONFIG_CMD_YLP_QEMU) && pccb->cmd[0] == SCSI_READ10)
++			panic("YLP STOP read OCS %x", ocs);
+ 		dev_err(hba->dev, "OCS error from controller = %x\n", ocs);
+ 		return -EINVAL;
+ 	}
+@@ -2128,10 +2183,13 @@ static int ufshcd_complete_dev_init(struct ufs_hba *hba)
+ 		dev_err(hba->dev,
+ 			"%s reading fDeviceInit flag failed with error %d\n",
+ 			__func__, err);
+-	else if (flag_res)
++	else if (flag_res) {
+ 		dev_err(hba->dev,
+ 			"%s fDeviceInit was not cleared by the device\n",
+ 			__func__);
++		if (IS_ENABLED(CONFIG_CMD_YLP_QEMU))
++			return -ETIMEDOUT;
++	}
+ 
+ out:
+ 	return err;
+@@ -2176,7 +2234,8 @@ static int ufs_start(struct ufs_hba *hba)
+ 		return ret;
+ 	}
+ 
+-	ufshcd_set_dev_ref_clk(hba);
++	if (!IS_ENABLED(CONFIG_CMD_YLP_QEMU))
++		ufshcd_set_dev_ref_clk(hba);
+ 
+ 	if (ufshcd_get_max_pwr_mode(hba)) {
+ 		dev_err(hba->dev,
+@@ -2242,6 +2301,8 @@ int ufshcd_probe(struct udevice *ufs_dev, struct ufs_hba_ops *hba_ops)
+ 
+ 	/* Get UFS version supported by the controller */
+ 	hba->version = ufshcd_get_ufs_version(hba);
++	if (IS_ENABLED(CONFIG_CMD_YLP_QEMU) && hba->version != 0x410)
++		return -ENODEV;
+ 	if (hba->version != UFSHCI_VERSION_10 &&
+ 	    hba->version != UFSHCI_VERSION_11 &&
+ 	    hba->version != UFSHCI_VERSION_20 &&
+@@ -2352,6 +2413,9 @@ U_BOOT_DRIVER(ufs_scsi) = {
+ 
+ static int ufs_post_bind(struct udevice *dev)
+ {
++	if (IS_ENABLED(CONFIG_YLP_SM8850_BACKEND) &&
++	    !strcmp(dev->driver->name, "ylp_host"))
++		return device_bind_driver(dev, "ylp_sdb", "ylp_sdb", NULL);
+ 	return device_bind_driver(dev, "ufs_scsi", "ufs_scsi", NULL);
+ }
+ 
+diff --git a/drivers/ufs/ylp_read.c b/drivers/ufs/ylp_read.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..604bc0d2003a539d7920aa8a91db91e1cb6eb9a8
+--- /dev/null
++++ b/drivers/ufs/ylp_read.c
+@@ -0,0 +1,145 @@
++// SPDX-License-Identifier: GPL-2.0+
++/* Single UFS bus, cold entry, no rescan. Device identity is (bus,target,LU). */
++#include "ylp_screen.h"
++#include <blk.h>
++#include <dm.h>
++#include <part.h>
++#include <scsi.h>
++#include <ylp_boot.h>
++#include <ylp_gpt.h>
++#include <asm/unaligned.h>
++
++static struct udevice *active;
++static struct disk_partition volume;
++static enum { CLOSED, SCAN, TABLES, FILES } phase;
++
++int ylp_check_scsi(struct udevice *bus, struct scsi_cmd *cmd)
++{
++	u32 start, blocks;
++
++	if (bus != active || cmd->target || cmd->lun >= 6 ||
++	    cmd->dma_dir != (cmd->datalen ? DMA_FROM_DEVICE : DMA_NONE))
++		return -EPERM;
++	switch (cmd->cmd[0]) {
++	case SCSI_INQUIRY:
++	case SCSI_TST_U_RDY:
++	case SCSI_RD_CAPAC10:
++		return phase == SCAN ? 0 : -EPERM;
++	case SCSI_READ10:
++		break;
++	default:
++		return -EROFS;
++	}
++	start = get_unaligned_be32(cmd->cmd + 2);
++	blocks = get_unaligned_be16(cmd->cmd + 7);
++	if (!blocks || cmd->datalen != blocks * 4096)
++		return -EINVAL;
++	if (phase == TABLES) {
++		if (!ylp_gpt_extent(cmd->lun, start, blocks))
++			return -ERANGE;
++	} else if (phase != FILES || cmd->lun != 4 || start < volume.start ||
++		   (u64)start + blocks > volume.start + volume.size) {
++		return -ERANGE;
++	}
++	if (IS_ENABLED(CONFIG_CMD_YLP_QEMU))
++		printf("YLP READ lu=%u lba=%u blocks=%u\n", cmd->lun, start, blocks);
++	return 0;
++}
++
++static int read_bus(struct udevice *bus, const struct ylp_load_plan *plan)
++{
++	struct scsi_plat *plat = dev_get_uclass_plat(bus);
++	struct blk_desc *lus[6] = {};
++	struct udevice *child;
++	unsigned int n = 0;
++	int rc;
++
++	plat->max_id = 1;
++	plat->max_lun = ARRAY_SIZE(lus);
++	ylp_stage(53, "Scan six LUs");
++	phase = SCAN;
++	rc = scsi_scan_dev(bus, false);
++	if (rc)
++		return rc;
++	device_foreach_child(child, bus) {
++		struct blk_desc *blk;
++
++		if (device_get_uclass_id(child) != UCLASS_BLK)
++			continue;
++		blk = dev_get_uclass_plat(child);
++		if (!blk || blk->bdev != child || blk->uclass_id != UCLASS_SCSI ||
++		    blk->target || blk->lun >= ARRAY_SIZE(lus) || lus[blk->lun] ||
++		    blk->blksz != 4096 || blk->type || blk->removable)
++			return -ENODEV;
++		lus[blk->lun] = blk;
++		n++;
++		printf("YLP UFS lu=%u sectors=" LBAFU " block=%lu\n",
++		       blk->lun, blk->lba, blk->blksz);
++	}
++	if (n != ARRAY_SIZE(lus))
++		return -ENODEV;
++
++	ylp_stage(54, "Primary GPT");
++	phase = TABLES;
++#ifdef CONFIG_YLP_SM8850_BACKEND
++	rc = ylp_find_recovery(lus, &volume, &plan->target);
++#else
++	rc = ylp_find_recovery(lus, &volume, NULL);
++#endif
++	if (rc)
++		return rc;
++	ylp_stage(55, "recovery_a ext4");
++	phase = FILES;
++	return ylp_read_volume(lus[4], &volume, plan);
++}
++
++static int load_once(struct udevice *bus, const struct ylp_load_plan *plan)
++{
++	int rc;
++
++	if (!bus || !bus->parent || !plan || !plan->finish ||
++	    device_get_uclass_id(bus) != UCLASS_SCSI ||
++	    device_get_uclass_id(bus->parent) != UCLASS_UFS)
++		return -EINVAL;
++	if (active)
++		return -EALREADY;
++	active = bus;
++	rc = read_bus(bus, plan);
++	phase = CLOSED;
++	if (rc)
++		printf("YLP STOP read rc=%d\n", rc);
++	return rc;
++}
++
++#ifdef CONFIG_CMD_YLP_QEMU
++int ylp_ufs_read(struct udevice *bus, const struct ylp_load_plan *plan)
++{
++	if (!bus || !bus->parent || strcmp(bus->parent->driver->name, "ufs_pci") ||
++	    strcmp(bus->driver->name, "ufs_scsi"))
++		return -ENODEV;
++	return load_once(bus, plan);
++}
++#endif
++
++/* The board provider must supply its own strictly mapped SCSI transport.
++ * Never route SM8850 through the PCI or generic phys-to-bus implementation.
++ * Keep ownership on all exits. Loading is not permission to enter Linux.
++ */
++int ylp_sm8850_load(struct ylp_sm8850_state *state,
++		    const struct ylp_sm8850_ops *ops, void *ctx,
++		    struct udevice *bus, const struct ylp_load_plan *plan)
++{
++	int rc;
++
++	if (!bus || !bus->parent || !plan || !plan->finish ||
++	    device_get_uclass_id(bus) != UCLASS_SCSI ||
++	    device_get_uclass_id(bus->parent) != UCLASS_UFS ||
++	    !strcmp(bus->driver->name, "ufs_scsi") || active)
++		return -EINVAL;
++	rc = ylp_sm8850_start(state, ops, ctx);
++	if (rc)
++		return rc;
++	rc = load_once(bus, plan);
++	state->rc = rc;
++	return rc;
++}
+diff --git a/drivers/ufs/ylp_volume.c b/drivers/ufs/ylp_volume.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..25979c0d10cd3deef8b8b61c92cff545875e331c
+--- /dev/null
++++ b/drivers/ufs/ylp_volume.c
+@@ -0,0 +1,166 @@
++// SPDX-License-Identifier: GPL-2.0+
++/* Shared read-only volume contract. No board addresses or template here. */
++#include "ylp_screen.h"
++#include <blk.h>
++#include <ext4fs.h>
++#include <part.h>
++#include <stdio.h>
++#include <ylp_boot.h>
++#include <asm/cache.h>
++#include <linux/string.h>
++#include <u-boot/sha256.h>
++
++static u8 sector[4096] __aligned(ARCH_DMA_MINALIGN);
++
++static int clean_ext4(struct blk_desc *blk, struct disk_partition *part,
++		      const u8 *id)
++{
++	u32 *sb = (u32 *)(sector + 1024);
++	u16 *sb16 = (u16 *)sb;
++
++	if (blk_dread(blk, part->start, 1, sector) != 1)
++		return 0;
++	/* Boot volume profile: clean, no journal, filetype + extents only. */
++	return sb16[28] == EXT2_MAGIC && sb16[29] == 1 &&
++		sb[1] == part->size && sb[6] == 2 && sb16[44] == 256 &&
++		sb[23] == 0 && sb[24] == 0x42 && sb[25] == 3 &&
++		!memcmp(sb + 26, id, 16);
++}
++
++struct file_record {
++	u32 bytes;
++	u8 digest[32];
++};
++
++struct manifest {
++	u8 magic[8];
++	struct file_record files[3];
++	u8 digest[32];
++};
++
++static int exact(struct blk_desc *blk, struct disk_partition *part,
++		 const char *path, void *dst, u32 size)
++{
++	loff_t bytes, got;
++	int rc = -EINVAL;
++
++	if (ext4fs_probe(blk, part))
++		return -EIO;
++	if (!ext4fs_open(path, &bytes) && bytes == size &&
++	    !ext4fs_file->inode.size_high &&
++	    !ext4fs_read(dst, 0, size, &got) && got == size)
++		rc = 0;
++	ext4fs_close();
++	return rc;
++}
++
++static int verified(const void *data, u32 size, const u8 *expected)
++{
++	u8 digest[32];
++
++	sha256_csum_wd(data, size, digest, CHUNKSZ_SHA256);
++	return !memcmp(digest, expected, sizeof(digest));
++}
++
++#ifndef CONFIG_YLP_SM8850_BACKEND
++/* Neither paths nor addresses are selected by the contents of the disk. */
++static int load_slot(struct blk_desc *blk, struct disk_partition *part,
++		     bool candidate, const struct ylp_load_plan *plan)
++{
++	static const char *const files[] = { "Image", "board.dtb", "initramfs" };
++	const ulong *addr = plan->addr;
++	const u32 *limit = plan->limit;
++	const char *slot = candidate ? "candidate" : "stable";
++	struct manifest m __aligned(ARCH_DMA_MINALIGN);
++	u32 sizes[3];
++	char path[64];
++	int i;
++
++	snprintf(path, sizeof(path), "/boot/%s/manifest", slot);
++	if (exact(blk, part, path, &m, sizeof(m)) ||
++	    memcmp(m.magic, candidate ? "YLPv1-C\n" : "YLPv1-S\n", 8) ||
++	    !verified(&m, offsetof(struct manifest, digest), m.digest))
++		return -EINVAL;
++	for (i = 0; i < ARRAY_SIZE(files); ++i) {
++		u32 len = m.files[i].bytes;
++
++		snprintf(path, sizeof(path), "/boot/%s/%s", slot, files[i]);
++		if (!len || len > limit[i] || exact(blk, part, path, (void *)addr[i], len) ||
++		    !verified((void *)addr[i], len, m.files[i].digest)) {
++			printf("YLP REJECT %s\n", path);
++			return -EINVAL;
++		}
++		sizes[i] = len;
++		printf("YLP SHA256 OK %s %u\n", path, len);
++	}
++	return plan->finish(candidate, sizes);
++}
++
++#else
++/* One release per volume. The caller supplies sizes and digests from the
++ * sealed release record. Keep private boot arguments out of console output.
++ */
++static int load_release(struct blk_desc *blk, struct disk_partition *part,
++			const struct ylp_load_plan *plan)
++{
++	static const char *const paths[] = {
++		"/Image", "/board.dtb", "/initramfs.cpio.gz", "/cmdline"
++	};
++	static char args[1536] __aligned(ARCH_DMA_MINALIGN);
++	const struct ylp_target *t = &plan->target;
++	unsigned int i;
++	u32 n = t->bytes[3];
++
++	for (i = 0; i < ARRAY_SIZE(paths); i++) {
++		void *dest = i == 3 ? args : (void *)plan->addr[i];
++		u32 limit = i == 3 ? sizeof(args) : plan->limit[i];
++
++#ifdef CONFIG_YLP_ARMD_BOARD
++		ylp_stage(56 + i, paths[i]);
++#endif
++		if (!t->bytes[i] || t->bytes[i] > limit ||
++		    exact(blk, part, paths[i], dest, t->bytes[i]))
++			return -EBADMSG;
++#ifdef CONFIG_YLP_ARMD_BOARD
++		ylp_read_done(56 + i);
++#endif
++		if (!verified(dest, t->bytes[i], t->sha256[i]))
++			return -EBADMSG;
++	}
++	if (n < 2 || args[n - 1] != '\n' || memchr(args, '\n', n - 1) ||
++	    memchr(args, '\r', n) || memchr(args, 0, n))
++		return -EINVAL;
++	args[n - 1] = 0;
++	return plan->finish(t->generation, t->bytes, args);
++}
++#endif
++
++int ylp_read_volume(struct blk_desc *blk, struct disk_partition *part,
++		    const struct ylp_load_plan *plan)
++{
++#ifndef CONFIG_YLP_SM8850_BACKEND
++	u8 pref[ARCH_DMA_MINALIGN] __aligned(ARCH_DMA_MINALIGN);
++#endif
++
++	if (!plan || !plan->finish || blk->blksz != sizeof(sector) ||
++	    part->blksz != sizeof(sector) || part->size != 16384 ||
++	    !clean_ext4(blk, part, plan->fs_uuid)) {
++		puts("YLP STOP ext4\n");
++		return -EINVAL;
++	}
++#ifdef CONFIG_YLP_SM8850_BACKEND
++	return load_release(blk, part, plan);
++#else
++	if (exact(blk, part, "/boot.conf", pref, 2) || pref[1] != '\n' ||
++	    (pref[0] != 'C' && pref[0] != 'S')) {
++		puts("YLP STOP config\n");
++		return -EINVAL;
++	}
++	if (pref[0] == 'C') {
++		if (!load_slot(blk, part, true, plan))
++			return 0;
++		puts("YLP FALLBACK stable\n");
++	}
++	return load_slot(blk, part, false, plan);
++#endif
++}
+diff --git a/fs/fs_internal.c b/fs/fs_internal.c
+index ff27c564efcdab452e8ba7f5eab70f0aa43ccf0d..b9838d45b3b2a813c42b36392187b3b4c304d91e 100644
+--- a/fs/fs_internal.c
++++ b/fs/fs_internal.c
+@@ -60,13 +60,10 @@ int fs_devread(struct blk_desc *blk, struct disk_partition *partition,
+ 	/* read sector aligned part */
+ 	block_len = byte_len & ~(blk->blksz - 1);
+ 
+-	if (block_len == 0) {
+-		ALLOC_CACHE_ALIGN_BUFFER(u8, p, blk->blksz);
+-
+-		block_len = blk->blksz;
+-		blk_dread(blk, partition->start + sector, 1,
+-			  (void *)p);
+-		memcpy(buf, p, byte_len);
++	if (!block_len) {
++		if (blk_dread(blk, partition->start + sector, 1, sec_buf) != 1)
++			return 0;
++		memcpy(buf, sec_buf, byte_len);
+ 		return 1;
+ 	}
+ 
+diff --git a/include/ylp_armd_virt.h b/include/ylp_armd_virt.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..6c5d1708f6ac497625a09721d8ce17fc5f7bdbb0
+--- /dev/null
++++ b/include/ylp_armd_virt.h
+@@ -0,0 +1,14 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++/* QEMU-only ABI. All addresses are in the current 3 GiB virt RAM. */
++#ifndef __YLP_ARMD_VIRT_H
++#define __YLP_ARMD_VIRT_H
++
++/* AArch64 start.S stores these in .data before PIE fixups. */
++extern unsigned long saved_args[];
++
++#define YLP_RUNTIME_FDT		0xd5a67000UL
++#define YLP_CONTROL_COPY	0xae400000UL
++#define YLP_INPUT_LIMIT		0x100000UL
++#define YLP_ARM_RESUME		0xc7800040UL
++
++#endif
+diff --git a/include/ylp_boot.h b/include/ylp_boot.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..e2f2fcce754838e4a1d8c91db74c0926d119c294
+--- /dev/null
++++ b/include/ylp_boot.h
+@@ -0,0 +1,52 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++#ifndef __YLP_BOOT_H
++#define __YLP_BOOT_H
++
++#include <linux/types.h>
++#include <ylp_sm8850.h>
++
++struct blk_desc;
++struct disk_partition;
++struct scsi_cmd;
++struct udevice;
++
++/* Board targets are selected by the caller, never by disk metadata.
++ * GPT GUID is the raw 16-byte on-disk unique partition GUID (not type).
++ * The four records come from one trusted release: Image, board.dtb,
++ * initramfs.cpio.gz, cmdline. No cross-volume fallback.
++ */
++enum ylp_generation { YLP_CURRENT, YLP_PREVIOUS_MANUAL };
++
++struct ylp_target {
++	enum ylp_generation generation;
++	u8 guid[16];
++	u32 bytes[4];
++	u8 sha256[4][32];
++};
++
++/* Trusted caller reserves disjoint, DMA-safe ranges for Image, DTB, initramfs.
++ * finish validates the platform Image and prepares the runtime tree in RAM.
++ * It must return to the caller for controller shutdown before any jump.
++ */
++struct ylp_load_plan {
++	ulong addr[3];
++	u32 limit[3];
++	u8 fs_uuid[16];
++#ifdef CONFIG_YLP_SM8850_BACKEND
++	struct ylp_target target;
++	int (*finish)(enum ylp_generation generation, const u32 sizes[3],
++		      const char *cmdline);
++#else
++	int (*finish)(bool candidate, const u32 sizes[3]);
++#endif
++};
++
++int ylp_read_volume(struct blk_desc *blk, struct disk_partition *part,
++		    const struct ylp_load_plan *plan);
++int ylp_check_scsi(struct udevice *bus, struct scsi_cmd *cmd);
++int ylp_ufs_read(struct udevice *bus, const struct ylp_load_plan *plan);
++int ylp_sm8850_load(struct ylp_sm8850_state *state,
++		    const struct ylp_sm8850_ops *ops, void *ctx,
++		    struct udevice *bus, const struct ylp_load_plan *plan);
++
++#endif
+diff --git a/include/ylp_gpt.h b/include/ylp_gpt.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..26b1033f8124f525c0aa2d140aeaefe3be2e3fcc
+--- /dev/null
++++ b/include/ylp_gpt.h
+@@ -0,0 +1,17 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++#ifndef __YLP_GPT_H
++#define __YLP_GPT_H
++
++#include <linux/types.h>
++
++struct blk_desc;
++struct ylp_target;
++struct disk_partition;
++
++bool ylp_gpt_extent(unsigned int lu, u32 start, u32 blocks);
++
++/* Caller supplies verified LUs in numeric order. Publish part on success only. */
++int ylp_find_recovery(struct blk_desc *lus[6], struct disk_partition *part,
++		      const struct ylp_target *target);
++
++#endif

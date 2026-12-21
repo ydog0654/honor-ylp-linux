@@ -6,6 +6,9 @@ Use an x86-64 Linux host with Git and Nix. No tablet or proprietary
 firmware is needed. The [shell](../shell.nix) pins Nixpkgs and LLVM 21.
 Run from the repository root. Keep the same shell for the kernel commands.
 
+For U-Boot, start with the [separate U-Boot guide](../u-boot/README.md).
+It uses its own source repository, shell, compiler and output directory.
+
 ## 1. Prepare a clean source tree
 
 ```sh

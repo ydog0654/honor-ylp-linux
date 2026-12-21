@@ -1,0 +1,1708 @@
+diff --git a/Makefile b/Makefile
+index f7e0c5d16bb8e955dedef9730417bba30b99c8e3..12b6ee3c7c2c20ca47fb75c4d1bb636ed083b9ca 100644
+--- a/Makefile
++++ b/Makefile
+@@ -1297,6 +1297,11 @@ INPUTS-$(CONFIG_X86) += u-boot-x86-start16.bin u-boot-x86-reset16.bin \
+ 
+ LDFLAGS_u-boot += $(LDFLAGS_FINAL)
+ 
++ifeq ($(CONFIG_YLP_ARMD_BOARD),y)
++LDFLAGS_u-boot += --wrap=fdt_node_offset_by_phandle
++LDFLAGS_u-boot += --wrap=fdt_path_offset --wrap=fdt_parent_offset
++endif
++
+ # Avoid 'Not enough room for program headers' error on binutils 2.28 onwards.
+ LDFLAGS_u-boot += $(call ld-option, --no-dynamic-linker)
+ 
+diff --git a/arch/arm/cpu/armv8/exceptions.S b/arch/arm/cpu/armv8/exceptions.S
+index 504d566721c7ed980571a3f0534dd579250d6787..161e9dfd432107703dda4df1f0d96f64ddd98912 100644
+--- a/arch/arm/cpu/armv8/exceptions.S
++++ b/arch/arm/cpu/armv8/exceptions.S
+@@ -149,7 +149,18 @@ _restore_regs:
+ 	.align	7		 /* Current EL (SP_ELx) IRQ Handler */
+ 	stp	x29, x30, [sp, #-16]!
+ 	bl	_exception_entry
++#ifdef CONFIG_YLP_ARMD_BOARD
++	bl	ylp_gic_irq
++	cbz	w0, exception_exit
++	/* One real completion per window. Leave D/A/F and all other
++	 * interrupted state alone. exception_exit restores ELR, not SPSR.
++	 */
++	mrs	x1, spsr_el1
++	orr	x1, x1, #PSR_I_BIT
++	msr	spsr_el1, x1
++#else
+ 	bl	do_irq
++#endif
+ 	b	exception_exit
+ 
+ 	.align	7		 /* Current EL (SP_ELx) FIQ Handler */
+diff --git a/arch/arm/cpu/armv8/start.S b/arch/arm/cpu/armv8/start.S
+index 40c342e97e9ba70e0c1f8c3a82b86e8df94292ea..9b183c4907956ee75621fd5c5071320ec00b2dc8 100644
+--- a/arch/arm/cpu/armv8/start.S
++++ b/arch/arm/cpu/armv8/start.S
+@@ -18,7 +18,11 @@
+ 
+ .globl	_start
+ _start:
+-#if defined(CONFIG_LINUX_KERNEL_IMAGE_HEADER)
++#if defined(CONFIG_YLP_ARMD_BOARD)
++.globl ylp_armd_entry
++ylp_armd_entry:
++	b	ylp_armd_el1
++#elif defined(CONFIG_LINUX_KERNEL_IMAGE_HEADER)
+ #include <asm/boot0-linux-kernel-header.h>
+ #elif defined(CONFIG_ENABLE_ARM_SOC_BOOT0_HOOK)
+ /*
+diff --git a/drivers/ufs/ylp_armd.c b/drivers/ufs/ylp_armd.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..f7d496866b55e39e1331eeb1bf180f08b523d361
+--- /dev/null
++++ b/drivers/ufs/ylp_armd.c
+@@ -0,0 +1,284 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Fixed-base, pre-relocated U-Boot payload. Only the ARMd image is writable
++ * until the guest resource owner has obtained the requested memory.
++ */
++#include "ylp_screen.h"
++#include <asm/global_data.h>
++#include <dm.h>
++#include <dm/ofnode.h>
++#include <dm/root.h>
++#include <malloc.h>
++#include <linux/errno.h>
++#include <linux/libfdt.h>
++#include <linux/string.h>
++#include <ylp_armd.h>
++#include "ylp_native.h"
++
++DECLARE_GLOBAL_DATA_PTR;
++gd_t ylp_gd __aligned(64);
++volatile int ylp_status;
++
++#define CONTROL		(YLP_BASE + 0x100000UL)
++#define HEAP		(CONTROL + 0x20000UL)
++#define HEAP_SIZE	0xa0000UL
++
++/* The package is private. No lookup from cmdline, environment or disk. */
++struct selection {
++	u8 magic[8];
++	struct ylp_target target;
++	u8 fs_uuid[16];
++};
++
++static const void *firmware;
++static unsigned long firmware_size;
++static u32 tree_size;
++
++/* Only for the pre-device board check in this one ARMd invocation. */
++bool ylp_layout_checked(const void *blob, size_t size)
++{
++	return blob && blob == firmware && size == firmware_size;
++}
++
++/* The ARMd path owns two fully checked, immutable blobs until Linux.
++ * DM and the resource resolver both look up the same providers. Keep
++ * independent forward cursors and first matches, just as libfdt would
++ * find them. Never index the mutable output, or assume phandles are
++ * dense or shared across trees. Higher IDs still use normal libfdt.
++ */
++static struct phandle_index {
++	const void *tree;
++	int cursor;
++	int error;
++	unsigned int offset_plus_one[1024];
++	struct {
++		int parent, child;
++		unsigned int len;
++		char name[48];
++	} paths[64];
++	unsigned int used;
++} indexes[2];
++
++int __real_fdt_path_offset(const void *fdt, const char *path);
++int __wrap_fdt_path_offset(const void *fdt, const char *path);
++int __real_fdt_parent_offset(const void *fdt, int child);
++int __wrap_fdt_parent_offset(const void *fdt, int child);
++
++/* Cache successful, named child lookups only. libfdt still resolves
++ * unit addresses, ordering and ambiguous short names. The original
++ * spelling is copied since DM can supply temporary path strings.
++ */
++int __wrap_fdt_path_offset(const void *fdt, const char *path)
++{
++	struct phandle_index *idx = &indexes[fdt != indexes[0].tree];
++	const char *p = path;
++	int parent = 0;
++
++	if (!fdt || fdt != idx->tree || *p != '/')
++		return __real_fdt_path_offset(fdt, path);
++	while (*p) {
++		const char *name;
++		unsigned int len, i;
++		int child;
++
++		while (*p == '/')
++			p++;
++		if (!*p)
++			break;
++		name = p;
++		while (*p && *p != '/')
++			p++;
++		len = p - name;
++		for (i = 0; i < idx->used; i++)
++			if (idx->paths[i].parent == parent && idx->paths[i].len == len &&
++			    !memcmp(idx->paths[i].name, name, len))
++				break;
++		if (i != idx->used) {
++			parent = idx->paths[i].child;
++			continue;
++		}
++		child = fdt_subnode_offset_namelen(fdt, parent, name, len);
++		if (child < 0)
++			return child;
++		if (i < ARRAY_SIZE(idx->paths) && len <= sizeof(idx->paths[i].name)) {
++			idx->paths[i].parent = parent;
++			idx->paths[i].child = child;
++			idx->paths[i].len = len;
++			memcpy(idx->paths[i].name, name, len);
++			idx->used++;
++		}
++		parent = child;
++	}
++	return parent;
++}
++
++int __wrap_fdt_parent_offset(const void *fdt, int child)
++{
++	struct phandle_index *idx = &indexes[fdt != indexes[0].tree];
++	unsigned int i;
++
++	if (fdt && fdt == idx->tree)
++		for (i = 0; i < idx->used; i++)
++			if (idx->paths[i].child == child)
++				return idx->paths[i].parent;
++	return __real_fdt_parent_offset(fdt, child);
++}
++
++int __real_fdt_node_offset_by_phandle(const void *fdt, u32 handle);
++int __wrap_fdt_node_offset_by_phandle(const void *fdt, u32 handle);
++
++int __wrap_fdt_node_offset_by_phandle(const void *fdt, u32 handle)
++{
++	struct phandle_index *idx = &indexes[fdt != indexes[0].tree];
++
++	if (!fdt || fdt != idx->tree || !handle || handle >= ARRAY_SIZE(idx->offset_plus_one))
++		return __real_fdt_node_offset_by_phandle(fdt, handle);
++	while (!idx->offset_plus_one[handle]) {
++		u32 id;
++
++		if (idx->error)
++			return idx->error;
++		idx->cursor = fdt_next_node(fdt, idx->cursor, NULL);
++		if (idx->cursor < 0) {
++			idx->error = idx->cursor;
++			return idx->error;
++		}
++		id = fdt_get_phandle(fdt, idx->cursor);
++		if (id && id < ARRAY_SIZE(idx->offset_plus_one) && !idx->offset_plus_one[id])
++			idx->offset_plus_one[id] = idx->cursor + 1;
++	}
++	return idx->offset_plus_one[handle] - 1;
++}
++
++static int publish_stopped(void)
++{
++	void *out = (void *)YLP_FDT;
++	const fdt32_t *value;
++	int chosen, len, rc;
++
++	ylp_release_mark(YLP_REL_FDT);
++	if (!tree_size || tree_size > YLP_DT_MAX ||
++	    fdt_check_full(out, tree_size) || fdt_totalsize(out) != tree_size)
++		return -EBADMSG;
++	chosen = fdt_path_offset(out, "/chosen");
++	if (chosen < 0)
++		return chosen;
++	value = fdt_getprop(out, chosen, YLP_UFS_HANDOFF, &len);
++	if (!value || len != sizeof(*value) || fdt32_ld(value))
++		return -ESTALE;
++	ylp_release_mark(YLP_REL_SET);
++	rc = fdt_setprop_inplace_u32(out, chosen, YLP_UFS_HANDOFF, 1);
++	if (rc)
++		return rc;
++	ylp_release_mark(YLP_REL_CHK);
++	if (fdt_check_full(out, tree_size) || fdt_totalsize(out) != tree_size)
++		return -EBADMSG;
++	value = fdt_getprop(out, chosen, YLP_UFS_HANDOFF, &len);
++	return value && len == sizeof(*value) && fdt32_ld(value) == 1 ? 0 : -EIO;
++}
++
++static int finish(enum ylp_generation generation, const u32 sizes[3],
++		  const char *cmdline)
++{
++	int rc;
++
++	if (generation != YLP_CURRENT || tree_size)
++		return -EINVAL;
++	ylp_stage(60, "Image / build FDT");
++	rc = ylp_image((const void *)YLP_IMAGE, sizes[0]);
++	if (!rc)
++		rc = ylp_tree(firmware, (const void *)YLP_BOARD, sizes[1],
++			      cmdline, YLP_INITRD, sizes[2], (void *)YLP_FDT);
++	if (!rc)
++		tree_size = fdt_totalsize((void *)YLP_FDT);
++	return rc;
++}
++
++static int prepare_dm(void)
++{
++	const void *tree = (const void *)CONTROL;
++	u32 bytes = fdt_totalsize(tree);
++
++	if (bytes < sizeof(struct fdt_header) || bytes > HEAP - CONTROL ||
++	    fdt_check_full(tree, bytes))
++		return -EINVAL;
++	/* One invocation per image. Only ylp_layout-approved HLOS and the
++	 * package's control DT participate. Index storage is in zeroed BSS.
++	 */
++	indexes[0].tree = firmware;
++	indexes[1].tree = tree;
++	indexes[0].cursor = indexes[1].cursor = -1;
++	gd->fdt_blob = tree;
++	gd->relocaddr = YLP_BASE + 0x1000UL;
++	gd->reloc_off = gd->relocaddr;
++	gd->flags = GD_FLG_RELOC | GD_FLG_FULL_MALLOC_INIT;
++	mem_malloc_init(HEAP, HEAP_SIZE);
++	/* Register the control tree as ID 0 before the first DM lookup. */
++	oftree_reset();
++	/* Only the root. No full tree scan, command DB bind or RSC probe.
++	 * The owner's claim must authorize and bind its own suppliers.
++	 */
++	return dm_init(false);
++}
++
++int ylp_armd_main(const void *fw, unsigned long size)
++{
++	const struct selection *s = (const void *)(YLP_BASE + 0x100UL);
++	const struct ylp_owner *owner;
++	struct ylp_load_plan plan = {
++		.addr = { YLP_IMAGE, YLP_BOARD, YLP_INITRD },
++		.limit = { YLP_MAX, YLP_DT_MAX, YLP_MAX },
++		.finish = finish,
++	};
++	int rc;
++
++	static_assert(sizeof(*s) == 188);
++	static_assert(CONFIG_SYS_MALLOC_LEN == HEAP_SIZE);
++	ylp_stage(1, "EL1 / HLOS layout");
++	rc = ylp_layout(fw, (ulong)fw, size);
++	if (rc)
++		return rc;
++	/* Only the current release is sealed. Manual previous needs its
++	 * own known-good file set, never an automatic fallback.
++	 */
++	ylp_stage(2, "Selection");
++	if ((memcmp(s->magic, "YLP181CE", 8) && memcmp(s->magic, "YLP181CG", 8)) ||
++	    s->target.generation != YLP_CURRENT)
++		return -EBADMSG;
++	plan.target = s->target;
++	memcpy(plan.fs_uuid, s->fs_uuid, sizeof(plan.fs_uuid));
++	firmware = fw;
++	firmware_size = size;
++	owner = ylp_owner();
++	if (!owner || !owner->platform || !owner->release)
++		return -ENOSYS;
++	if (!memchr_inv(plan.fs_uuid, 0, sizeof(plan.fs_uuid)))
++		return -ENODATA;
++	/* Only a release sealed for the stopped-v1 receiver may use this
++	 * owner. The archived CE payload has no compatible receiver. */
++	if (memcmp(s->magic, "YLP181CG", 8))
++		return -EPROTONOSUPPORT;
++	ylp_stage(3, "Driver model");
++	rc = prepare_dm();
++	if (rc)
++		return rc;
++	rc = ylp_board_read(fw, size, &plan, owner->platform);
++	if (rc)
++		return rc;
++	if (!tree_size)
++		return -EPROTO;
++	ylp_stage(61, "Verified / stop HCI");
++	rc = ylp_board_finish_io();
++	if (!rc) {
++		ylp_stage(64, "Unmapped / release owner");
++		rc = owner->release(&plan);
++	}
++	if (!rc) {
++		ylp_stage(65, "Released / set handoff");
++		rc = publish_stopped();
++	}
++	if (rc)
++		return rc;
++	ylp_release_mark(YLP_REL_DONE);
++	ylp_stage(66, "Handoff 1 / jump Linux");
++	ylp_enter_linux((void *)YLP_FDT, YLP_IMAGE);
++}
+diff --git a/drivers/ufs/ylp_compose.h b/drivers/ufs/ylp_compose.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..f0ae244402fb2737917b559152fd1ead7dc50732
+--- /dev/null
++++ b/drivers/ufs/ylp_compose.h
+@@ -0,0 +1,219 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Linux baseline/entry179 84aa685bf46b470926a5ccace8307ce4034e9d29
++ * arch/arm64/kernel/ylp-handoff.h, lines 12..211 verbatim.
++ * Original SHA256 39860ecfb45b40e558aee9e9d084eaca1243b9b158790e8e375773b0ccb03cc2
++ * No built-in board DT or early kernel installation hook.
++ */
++#ifndef YLP_COMPOSE_H
++#define YLP_COMPOSE_H
++#ifndef __init
++#define __init
++#define YLP_LOCAL_INIT
++#endif
++
++static int __init ylp_same_property(const void *a, int an, const void *b, int bn,
++				     const char *name)
++{
++	int al, bl;
++	const void *av = fdt_getprop(a, an, name, &al);
++	const void *bv = fdt_getprop(b, bn, name, &bl);
++
++	return al == bl && (al == -FDT_ERR_NOTFOUND || (av && bv && !memcmp(av, bv, al)));
++}
++
++/* YLP-W00 VB firmware ABI. Accept a generic no-map reservation only when
++ * the complete original string list is present at that particular node.
++ * The common geometry checks below still apply to both carveouts.
++ */
++static int __init ylp_vendor_carveout(const void *fw, int node, const char *name)
++{
++	const char *compat;
++	int len;
++
++	compat = fdt_getprop(fw, node, "compatible", &len);
++	if (!compat)
++		return 0;
++	if (!strcmp(name, "rainbow_mem@ff300000")) {
++		static const char rainbow[] = "removed-dma-pool\0rainbow_mem";
++
++		return len == sizeof(rainbow) && !memcmp(compat, rainbow, len);
++	}
++	if (!strcmp(name, "bootfail_mem@ff700000")) {
++		static const char bootfail[] = "removed-dma-pool\0bootfail_mem";
++
++		return len == sizeof(bootfail) && !memcmp(compat, bootfail, len);
++	}
++	return 0;
++}
++
++/* The target lives in normal RAM. Only the fixed VB display reservation may
++ * gain no-map, so SimpleDRM can map its experiment aperture WC on arm64.
++ */
++static int __init ylp_splash_handoff(const void *fw, int mem, int reserved,
++				    const void *board, int ref)
++{
++	const char label[] = "cont_splash_region";
++	const fdt32_t *reg;
++	const void *value;
++	const char *status;
++	int len, i, node = -1;
++	int splash = fdt_subnode_offset(fw, reserved, "splash_region");
++	int peer = fdt_subnode_offset(board, ref, "splash_region");
++
++	if (splash < 0 || peer < 0)
++		return -FDT_ERR_NOTFOUND;
++	reg = fdt_getprop(fw, splash, "reg", &len);
++	if (!reg || len != 16 || fdt32_to_cpu(reg[0]) ||
++	    fdt32_to_cpu(reg[1]) != 0xfc800000 || fdt32_to_cpu(reg[2]) ||
++	    fdt32_to_cpu(reg[3]) != 0x02b00000)
++		return -FDT_ERR_BADVALUE;
++	value = fdt_getprop(fw, splash, "label", &len);
++	if (!value || len != sizeof(label) || memcmp(value, label, len))
++		return -FDT_ERR_BADVALUE;
++	fdt_getprop(fw, splash, "no-map", &len);
++	if (len != -FDT_ERR_NOTFOUND)
++		return -FDT_ERR_BADVALUE;
++	fdt_getprop(board, peer, "no-map", &len);
++	if (len)
++		return -FDT_ERR_BADVALUE;
++
++	reg = fdt_getprop(fw, mem, "reg", &len);
++	if (!reg || len < 16 || len % 16)
++		return -FDT_ERR_BADVALUE;
++	for (i = 0; i < len / 4; i += 4) {
++		uint64_t base = (uint64_t)fdt32_to_cpu(reg[i]) << 32 |
++				fdt32_to_cpu(reg[i + 1]);
++		uint64_t size = (uint64_t)fdt32_to_cpu(reg[i + 2]) << 32 |
++				fdt32_to_cpu(reg[i + 3]);
++
++		if (base <= 0xfc800000 && size >= 0xff300000 - base)
++			break;
++	}
++	if (i == len / 4)
++		return -FDT_ERR_BADLAYOUT;
++
++	while ((node = fdt_node_offset_by_compatible(fw, node, "simple-framebuffer")) >= 0) {
++		status = fdt_getprop(fw, node, "status", &len);
++		if (!status || (len == 3 && !memcmp(status, "ok", 3)) ||
++		    (len == 5 && !memcmp(status, "okay", 5)))
++			return -FDT_ERR_EXISTS;
++	}
++	return node == -FDT_ERR_NOTFOUND ? 0 : node;
++}
++
++/* Verify the memory contract against THIS boot before selecting the board DT. */
++static int __init ylp_compose(const void *fw, const void *board, void *out, int capacity)
++{
++	static const char *const geometry[] = {
++		"reg", "size", "alloc-ranges", "alignment", "no-map", "reusable",
++		"status", "compatible", "linux,cma-default"
++	};
++	int reserved = fdt_path_offset(fw, "/reserved-memory");
++	int ref = fdt_path_offset(board, "/reserved-memory");
++	int node, peer, prop, len, rc, count = 0;
++	const void *val;
++	const char *name;
++	int chosen = fdt_path_offset(fw, "/chosen");
++	int mem = fdt_path_offset(fw, "/memory");
++	const char expected[] = "YLP_W00_VB";
++	int addr, dst;
++	uint64_t base, size;
++
++	val = fdt_getprop(fw, fdt_path_offset(fw, "/rootparam"), "qcom,board_name", &len);
++	if (!val || len != sizeof(expected) || memcmp(val, expected, sizeof(expected)))
++		return -FDT_ERR_BADVALUE;
++
++	if (reserved < 0 || ref < 0 || mem < 0 || chosen < 0 ||
++	    fdt_address_cells(fw, 0) != 2 || fdt_size_cells(fw, 0) != 2 ||
++	    fdt_address_cells(fw, reserved) != 2 || fdt_size_cells(fw, reserved) != 2 ||
++	    !ylp_same_property(fw, reserved, board, ref, "ranges"))
++		return -FDT_ERR_BADLAYOUT;
++	rc = ylp_splash_handoff(fw, mem, reserved, board, ref);
++	if (rc)
++		return rc;
++	fdt_for_each_subnode(node, fw, reserved) {
++		const char *old_heap = "hypervisor_extended_heap_region@0xc3dd0000";
++		const char *new_heap = "hypervisor_extended_heap_region@c3dd0000";
++
++		name = fdt_get_name(fw, node, NULL);
++		peer = fdt_subnode_offset(board, ref, name);
++		if (peer == -FDT_ERR_NOTFOUND && !strcmp(name, old_heap)) {
++			if (fdt_subnode_offset(fw, reserved, new_heap) != -FDT_ERR_NOTFOUND)
++				return -FDT_ERR_BADLAYOUT;
++			peer = fdt_subnode_offset(board, ref, new_heap);
++		}
++		if (peer < 0)
++			return peer;
++		if (!strcmp(name, "trust_ui_vm_region@f3800000") ||
++		    !strcmp(name, "oem_vm_region@f7c00000")) {
++			fdt_getprop(fw, node, "guarantee", &len);
++			if (len != 0)
++				return -FDT_ERR_BADVALUE;
++		}
++		for (unsigned int i = 0; i < sizeof(geometry) / sizeof(geometry[0]); i++) {
++			if (!strcmp(name, "splash_region") && !strcmp(geometry[i], "no-map"))
++				continue;
++			if (!strcmp(geometry[i], "compatible") &&
++			    (!strcmp(name, "rainbow_mem@ff300000") ||
++			     !strcmp(name, "bootfail_mem@ff700000"))) {
++				fdt_getprop(board, peer, "compatible", &len);
++				if (len == -FDT_ERR_NOTFOUND) {
++					if (!ylp_vendor_carveout(fw, node, name))
++						return -FDT_ERR_BADVALUE;
++					continue;
++				}
++			}
++			if (!ylp_same_property(fw, node, board, peer, geometry[i]))
++				return -FDT_ERR_BADVALUE;
++		}
++		count++;
++	}
++	fdt_for_each_subnode(peer, board, ref)
++		count--;
++	if (count)
++		return -FDT_ERR_BADLAYOUT;
++
++	rc = fdt_open_into(board, out, capacity);
++	if (rc)
++		return rc;
++	addr = fdt_path_offset(out, "/memory@a0000000");
++	fdt_for_each_property_offset(prop, fw, mem) {
++		val = fdt_getprop_by_offset(fw, prop, &name, &len);
++		if (!val || !strcmp(name, "phandle") || !strcmp(name, "linux,phandle"))
++			continue;
++		rc = fdt_setprop(out, addr, name, val, len);
++		if (rc)
++			return rc;
++	}
++	val = fdt_getprop(fw, mem, "reg", &len);
++	if (!val || len < 16 || len % 16)
++		return -FDT_ERR_BADVALUE;
++	dst = fdt_path_offset(out, "/chosen");
++	fdt_for_each_property_offset(prop, fw, chosen) {
++		val = fdt_getprop_by_offset(fw, prop, &name, &len);
++		if (!val || !strncmp(name, "honor,entry", sizeof("honor,entry") - 1) ||
++		    !strcmp(name, "stdout-path") || !strcmp(name, "phandle") ||
++		    !strcmp(name, "linux,phandle"))
++			continue;
++		if ((!strcmp(name, "#address-cells") || !strcmp(name, "#size-cells") ||
++		     !strcmp(name, "ranges")) && !ylp_same_property(fw, chosen, out, dst, name))
++			return -FDT_ERR_BADVALUE;
++		rc = fdt_setprop(out, dst, name, val, len);
++		if (rc)
++			return rc;
++	}
++	for (int i = 0; i < fdt_num_mem_rsv(fw); i++) {
++		rc = fdt_get_mem_rsv(fw, i, &base, &size);
++		if (!rc)
++			rc = fdt_add_mem_rsv(out, base, size);
++		if (rc)
++			return rc;
++	}
++	return fdt_pack(out);
++}
++
++#ifdef YLP_LOCAL_INIT
++#undef YLP_LOCAL_INIT
++#undef __init
++#endif
++#endif
+diff --git a/drivers/ufs/ylp_entry.S b/drivers/ufs/ylp_entry.S
+new file mode 100644
+index 0000000000000000000000000000000000000000..34a465f083d8b21f1ff054968417ddfdfcb3c667
+--- /dev/null
++++ b/drivers/ufs/ylp_entry.S
+@@ -0,0 +1,161 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* entry181f EL1 contract. No stock reset vector or firmware ABI. */
++#include <ylp_armd.h>
++
++	/* D1. Entry176/177 splash, XRGB8888, 12800 bytes per line.
++	 * One cyan tile per passed guard group. No stack, dereference
++	 * of firmware pointers, display registers or dependence on gd.
++	 * x0-x8 are live. Fixed surface only on this board at EL1.
++	 */
++	.macro ylp_tile x, color=0xe8ff
++	mov	x9, #0xfc8b0000
++	movk	x9, #(0xb800 + \x * 4)
++	mov	w10, #(\color & 0xffff)
++	.if (\color >> 16)
++	movk	w10, #(\color >> 16), lsl #16
++	.endif
++	mov	w11, #40
++1:	mov	w12, #64
++2:	str	w10, [x9], #4
++	subs	w12, w12, #1
++	b.ne	2b
++	add	x9, x9, #3, lsl #12
++	add	x9, x9, #256
++	subs	w11, w11, #1
++	b.ne	1b
++	dsb	sy
++	.endm
++
++	/* Entry has proved I=0. Change only I on this PE. Translation,
++	 * data access attributes and the DMA contract stay unchanged.
++	 */
++	.macro ylp_icache_off
++	dsb	sy
++	mrs	x6, sctlr_el1
++	bic	x6, x6, #0x1000
++	msr	sctlr_el1, x6
++	isb
++	.endm
++
++	.text
++	.balign 4
++	.global ylp_armd_el1
++	.type ylp_armd_el1, %function
++ylp_armd_el1:
++	mrs	x4, daif
++	msr	daifset, #15
++	cmp	x4, #0x3c0
++	b.ne	.Lstop
++	mrs	x5, CurrentEL
++	cmp	x5, #4
++	b.ne	.Lstop
++	mrs	x5, SPSel
++	cbz	x5, .Lstop
++	mrs	x6, sctlr_el1
++	mov	w7, #0x1005
++	orr	w7, w7, #0x2000000
++	tst	w6, w7
++	b.ne	.Lstop
++	mrs	x5, mpidr_el1
++	and	x6, x5, #0xffffff
++	ubfx	x5, x5, #32, #8
++	orr	x6, x5, x6
++	cbnz	x6, .Lstop
++	ylp_tile 64
++	orr	x5, x1, x2
++	orr	x5, x5, x3
++	cbnz	x5, .Lstop
++
++	/* Fixed-up PIE, copied at the measured base plus one page. */
++	adrp	x6, __image_copy_start
++	add	x6, x6, :lo12:__image_copy_start
++	mov	x7, #YLP_BASE
++	add	x7, x7, #1, lsl #12
++	cmp	x6, x7
++	b.ne	.Lstop
++	ylp_tile 148
++	/* Keep the header loads inside the measured upper RAM bank. */
++	tst	x0, #7
++	b.ne	.Lstop
++	mov	x6, #0xc7a00000
++	cmp	x0, x6
++	b.lo	.Lstop
++	mov	x7, #0xd5ce0000
++	movk	x7, #0x8000
++	sub	x8, x7, #56
++	cmp	x0, x8
++	b.hi	.Lstop
++	ldr	w8, [x0]
++	mov	w9, #0x0dd0
++	movk	w9, #0xedfe, lsl #16
++	cmp	w8, w9
++	b.ne	.Lstop
++	ldr	w1, [x0, #4]
++	rev	w1, w1
++	cmp	w1, #56
++	b.lo	.Lstop
++	cmp	w1, #0x200, lsl #12
++	b.hi	.Lstop
++	add	x8, x0, x1
++	cmp	x8, x7
++	b.hi	.Lstop
++
++	/* No C code or relocated data access before the load-base check.
++	 * The packed 2 MiB image already includes zeroed BSS.
++	 */
++	ylp_tile 232
++	mov	sp, x6
++	adrp	x18, ylp_gd
++	add	x18, x18, :lo12:ylp_gd
++	/* The copied instruction stream is fixed for the whole invocation.
++	 * Use local instruction caching for libfdt, ext4 and the hashes.
++	 */
++	dsb	sy
++	ic	iallu
++	dsb	sy
++	isb
++	mrs	x6, sctlr_el1
++	orr	x6, x6, #0x1000
++	msr	sctlr_el1, x6
++	isb
++	bl	ylp_armd_main
++	ylp_icache_off
++	adrp	x1, ylp_status
++	str	w0, [x1, :lo12:ylp_status]
++	dsb	sy
++	bl	ylp_screen_stop
++.Lstop:
++	wfe
++	b	.Lstop
++	.size ylp_armd_el1, .-ylp_armd_el1
++
++	.global ylp_enter_linux
++	.type ylp_enter_linux, %function
++ylp_enter_linux:
++	msr	daifset, #15
++	mrs	x5, CurrentEL
++	cmp	x5, #4
++	b.ne	.Lbad_entry
++	ylp_icache_off
++	mrs	x6, sctlr_el1
++	mov	w7, #0x1005
++	orr	w7, w7, #0x2000000
++	tst	w6, w7
++	b.ne	.Lbad_entry
++	mov	x16, x1
++	mov	x1, xzr
++	mov	x2, xzr
++	mov	x3, xzr
++	dsb	sy
++	ic	iallu
++	dsb	sy
++	isb
++	/* Final guard passed. Preserve Linux x0-x3 and branch target x16.
++	 * This marks intent to branch, not execution in the kernel.
++	 */
++	ylp_tile 232, 0x74ffad
++	br	x16
++.Lbad_entry:
++	ylp_tile 232, 0xff756c
++	b	.Lstop
++	.size ylp_enter_linux, .-ylp_enter_linux
+diff --git a/drivers/ufs/ylp_layout.c b/drivers/ufs/ylp_layout.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..978b7513749c19837f1e0a6a3224520443b1ef57
+--- /dev/null
++++ b/drivers/ufs/ylp_layout.c
+@@ -0,0 +1,127 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Reuse the YLP EL1 RAM geometry checks. Physical ranges are a plan,
++ * never evidence that a resource was delegated to the caller.
++ */
++#ifdef YLP_HOST
++#include <stdint.h>
++#include <string.h>
++#include <libfdt.h>
++#else
++#include <linux/types.h>
++#include <linux/string.h>
++#include <linux/libfdt.h>
++#endif
++#include <ylp_armd.h>
++
++struct span { uint64_t lo, hi; };
++
++static int overlap(struct span a, struct span b)
++{
++	return a.lo < b.hi && b.lo < a.hi;
++}
++
++/* reg is a sequence of 4-byte aligned cells. This libfdt's fdt64_ld()
++ * assumes 8-byte alignment, which an MMU-off EL1 guest cannot rely on. */
++static uint64_t cells64(const fdt32_t *p)
++{
++	return ((uint64_t)fdt32_ld(p) << 32) | fdt32_ld(p + 1);
++}
++
++/* Do not narrow high banks or turn holes into RAM. Reject ambiguous ownership.
++ * The old initrd is still live, even though Linux will receive a new one. */
++static int memory_ok(const void *f, const struct span areas[], unsigned int count)
++{
++	int r = fdt_path_offset(f, "/reserved-memory"), n, node, children = 0, fixed = 0;
++	const fdt32_t *banks = fdt_getprop(f, fdt_path_offset(f, "/memory"), "reg", &n);
++
++	if (!banks || n != 22 * 16 || fdt_address_cells(f, 0) != 2 ||
++	    fdt_size_cells(f, 0) != 2 || fdt_address_cells(f, r) != 2 ||
++	    fdt_size_cells(f, r) != 2 || r < 0 || !fdt_getprop(f, r, "ranges", &n) || n ||
++	    fdt_num_mem_rsv(f) != 0)
++		return 0;
++	for (unsigned int i = 0; i < count; i++) {
++		int owner = 0;
++
++		if (areas[i].lo >= areas[i].hi)
++			return 0;
++		for (unsigned int j = 0; j < i; j++)
++			if (overlap(areas[i], areas[j]))
++				return 0;
++		for (int k = 0; k < 88; k += 4) {
++			uint64_t lo = cells64(banks + k), sz = cells64(banks + k + 2);
++			struct span bank = {lo, lo + sz};
++
++			if (bank.hi < lo)
++				return 0;
++			if (!sz || !overlap(areas[i], bank))
++				continue;
++			if (lo > areas[i].lo || bank.hi < areas[i].hi || ++owner != 1)
++				return 0;
++		}
++		if (!owner)
++			return 0;
++	}
++
++	fdt_for_each_subnode(node, f, r) {
++		const fdt32_t *reg = fdt_getprop(f, node, "reg", &n);
++		++children;
++		if (!reg && n == -FDT_ERR_NOTFOUND)
++			continue;
++		if (!reg || n != 16)
++			return 0;
++		uint64_t lo = cells64(reg), sz = cells64(reg + 2);
++		struct span region = {lo, lo + sz};
++		if (!sz && !lo)
++			continue;
++		if (region.hi <= lo)
++			return 0;
++		++fixed;
++		for (unsigned int i = 0; i < count; i++)
++			if (overlap(areas[i], region))
++				return 0;
++	}
++	return node == -FDT_ERR_NOTFOUND && children == 68 && fixed == 50;
++}
++
++int ylp_layout(const void *fw, unsigned long addr, unsigned int size)
++{
++	struct span areas[] = {
++		{ YLP_BASE, YLP_BASE + 0x200000 },
++		{ addr, addr + size },
++		{ YLP_IMAGE, YLP_IMAGE + YLP_MAX },
++		{ YLP_INITRD, YLP_INITRD + YLP_MAX },
++		{ YLP_FDT, YLP_FDT + YLP_DT_MAX },
++		{ YLP_BOARD, YLP_BOARD + YLP_DT_MAX },
++		{ 0, 0 },
++	};
++	unsigned int count = sizeof(areas) / sizeof(areas[0]) - 1;
++	int node, n, m;
++	const fdt32_t *start, *end;
++
++	if (addr < YLP_BASE + 0x200000 || addr > 0xd5ce8000 ||
++	    size > 0xd5ce8000 - addr || (addr & 7) || size < 56 ||
++	    size > 0x200000 || fdt_check_full(fw, size) || fdt_totalsize(fw) != size)
++		return -FDT_ERR_BADLAYOUT;
++	node = fdt_path_offset(fw, "/chosen");
++	if (node < 0)
++		return node;
++	start = fdt_getprop(fw, node, "linux,initrd-start", &n);
++	end = fdt_getprop(fw, node, "linux,initrd-end", &m);
++	if (start && end && n == 8 && m == 8) {
++		areas[count++] = (struct span){ cells64(start), cells64(end) };
++	} else if (n != -FDT_ERR_NOTFOUND || m != -FDT_ERR_NOTFOUND) {
++		return -FDT_ERR_BADVALUE;
++	}
++	return memory_ok(fw, areas, count) ? 0 : -FDT_ERR_BADLAYOUT;
++}
++
++int ylp_image(const void *image, unsigned int bytes)
++{
++	const uint64_t *h = image;
++
++	if (bytes < 64 || bytes > YLP_MAX || ((uintptr_t)image & 7) ||
++	    memcmp((const char *)image + 56, "ARM\x64", 4) ||
++	    h[1] || h[2] < bytes || h[2] > YLP_MAX || h[3] != 10)
++		return -FDT_ERR_BADVALUE;
++	return 0;
++}
+diff --git a/drivers/ufs/ylp_screen.c b/drivers/ufs/ylp_screen.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..88c22bf1b14bfac8cf4ca093fb35e45c7c79b694
+--- /dev/null
++++ b/drivers/ufs/ylp_screen.c
+@@ -0,0 +1,608 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* YLP-W00 uses the same XRGB8888 scanout Linux simpledrm consumes.
++ * CPU stores only. No modeset, resource acquisition, heap or printf.
++ */
++#include <video_font_8x16.h>
++#include <ylp_sm8850.h>
++#include <ylp_qmp.h>
++#include <linux/errno.h>
++#include "ylp_screen.h"
++
++#define WIDTH 3200
++#define HEIGHT 2136
++#define SCALE 3
++#define CW (8 * SCALE)
++#define CH (16 * SCALE)
++#define FB ((volatile unsigned int *)0xfc800000UL)
++#define BG 0x00091321
++#define FG 0x00f4f8ff
++#define CYAN 0x0000e8ff
++#define GREEN 0x0074ffad
++#define RED 0x00ff756c
++#define ROWS 24
++#define COLS 3
++#define LIMIT 36
++#define PITCH 1032
++#define X(n) (64 + (((n) - 1) / ROWS) * PITCH)
++#define Y(n) (176 + (((n) - 1) % ROWS) * 72)
++
++_Static_assert(sizeof(unsigned int) == 4, "splash pixel size");
++_Static_assert(X(ROWS * COLS) + LIMIT * CW <= WIDTH, "screen width");
++_Static_assert(Y(ROWS) + CH < 1960 && 1960 + CH <= HEIGHT, "screen height");
++_Static_assert(WIDTH * HEIGHT * 4 == 0x1a13000, "simple-framebuffer size");
++
++volatile unsigned int ylp_last_stage;
++static int stopped;
++
++static void paint(unsigned int x, unsigned int y, const char *text, unsigned int color)
++{
++	unsigned int i, dx, dy;
++
++	if (x > WIDTH - CW || y > HEIGHT - CH)
++		return;
++	for (i = 0; i < LIMIT && text[i] && x <= WIDTH - CW; i++, x += CW) {
++		const unsigned char *glyph = video_fontdata_8x16 + (unsigned char)text[i] * 16;
++
++		for (dy = 0; dy < CH; dy++) {
++			volatile unsigned int *p = FB + (y + dy) * WIDTH + x;
++			unsigned int mask = glyph[dy / SCALE];
++
++			for (dx = 0; dx < CW; dx++)
++				p[dx] = (mask & (128U >> (dx / SCALE))) ? color : BG;
++		}
++	}
++}
++
++static void commit(void)
++{
++	asm volatile("dsb sy" : : : "memory");
++}
++
++/* Sample before drawing. Defer five times until both resets are released. */
++static void draw_ms(unsigned int id, unsigned long ms)
++{
++	char digits[] = "------";
++	int i;
++
++	if (ms < 1000000)
++		for (i = 5; i >= 0; i--, ms /= 10)
++			digits[i] = '0' + ms % 10;
++	paint(X(id) + (id == 40 ? 36 : 29) * CW, Y(id), digits, CYAN);
++}
++
++static unsigned long boot_ms(unsigned int id)
++{
++	static unsigned long start, hz;
++	unsigned long now, ms = 1000000;
++
++	asm volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(now) : : "memory");
++	if (id == 1) {
++		start = now;
++		asm volatile("mrs %0, cntfrq_el0" : "=r"(hz));
++	}
++	if (hz && now >= start && now - start < hz * 1000)
++		ms = (now - start) * 1000 / hz;
++	return ms;
++}
++
++static void elapsed(unsigned int id)
++{
++	static unsigned long reset[5];
++	unsigned long ms = boot_ms(id);
++	unsigned int i;
++
++	if (id >= 34 && id <= 38) {
++		reset[id - 34] = ms;
++		return;
++	}
++	if (id == 39)
++		for (i = 0; i < 5; i++)
++			draw_ms(34 + i, reset[i]);
++	draw_ms(id, ms);
++}
++
++/* One mark after each completed load in the initial geometry check. */
++void ylp_smmu_read_done(unsigned int index)
++{
++	if (ylp_last_stage == 16 && index < 4 && !stopped) {
++		paint(X(16) + (20 + index) * CW, Y(16), "+", GREEN);
++		commit();
++	}
++}
++
++static void digits_at(unsigned int x, unsigned int y, unsigned int value,
++		      unsigned int base, unsigned int width)
++{
++	char text[9], *p = text + sizeof(text) - 1;
++
++	*p = 0;
++	while (width--) {
++		*--p = "0123456789ABCDEF"[value % base];
++		value /= base;
++	}
++	paint(x, y, p, GREEN);
++}
++
++static void number(unsigned int row, unsigned int col, unsigned int value,
++		   unsigned int base, unsigned int width)
++{
++	digits_at(X(row) + col * CW, Y(row), value, base, width);
++}
++
++/* Reuse the six SMMU rows after HCI stop. Capture before painting.
++ * Each cell is an entry time, with the previous cell acknowledged only
++ * after its call succeeded. Never read device registers from this path.
++ */
++#define REL_X(i) (X(67) + ((i) % 3) * 14 * CW)
++#define REL_Y(i) (Y(67 + (i) / 3))
++static unsigned int rel_next;
++
++void ylp_release_mark(enum ylp_release_step n)
++{
++	static const char names[YLP_REL_DONE][5] = {
++		"SID", "TLB", "DATA", "CMD", "TM", "TR",
++		"RST", "PTE", "OFF", "SYNC", "ICC", "PD",
++		"L1D", "CLK", "GPIO", "FDT", "SET", "CHK",
++	};
++	unsigned int id = ylp_last_stage, i;
++	unsigned long ms;
++	char digits[] = "------";
++
++	_Static_assert(REL_X(17) + 12 * CW <= WIDTH && REL_Y(17) == Y(72),
++		       "release grid bounds");
++	if (stopped || id < 63 || id > 65 || n != rel_next || n > YLP_REL_DONE)
++		return;
++	ms = boot_ms(id);
++	if (!n) {
++		for (i = 67; i <= 72; i++)
++			paint(X(i), Y(i), "                                    ", BG);
++	} else {
++		paint(REL_X(n - 1), REL_Y(n - 1), "+", GREEN);
++	}
++	if (n < YLP_REL_DONE) {
++		paint(REL_X(n), REL_Y(n), ">", CYAN);
++		paint(REL_X(n) + CW, REL_Y(n), names[n], FG);
++		if (ms < 1000000)
++			for (i = 6; i; ms /= 10)
++				digits[--i] = '0' + ms % 10;
++		paint(REL_X(n) + 6 * CW, REL_Y(n), digits, CYAN);
++	}
++	rel_next++;
++	commit();
++}
++
++/* The unused strip above row 1 holds the four initial CBCR words, both
++ * RCG configurations and the current action. Keep it out of BCR timing.
++ */
++void ylp_clock_word(unsigned int index, const char *name, unsigned int value)
++{
++	unsigned int x = X(1 + ROWS * (index / 2)) + (index % 2) * (index < 4 ? 15 : 12) * CW;
++
++	if (index >= 6 || ylp_last_stage != 22 || stopped)
++		return;
++	paint(x, 112, name, CYAN);
++	digits_at(x + (index < 4 ? 4 : 3) * CW, 112, value, 16, 8);
++	commit();
++}
++
++void ylp_clock_mark(const char *name, unsigned int value)
++{
++	unsigned int x = X(49) + 24 * CW;
++
++	if (ylp_last_stage != 22 || stopped)
++		return;
++	paint(x, 112, "    ", CYAN);
++	paint(x, 112, name, CYAN);
++	digits_at(x + 5 * CW, 112, value, 16, 8);
++	commit();
++}
++
++/* Rows 67..72 stay visible through stage 66. In classic mode bit 31
++ * is VALID and the stream mask occupies bits 30:16.
++ */
++void ylp_smmu_match(unsigned int slot, unsigned int smr, unsigned int s2cr,
++		    unsigned int banks)
++{
++	static const char *const types[] = { "TRANS", "BYPASS", "FAULT", "RSVD" };
++	unsigned int mask = (smr >> 16) & 0x7fff;
++	unsigned int type = (s2cr >> 16) & 3;
++	unsigned int cb = s2cr & 0xff;
++
++	if (ylp_last_stage != 17 || stopped)
++		return;
++	paint(X(67), Y(67), "UFS 0060  SLOT", CYAN);
++	number(67, 15, slot, 10, 3);
++	paint(X(67) + 20 * CW, Y(67), mask ? "MASKED" : "EXACT", FG);
++	paint(X(68), Y(68), "SMR", CYAN);
++	number(68, 5, smr, 16, 8);
++	paint(X(68) + 15 * CW, Y(68), "ID", CYAN);
++	number(68, 18, smr & 0xffff, 16, 4);
++	paint(X(68) + 24 * CW, Y(68), "MASK", CYAN);
++	number(68, 29, mask, 16, 4);
++	paint(X(69), Y(69), "S2CR", CYAN);
++	number(69, 5, s2cr, 16, 8);
++	paint(X(69) + 15 * CW, Y(69), types[type], FG);
++	if (!type) {
++		paint(X(69) + 22 * CW, Y(69), "CB", CYAN);
++		if (cb < banks)
++			number(69, 25, cb, 10, 3);
++		else
++			paint(X(69) + 25 * CW, Y(69), "INVALID", RED);
++	}
++	commit();
++}
++
++void ylp_cb0_show(const struct ylp_cb0_report *r)
++{
++	paint(X(70), Y(70), "UFS     CB0     LIVE", CYAN);
++	number(70, 4, r->hits, 10, 3);
++	number(70, 12, r->refs, 10, 3);
++	number(70, 21, r->live, 10, 3);
++	paint(X(71), Y(71), "CR0           CBAR", CYAN);
++	number(71, 4, r->cr0, 16, 8);
++	number(71, 19, r->cbar, 16, 8);
++	paint(X(72), Y(72), "CBA2R           SCTLR", CYAN);
++	number(72, 6, r->cba2r, 16, 8);
++	number(72, 22, r->sctlr, 16, 8);
++	commit();
++}
++
++/* One summary after selection or exhaustion. Never print roots or DMA
++ * addresses. Show the selected SCTLR, or the first unrouted one on error.
++ */
++void ylp_bank_scan(const unsigned int *skip, unsigned int sample, unsigned int ctl)
++{
++	unsigned int i;
++
++	_Static_assert(YLP_CB_FREE == 7, "skip counters");
++	paint(X(25), 56, "SKIP R   M   V   F   T   P   X", CYAN);
++	for (i = 0; i < YLP_CB_FREE; i++)
++		digits_at(X(25) + (6 + 4 * i) * CW, 56, skip[i], 10, 2);
++	if (sample) {
++		paint(X(49), 56, "CB     CTL", CYAN);
++		digits_at(X(49) + 3 * CW, 56, sample, 10, 3);
++		digits_at(X(49) + 11 * CW, 56, ctl, 16, 8);
++	}
++	commit();
++}
++
++void ylp_s1_issue(const char *field)
++{
++	paint(X(49) + 20 * CW, 56, field, RED);
++	commit();
++}
++
++void ylp_selected_bank(unsigned int bank, const char *format, const char *bits)
++{
++	paint(X(70) + 26 * CW, Y(70), "NEW", CYAN);
++	number(70, 30, bank, 10, 3);
++	/* Report only the old format and which bits were nonzero. */
++	paint(X(71) + 28 * CW, Y(71), format, CYAN);
++	paint(X(71) + 32 * CW, Y(71), bits, GREEN);
++	commit();
++}
++
++/* The marker means entered. Only advance after the previous call returned
++ * successfully. The final Linux marker records intent, never kernel entry.
++ */
++static void label(unsigned int id, const char *name)
++{
++	char digits[] = { '0' + id / 10, '0' + id % 10, ' ', 0 };
++
++	paint(X(id) + CW, Y(id), digits, CYAN);
++	paint(X(id) + 4 * CW, Y(id), name, FG);
++}
++
++void ylp_stage(unsigned int id, const char *name)
++{
++	unsigned int prev = ylp_last_stage;
++
++	if (!id || id > ROWS * COLS || stopped)
++		return;
++	elapsed(id);
++	if (!prev)
++		paint(344, 56, "YLP D17  ARMd / U-Boot   ms", CYAN);
++	if (prev && prev <= ROWS * COLS)
++		paint(X(prev), Y(prev), "+", GREEN);
++	ylp_last_stage = id;
++	if (name)
++		label(id, name);
++	paint(X(id), Y(id), ">", CYAN);
++	commit();
++}
++
++void ylp_sm_stage(unsigned int step)
++{
++	static const char *const names[] = {
++		[YLP_SM_MX_HELD] = "MX held",
++		[YLP_SM_RAILS] = "SPMI rails",
++		[YLP_SM_D4_FAST] = "L4D FAST",
++		[YLP_SM_PHY_SUPPLIERS] = "PHY supplies",
++		[YLP_SM_HOST_CLOCKS] = "Host clocks",
++		[YLP_SM_VCC_VCCQ] = "VCC / VCCQ",
++		[YLP_SM_INHERITED] = "Inherited HCI",
++		[YLP_SM_TR_STOP] = "Stop inherited TR",
++		[YLP_SM_HCE_STOP] = "Stop inherited HCE",
++		[YLP_SM_ICC_G5B] = "ICC vote",
++		[YLP_SM_MAP_DESCRIPTORS] = "Map descriptors",
++		[YLP_SM_PHY_INIT_MODE] = "PHY mode",
++		[YLP_SM_DEVICE_ASSERT] = "Device reset assert",
++		[YLP_SM_BCR_ASSERT] = "Host BCR assert",
++		[YLP_SM_BCR_RELEASE] = "Host BCR release",
++		[YLP_SM_QMP_POWER] = "QMP power",
++		[YLP_SM_DEVICE_RELEASE] = "Device reset release",
++		[YLP_SM_BEFORE_IRQ] = "Post-reset HCI",
++		[YLP_SM_PRIVATE_IRQ] = "GIC SPI 265",
++		[YLP_SM_QMP_CALIBRATE] = "QMP calibrate",
++		[YLP_SM_TX0_CLK] = "TX0 clock",
++		[YLP_SM_RX0_CLK] = "RX0 clock",
++		[YLP_SM_RX1_CLK] = "RX1 clock",
++		[YLP_SM_HCE_ENABLE] = "HCE / UIC ready",
++		[YLP_SM_LINK_STARTUP] = "Link startup",
++		[YLP_SM_SDB] = "SDB lists",
++		[YLP_SM_NOP] = "First NOP",
++		[YLP_SM_FDEVICE_SET] = "fDeviceInit set",
++		[YLP_SM_FDEVICE_WAIT] = "fDeviceInit wait",
++		[YLP_SM_READ_DESCRIPTORS] = "Descriptors",
++		[YLP_SM_REFCLK_READ] = "Ref clock"
++	};
++	unsigned int i;
++
++	_Static_assert(YLP_SM_READY == 33, "UFS screen step numbering");
++	if (!step || step >= YLP_SM_READY)
++		return;
++	_Static_assert(YLP_SM_HCE_STOP == 9 && YLP_SM_DMA_DOMAIN == 10,
++		       "board stop before S1 switch");
++	if (step < YLP_SM_DMA_DOMAIN) {
++		ylp_stage(17 + step, names[step]);
++		return;
++	}
++	/* The board action emits 27..30 for the S1 transition. */
++	if (step == YLP_SM_DMA_DOMAIN)
++		return;
++	/* Prepare text before reset. While held touch just the two glyphs.
++	 * The order, minimum delays and all waits remain those of the driver.
++	 */
++	if (step == YLP_SM_DEVICE_ASSERT)
++		for (i = step; i <= YLP_SM_DEVICE_RELEASE; i++)
++			label(20 + i, names[i]);
++	ylp_stage(20 + step, step >= YLP_SM_DEVICE_ASSERT && step <= YLP_SM_DEVICE_RELEASE ?
++		  (const char *)0 : names[step]);
++}
++
++void ylp_screen_stop(int rc)
++{
++	unsigned int id = ylp_last_stage;
++	unsigned int v = rc < 0 ? 0U - (unsigned int)rc : (unsigned int)rc;
++	char error[13], *p = error + sizeof(error);
++	char msg[] = "STOP 00   rc";
++
++	if (stopped)
++		return;
++	stopped = 1;
++	msg[5] = '0' + id / 10;
++	msg[6] = '0' + id % 10;
++	*--p = 0;
++	do {
++		*--p = '0' + v % 10;
++		v /= 10;
++	} while (v);
++	if (rc < 0)
++		*--p = '-';
++	if (id && id <= ROWS * COLS)
++		paint(X(id), Y(id), "!", RED);
++	if (rel_next && rel_next <= YLP_REL_DONE)
++		paint(REL_X(rel_next - 1), REL_Y(rel_next - 1), "!", RED);
++	paint(64, 1960, msg, RED);
++	paint(64 + 13 * CW, 1960, p, RED);
++	commit();
++}
++
++/* The footer stays clear of STOP and the SMMU rows. Use the captured
++ * values only. The display never accesses the interrupt controller.
++ */
++void ylp_irq_sample(unsigned int index, unsigned int value)
++{
++	static const char *const names[] = { "D", "T", "Y", "A", "R", "W" };
++	unsigned int x = X(25) + index * 11 * CW;
++
++	if (ylp_last_stage != 40 || stopped || index >= 6)
++		return;
++	paint(x, 1960, names[index], CYAN);
++	digits_at(x + 2 * CW, 1960, value, 16, 8);
++	commit();
++}
++
++void ylp_irq_read(const char *field)
++{
++	if (ylp_last_stage != 40 || stopped)
++		return;
++	paint(X(40) + 18 * CW, Y(40), field, CYAN);
++	commit();
++}
++
++void ylp_irq_initial(int group1, int edge)
++{
++	if (ylp_last_stage != 40 || stopped)
++		return;
++	paint(X(25) + 66 * CW, 1960, group1 ? "G1 " : "G0 ", CYAN);
++	paint(X(25) + 69 * CW, 1960, edge ? "EDGE" : "LEVEL", CYAN);
++	commit();
++}
++
++void ylp_irq_result(const char *field, unsigned int value, int rc)
++{
++	unsigned int x = X(40) + 18 * CW;
++
++	if (ylp_last_stage != 40 || stopped)
++		return;
++	paint(x, Y(40), "        ", CYAN);
++	paint(x, Y(40), field, rc ? RED : CYAN);
++	digits_at(x + 9 * CW, Y(40), value, 16, 8);
++	commit();
++}
++
++/* Only the first failure may stop a row. The controls are sampled in
++ * order. An all-ones sample or a READY timeout ends the trace there.
++ * The renderer performs no MMIO reads and runs after the sequence.
++ */
++void ylp_cal_result(const struct ylp_qmp *phy, unsigned int cfg1, unsigned int cfg0, int rc)
++{
++	static const char *const names[] = { "RESET", "START", "READY", "CFG1", "CFG0" };
++	const unsigned int samples[] = { phy->reset, phy->start, phy->ready, cfg1, cfg0 };
++	const char *result = rc ? "PHASE" : "READY";
++	unsigned int i, x;
++
++	_Static_assert(sizeof(names) / sizeof(names[0]) == sizeof(samples) / sizeof(samples[0]),
++		       "calibration samples");
++	_Static_assert(Y(ROWS) + CH < 1896 && 1896 + CH < 1960, "calibration row");
++	if (ylp_last_stage != 41 || stopped)
++		return;
++	if (!rc || rc == -EIO || rc == -ETIMEDOUT) {
++		for (i = 0; i < sizeof(samples) / sizeof(samples[0]); i++) {
++			x = X(1) + 16 * i * CW;
++			paint(x, 1896, names[i], CYAN);
++			digits_at(x + 6 * CW, 1896, samples[i], 16, 8);
++			if (samples[i] == ~0U || (i == 2 && rc == -ETIMEDOUT)) {
++				result = names[i];
++				break;
++			}
++		}
++	}
++	paint(X(41) + 18 * CW, Y(41), result, rc ? RED : GREEN);
++	commit();
++}
++
++/* In local mode only D and T occupy the footer. Preserve the failing
++ * sample without re-reading the device or acknowledging any error.
++ */
++void ylp_poll_error(unsigned int expected, unsigned int is, unsigned int db)
++{
++	unsigned int x = X(25) + 22 * CW;
++
++	paint(x, 1960, "EXP          IS           DB", RED);
++	digits_at(x + 4 * CW, 1960, expected, 16, 8);
++	digits_at(x + 17 * CW, 1960, is, 16, 8);
++	digits_at(x + 30 * CW, 1960, db, 16, 8);
++	commit();
++}
++
++/* Keep the link trace on success. A failed speed change supersedes it. */
++void ylp_link_result(unsigned int op, unsigned int attr, const char *point,
++		     unsigned int status, const unsigned int *layers, int rc)
++{
++	static const char *const names[] = { "PA", "DL", "NL", "TL", "DME" };
++	unsigned int color = rc ? RED : GREEN;
++	unsigned int id = ylp_last_stage, i, x;
++
++	_Static_assert(2016 + CH <= HEIGHT, "UIC trace height");
++	if ((id != 46 && id != 52) || stopped)
++		return;
++	if (id == 52 && !rc) {
++		paint(X(52) + 18 * CW, Y(52), "HS-G1B", GREEN);
++		commit();
++		return;
++	}
++	paint(X(id) + 18 * CW, Y(id), point, color);
++	if (id == 52 && !layers)
++		for (i = 0; i < 5; i++)
++			paint(64 + (30 + 14 * i) * CW, 2016, "            ", BG);
++	paint(64, 2016, "OP    ATTR      RAW", CYAN);
++	digits_at(64 + 3 * CW, 2016, op, 16, 2);
++	digits_at(64 + 11 * CW, 2016, attr, 16, 4);
++	digits_at(64 + 20 * CW, 2016, status, 16, 8);
++	if (layers) {
++		for (i = 0; i < 5; i++) {
++			x = 64 + (30 + 14 * i) * CW;
++			paint(x, 2016, names[i], CYAN);
++			digits_at(x + 4 * CW, 2016, layers[i], 16, 8);
++		}
++	}
++	commit();
++}
++
++/* Timestamp the end of ext4 read/close, before SHA-256. Same epoch as
++ * the cyan entry time. Leave both visible through the Linux jump.
++ */
++void ylp_read_done(unsigned int id)
++{
++	unsigned long ms = boot_ms(id);
++
++	if (id < 56 || id > 59 || id != ylp_last_stage || stopped)
++		return;
++	paint(X(id) + 22 * CW, Y(id), "R------", GREEN);
++	if (ms < 1000000)
++		number(id, 23, ms, 10, 6);
++	commit();
++}
++
++/* One character per LU. A plus requires successful READ CAPACITY(10).
++ * Stage 54 separately proves six validated block descriptors.
++ */
++void ylp_lu_step(unsigned int lun, int complete)
++{
++	if (!stopped && ylp_last_stage == 53 && lun < 6) {
++		paint(X(53) + (19 + lun) * CW, Y(53), complete ? "+" : ">",
++		      complete ? GREEN : CYAN);
++		commit();
++	}
++}
++
++void ylp_scsi_ua(const struct ylp_scsi_trace *t, unsigned int mask)
++{
++	unsigned int x = X(1) + 82 * CW;
++
++	_Static_assert(X(1) + (82 + 38) * CW <= WIDTH, "UA footer");
++	if (stopped || ylp_last_stage != 53)
++		return;
++	/* Preserve the first qualified notification, even if a later
++	 * command fails. The mask covers all LUs that reported one.
++	 */
++	if (mask == (1U << t->lun)) {
++		paint(x, 1896, "UA    LU   OP    SNS", CYAN);
++		digits_at(x + 9 * CW, 1896, t->lun, 10, 1);
++		digits_at(x + 14 * CW, 1896, t->op, 16, 2);
++		digits_at(x + 21 * CW, 1896, t->sense, 16, 8);
++		paint(x + 30 * CW, 1896, "RSP", CYAN);
++		digits_at(x + 34 * CW, 1896, t->result, 16, 4);
++	}
++	digits_at(x + 3 * CW, 1896, mask, 16, 2);
++	commit();
++}
++
++/* Retain row 46 and its layer capture. This row belongs to the first
++ * failing SCSI request. Do not display zeroes for unavailable data.
++ */
++void ylp_scsi_error(const struct ylp_scsi_trace *t)
++{
++	unsigned int x = X(1), y = 2076;
++
++	_Static_assert(2076 + CH <= HEIGHT && X(1) + 105 * CW <= WIDTH, "SCSI footer");
++	if (stopped || ylp_last_stage < 53 || ylp_last_stage > 59)
++		return;
++	paint(x, y, "LU   OP", CYAN);
++	digits_at(x + 3 * CW, y, t->lun, 10, 1);
++	digits_at(x + 8 * CW, y, t->op, 16, 2);
++	paint(x + 11 * CW, y, t->point, RED);
++	if (t->have_sample) {
++		paint(x + 19 * CW, y, "RAW", CYAN);
++		digits_at(x + 23 * CW, y, t->sample, 16, 8);
++	}
++	if (t->have_ocs) {
++		paint(x + 19 * CW, y, "OCS", CYAN);
++		digits_at(x + 23 * CW, y, t->ocs, 16, 2);
++	}
++	if (t->have_rsp) {
++		paint(x + 27 * CW, y, "RSP      FL    RES", CYAN);
++		digits_at(x + 31 * CW, y, t->result, 16, 4);
++		digits_at(x + 39 * CW, y, t->flags, 16, 2);
++		digits_at(x + 46 * CW, y, t->residual, 16, 8);
++		paint(x + 56 * CW, y, "LEN", CYAN);
++		digits_at(x + 60 * CW, y, t->lengths, 16, 8);
++		if (t->sense) {
++			paint(x + 70 * CW, y, "SNS", CYAN);
++			digits_at(x + 74 * CW, y, t->sense, 16, 8);
++		}
++	}
++	commit();
++}
+diff --git a/drivers/ufs/ylp_screen.h b/drivers/ufs/ylp_screen.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..fb8a4c869b07ea4e17232ceca228c69f6d506e7f
+--- /dev/null
++++ b/drivers/ufs/ylp_screen.h
+@@ -0,0 +1,66 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef YLP_SCREEN_H
++#define YLP_SCREEN_H
++
++/* Never sample a response until its SDB transfer has completed. */
++struct ylp_scsi_trace {
++	const char *point;
++	unsigned int lun, op, sample, ocs, result, flags, residual, lengths, sense;
++	unsigned int have_ocs, have_rsp, have_sample;
++};
++
++/* Board-only direct entry. No console dependency in the generic UFS reader. */
++#ifdef CONFIG_YLP_ARMD_BOARD
++enum ylp_release_step {
++	YLP_REL_SID, YLP_REL_TLB, YLP_REL_DATA, YLP_REL_CMD, YLP_REL_TM, YLP_REL_TR,
++	YLP_REL_RST, YLP_REL_PTE, YLP_REL_OFF, YLP_REL_SYNC,
++	YLP_REL_ICC, YLP_REL_PD, YLP_REL_L1D, YLP_REL_CLK, YLP_REL_GPIO,
++	YLP_REL_FDT, YLP_REL_SET, YLP_REL_CHK, YLP_REL_DONE
++};
++void ylp_release_mark(enum ylp_release_step n);
++void ylp_stage(unsigned int id, const char *name);
++void ylp_read_done(unsigned int id);
++void ylp_sm_stage(unsigned int step);
++void ylp_screen_stop(int rc);
++void ylp_smmu_read_done(unsigned int index);
++void ylp_clock_word(unsigned int index, const char *name, unsigned int value);
++void ylp_clock_mark(const char *name, unsigned int value);
++void ylp_irq_sample(unsigned int index, unsigned int value);
++void ylp_irq_read(const char *field);
++void ylp_irq_initial(int group1, int edge);
++void ylp_irq_result(const char *field, unsigned int value, int rc);
++struct ylp_qmp;
++void ylp_cal_result(const struct ylp_qmp *phy, unsigned int cfg1, unsigned int cfg0, int rc);
++void ylp_link_result(unsigned int op, unsigned int attr, const char *point,
++		     unsigned int status, const unsigned int *layers, int rc);
++void ylp_scsi_error(const struct ylp_scsi_trace *t);
++void ylp_scsi_ua(const struct ylp_scsi_trace *t, unsigned int mask);
++void ylp_lu_step(unsigned int lun, int complete);
++void ylp_poll_error(unsigned int expected, unsigned int is, unsigned int db);
++void ylp_smmu_match(unsigned int slot, unsigned int smr, unsigned int s2cr,
++		    unsigned int banks);
++struct ylp_cb0_report {
++	unsigned int cr0, cbar, cba2r, sctlr;
++	unsigned int hits, refs, live;
++};
++void ylp_cb0_show(const struct ylp_cb0_report *r);
++enum ylp_bank_skip {
++	YLP_CB_ROUTED, YLP_CB_ENABLED, YLP_CB_REGIME, YLP_CB_FAULT,
++	YLP_CB_SYNC, YLP_CB_TTBR, YLP_CB_INVALID, YLP_CB_FREE
++};
++void ylp_bank_scan(const unsigned int *skip, unsigned int sample, unsigned int ctl);
++void ylp_s1_issue(const char *field);
++void ylp_selected_bank(unsigned int bank, const char *format, const char *bits);
++#else
++#define ylp_scsi_error(t) do { } while (0)
++#define ylp_scsi_ua(t, mask) do { } while (0)
++#define ylp_lu_step(lun, complete) do { } while (0)
++#define ylp_link_result(op, attr, point, status, layers, rc) do { } while (0)
++#define ylp_cal_result(phy, cfg1, cfg0, rc) do { } while (0)
++#define ylp_stage(id, name) do { } while (0)
++#define ylp_sm_stage(step) do { } while (0)
++#define ylp_clock_word(index, name, value) do { (void)(name); } while (0)
++#define ylp_clock_mark(name, value) do { (void)(name); } while (0)
++#endif
++
++#endif
+diff --git a/drivers/ufs/ylp_tree.c b/drivers/ufs/ylp_tree.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..7e0357334fa656c800939d98be13fe7893bebdf3
+--- /dev/null
++++ b/drivers/ufs/ylp_tree.c
+@@ -0,0 +1,98 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Compose the 181ce Linux input from this boot's HLOS tree and the verified
++ * volume. No kernel hook, firmware modification, or persistent environment.
++ */
++#ifdef YLP_HOST
++#include <stdint.h>
++#include <string.h>
++#include <libfdt.h>
++#else
++#include <linux/types.h>
++#include <linux/string.h>
++#include <linux/libfdt.h>
++#endif
++#include <ylp_armd.h>
++#include "ylp_compose.h"
++
++#define TREE_CAPACITY	YLP_DT_MAX
++#define ARG_CAPACITY	1536U	/* load_release() in ylp_volume.c */
++
++static int overlaps_tree(const void *src, unsigned int bytes, void *out)
++{
++	uintptr_t start = (uintptr_t)src, dst = (uintptr_t)out;
++
++	return start < dst ? dst - start < bytes : start - dst < TREE_CAPACITY;
++}
++
++/* The caller validates the readable HLOS span at entry and reserves all
++ * physical ranges. Only a zero return makes the output usable. Its exact
++ * byte count is fdt_totalsize(out). cmdline is already newline-stripped.
++ */
++int ylp_tree(const void *fw, const void *board, unsigned int dtbytes,
++	     const char *cmdline, unsigned long rd, unsigned int rdbytes,
++	     void *out)
++{
++	unsigned int n, fwbytes;
++	int chosen, rc;
++
++	if (!fw || !board || !cmdline || !out || ((uintptr_t)out & 7) ||
++	    !rd || !rdbytes || rd + rdbytes < rd)
++		return -FDT_ERR_BADVALUE;
++	if (dtbytes < sizeof(struct fdt_header) || dtbytes > TREE_CAPACITY)
++		return -FDT_ERR_BADVALUE;
++	rc = fdt_check_header(fw);
++	if (rc)
++		return rc;
++	fwbytes = fdt_totalsize(fw);
++	if (fwbytes > (2U << 20))
++		return -FDT_ERR_BADVALUE;
++	rc = fdt_check_full(fw, fwbytes);
++	if (!rc)
++		rc = fdt_check_full(board, dtbytes);
++	if (rc)
++		return rc;
++	if (fdt_totalsize(board) != dtbytes)
++		return -FDT_ERR_BADVALUE;
++	for (n = 0; n < ARG_CAPACITY && cmdline[n]; n++)
++		if (cmdline[n] == '\r' || cmdline[n] == '\n')
++			return -FDT_ERR_BADVALUE;
++	if (!n || n == ARG_CAPACITY)
++		return -FDT_ERR_BADVALUE;
++	if (overlaps_tree(fw, fwbytes, out) || overlaps_tree(board, dtbytes, out) ||
++	    overlaps_tree(cmdline, n + 1, out))
++		return -FDT_ERR_BADLAYOUT;
++
++	rc = ylp_compose(fw, board, out, TREE_CAPACITY);
++	if (rc)
++		return rc;
++	/* The shared routine packs its result. Reopen it for /chosen edits. */
++	rc = fdt_open_into(out, out, TREE_CAPACITY);
++	if (rc)
++		return rc;
++	chosen = fdt_path_offset(out, "/chosen");
++	if (chosen < 0)
++		return chosen;
++	rc = fdt_delprop(out, chosen, "kaslr-seed");
++	if (rc && rc != -FDT_ERR_NOTFOUND)
++		return rc;
++	rc = fdt_delprop(out, chosen, "rng-seed");
++	if (rc && rc != -FDT_ERR_NOTFOUND)
++		return rc;
++	rc = fdt_setprop(out, chosen, "bootargs", cmdline, n + 1);
++	if (!rc)
++		rc = fdt_setprop_u64(out, chosen, "linux,initrd-start", rd);
++	if (!rc)
++		rc = fdt_setprop_u64(out, chosen, "linux,initrd-end", rd + rdbytes);
++	/* Overwrite any inherited value. Only the final runtime tree gets
++	 * this reserved cell, before packing. No handoff has occurred yet.
++	 */
++	if (!rc)
++		rc = fdt_setprop_u32(out, chosen, YLP_UFS_HANDOFF, 0);
++	if (!rc)
++		rc = fdt_pack(out);
++	if (rc)
++		return rc;
++	if (fdt_totalsize(out) > TREE_CAPACITY)
++		return -FDT_ERR_BADVALUE;
++	return fdt_check_full(out, fdt_totalsize(out));
++}
+diff --git a/include/ylp_armd.h b/include/ylp_armd.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..eeb844bb7ceb3811c0ee2c5b07f40796351593bb
+--- /dev/null
++++ b/include/ylp_armd.h
+@@ -0,0 +1,41 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __YLP_ARMD_H
++#define __YLP_ARMD_H
++
++#define YLP_BASE	0xc7800000
++#define YLP_IMAGE	0xaa000000
++#define YLP_INITRD	0xac000000
++#define YLP_FDT		0xae000000
++#define YLP_BOARD	0xae200000
++#define YLP_MAX		0x02000000
++#define YLP_DT_MAX	0x00040000
++
++#ifndef __ASSEMBLY__
++#define YLP_UFS_HANDOFF	"honor,ufs-handoff"
++int ylp_tree(const void *fw, const void *board, unsigned int dtbytes,
++	     const char *cmdline, unsigned long rd, unsigned int rdbytes,
++	     void *out);
++int ylp_layout(const void *fw, unsigned long addr, unsigned int size);
++int ylp_image(const void *image, unsigned int bytes);
++
++#ifndef YLP_HOST
++#include <ylp_platform.h>
++
++/* Supplied only by linked platform code. The control tree must be
++ * independently trusted by the owner. No implicit FDT scan or auto-probe.
++ * release runs after the BL's IRQ and individual mappings are returned.
++ * Finalize the domain and suppliers and confirm a compatible receiver,
++ * with caches off and no shared owner disturbed.
++ */
++struct ylp_owner {
++	const struct ylp_platform *platform;
++	int (*release)(const struct ylp_load_plan *plan);
++};
++
++const struct ylp_owner *ylp_owner(void);
++int ylp_board_finish_io(void);
++int ylp_armd_main(const void *fw, unsigned long size);
++void ylp_enter_linux(void *tree, unsigned long image) __attribute__((noreturn));
++#endif
++#endif
++#endif

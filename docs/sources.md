@@ -1,6 +1,9 @@
-# Source revisions and patch guide
+# Linux source revisions and patch guide
 
 [Overview](../README.md) · [Build](build.md) · [Hardware results](hardware.md) · [Licensing](../LICENSE.md)
+
+The [U-Boot port](../u-boot/README.md) has a separate upstream pin,
+patch series, build and verification record.
 
 | Input | Revision |
 | --- | --- |

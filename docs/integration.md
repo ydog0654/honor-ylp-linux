@@ -4,6 +4,10 @@
 
 ## Device trees and firmware
 
+[The U-Boot sources](../u-boot/README.md) build independently. The
+U-Boot control tree and the board description passed to Linux serve
+different users. The public build does not package either as a boot volume.
+
 The [base DTS](../board/kaanapali-honor-ylp-w00.dts) includes the reserved
 memory, core board, reference supply, interconnect and PMIC fragments. It
 describes an inherited 3200 × 2136 framebuffer. The base tree leaves native

@@ -1,0 +1,3755 @@
+diff --git a/drivers/ufs/ylp_board.c b/drivers/ufs/ylp_board.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..8e7a7f2a502482bbbc15bf1ae069c68e65764dfb
+--- /dev/null
++++ b/drivers/ufs/ylp_board.c
+@@ -0,0 +1,409 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Explicit ARMd caller only. No compatible or automatic device discovery. */
++#include "ylp_screen.h"
++#include <clk.h>
++#include <asm/gpio.h>
++#include <asm/global_data.h>
++#include <dm.h>
++#include <dm/lists.h>
++#include <dm/device-internal.h>
++#include <dm/root.h>
++#include <scsi.h>
++#include <time.h>
++#include <asm/system.h>
++#include <linux/delay.h>
++#include <linux/libfdt.h>
++#include <linux/sizes.h>
++#include "ufs.h"
++#include "ufs-qcom.h"
++#include "ylp_host.h"
++#ifdef CONFIG_YLP_ARMD_BOARD
++#include <ylp_armd.h>
++#include "ylp_native.h"
++#endif
++
++#define SPARE_CFG	0x284c
++#define GPIO217_IO	0x0f1e9000
++
++DECLARE_GLOBAL_DATA_PTR;
++
++static struct ylp_host host;
++#ifdef CONFIG_YLP_ARMD_BOARD
++static bool read_complete;
++
++/* Recheck the same host at the S1 write boundaries. The sequencer already
++ * matched CAP/HCS, the idle legacy queues and both stop transitions.
++ */
++bool ylp_hci_stopped(void *r)
++{
++	return r == (void *)0x01d84000 && !readl(r + REG_CONTROLLER_ENABLE) &&
++	       !readl(r + REG_UFS_MEM_CFG) && !readl(r + REG_INTERRUPT_ENABLE) &&
++	       !readl(r + REG_UTP_TRANSFER_REQ_LIST_RUN_STOP) &&
++	       !readl(r + REG_UTP_TASK_REQ_LIST_RUN_STOP) &&
++	       !readl(r + REG_UTP_TRANSFER_REQ_DOOR_BELL) &&
++	       !readl(r + REG_UTP_TASK_REQ_DOOR_BELL);
++}
++#endif
++
++static int sample_reg(void *ctx, unsigned int offset, unsigned int *value)
++{
++	struct ylp_host *h = ctx;
++
++	if (offset > 0x300 || offset % 4)
++		return -EINVAL;
++	*value = readl(h->regs + offset);
++	return *value == ~0U ? -EIO : 0;
++}
++
++static int stop(void *ctx, unsigned int reg)
++{
++	struct ylp_host *h = ctx;
++
++	if (reg != REG_UTP_TRANSFER_REQ_LIST_RUN_STOP && reg != REG_CONTROLLER_ENABLE)
++		return -EPERM;
++	writel(0, h->regs + reg);
++	return 0;
++}
++
++static int fast(void *ctx)
++{
++	return ylp_power_fast(&((struct ylp_host *)ctx)->power);
++}
++
++static int edge(void *ctx, enum ylp_reset_line line, int asserted)
++{
++	struct ylp_host *h = ctx;
++	u32 val;
++
++	/* IE was checked before assertion. No HCI access under Host BCR.
++	 * The sequencer waits 1 ms after deassertion before QMP power.
++	 */
++	if (line == YLP_GCC_UFS_PHY_BCR_25 && !asserted)
++		return ylp_bcr(&h->clocks, 0);
++	if (readl(h->regs + REG_INTERRUPT_ENABLE))
++		return -EBUSY;
++	if (line == YLP_GCC_UFS_PHY_BCR_25)
++		return ylp_bcr(&h->clocks, asserted);
++	/* Dedicated pad, active low. Require existing output ownership.
++	 * Never infer an OE bit from the pinctrl group's oe_bit = -1.
++	 */
++	if (line != YLP_TLMM_GPIO217_N || !h->lease.tlmm_output)
++		return -EPERM;
++	val = readl(h->reset_io);
++	if (val == ~0U || (val & 1) != asserted)
++		return -ESTALE;
++	writel((val & ~1U) | !asserted, h->reset_io);
++	return readl(h->reset_io) == ((val & ~1U) | !asserted) ? 0 : -EIO;
++}
++
++static int delay(void *ctx, unsigned int min, unsigned int max)
++{
++	udelay(min);
++	return 0;
++}
++
++static unsigned long long now(void *ctx)
++{
++	return timer_get_us();
++}
++
++static int domain(struct ylp_host *h)
++{
++	struct ylp_lease *l = &h->lease;
++	int rc = h->platform->check_domain(l);
++
++	if (rc)
++		return rc;
++	if (!l->strict || !l->exclusive || !l->usb_separate || !l->translation_active ||
++	    l->sid != h->request.sid || l->mask != h->request.mask ||
++	    l->spi != h->request.spi || l->aperture >= l->end)
++		return -EACCES;
++	return 0;
++}
++
++/* Linux ufs_qcom_select_unipro_mode() selects Qunipro after PCS_READY.
++ * Keep the RMW and drain each write. These two words are not status
++ * registers. HCE, UIC, link and the first NOP still require completion.
++ */
++static int unipro_request(void __iomem *reg, u32 mask, bool set, u32 *sample)
++{
++	*sample = readl(reg);
++	if (*sample == ~0U)
++		return -EIO;
++	writel(set ? *sample | mask : *sample & ~mask, reg);
++	*sample = readl(reg);
++	return *sample == ~0U ? -EIO : 0;
++}
++
++static int calibrate(struct ylp_host *h)
++{
++	struct ylp_qmp *phy = &h->phy;
++	u32 cfg1 = 0, cfg0 = 0;
++	int rc;
++
++	rc = ylp_qmp_calibrate(phy);
++	if (!rc)
++		rc = unipro_request(h->regs + REG_UFS_CFG1, QUNIPRO_SEL, true, &cfg1);
++	if (!rc)
++		rc = unipro_request(h->regs + REG_UFS_CFG0, QUNIPRO_G4_SEL, false, &cfg0);
++
++	/* Paint once, outside both the PHY sequence and the ready wait. */
++	ylp_cal_result(phy, cfg1, cfg0, rc);
++	return rc;
++}
++
++static int action(void *ctx, enum ylp_sm8850_step step, struct ylp_sm8850_sample *out)
++{
++	struct ylp_host *h = ctx;
++	struct ylp_lease *l = &h->lease;
++	int rc;
++
++	switch (step) {
++	case YLP_SM_MX_HELD:
++		out->mx.level = l->mx_level;
++		out->mx.active = l->mx_active;
++		return 0;
++	case YLP_SM_RAILS:
++	case YLP_SM_D4_FAST:
++	case YLP_SM_PHY_SUPPLIERS:
++	case YLP_SM_VCC_VCCQ:
++		return ylp_power_step(&h->power, step, out);
++	case YLP_SM_DMA_DOMAIN:
++#ifdef CONFIG_YLP_ARMD_BOARD
++		rc = ylp_s1_attach(l, h->regs);
++		if (rc)
++			return rc;
++		ylp_stage(30, "Check DMA domain");
++#endif
++		rc = domain(h);
++		if (rc)
++			return rc;
++		out->dma.sid = l->sid;
++		out->dma.delegated = l->translation_active;
++		out->dma.strict = l->strict;
++		out->dma.exclusive = l->exclusive;
++		out->dma.usb_separate = l->usb_separate;
++		return 0;
++	case YLP_SM_HOST_CLOCKS:
++		rc = ylp_host_clocks(&h->clocks);
++		break;
++	case YLP_SM_ICC_G5B:
++		h->spare = readl(h->regs + SPARE_CFG);
++		if (readl(h->regs + REG_UFS_HW_VERSION) != 0x60020000 ||
++		    h->spare != 0x41)
++			return -ESTALE;
++		rc = h->platform->icc(l, &h->request.ddr, &h->request.cpu);
++		break;
++	case YLP_SM_PHY_INIT_MODE:
++		if (readl(h->regs + REG_CONTROLLER_ENABLE) ||
++		    readl(h->regs + REG_INTERRUPT_ENABLE))
++			return -EBUSY;
++		rc = ylp_qmp_init(&h->phy);
++		break;
++	case YLP_SM_QMP_POWER:
++		rc = ylp_power_qmp(&h->power);
++		if (!rc)
++			rc = ylp_qmp_clocks(&h->clocks);
++		if (!rc)
++			rc = ylp_qmp_power(&h->phy);
++		break;
++	case YLP_SM_QMP_CALIBRATE:
++		rc = calibrate(h);
++		break;
++	case YLP_SM_TX0_CLK:
++	case YLP_SM_RX0_CLK:
++	case YLP_SM_RX1_CLK:
++		rc = ylp_lane_clock(&h->clocks, step - YLP_SM_TX0_CLK);
++		break;
++	default:
++		return ylp_link_step(h, step, out);
++	}
++	out->ok = !rc;
++	return rc;
++}
++
++static const struct ylp_sm8850_ops operations = {
++	.vote_d4_hpm = fast, .host_read = sample_reg, .host_stop = stop,
++	.edge = edge, .delay_us = delay, .now_us = now, .step = action,
++	.set_device_init = ylp_set_init, .read_device_init = ylp_read_init,
++};
++
++static bool equal(const void *f, const char *path, const char *key, const char *str)
++{
++	int n;
++	const void *v = fdt_getprop(f, fdt_path_offset(f, path), key, &n);
++
++	return v && n == strlen(str) + 1 && !memcmp(v, str, n);
++}
++
++static int resource(struct ylp_host *h, u64 phys, size_t size, void **out)
++{
++	int rc = h->platform->mmio(&h->lease, phys, size, out);
++
++	if (rc)
++		return rc;
++	return !*out || IS_ERR(*out) || ((ulong)*out & 3) ? -EFAULT : 0;
++}
++
++int ylp_board_read(const void *hlos, size_t size, const struct ylp_load_plan *plan,
++		   const struct ylp_platform *p)
++{
++	struct ylp_host *h = &host;
++	struct ylp_lease *l = &h->lease;
++	struct scsi_plat *scsi;
++	struct udevice *dev;
++	int rc;
++
++	if (h->platform)
++		return -EALREADY;
++	if (!p || !p->claim || !p->mmio || !p->check_domain ||
++	    !p->alloc_iova || !p->icc)
++		return -ENOSYS;
++#ifdef CONFIG_YLP_ARMD_BOARD
++	if (!p->route_spi || !p->sync_spi || !p->return_spi ||
++	    !p->drain_dma || !p->unmap_sync)
++		return -ENOSYS;
++#else
++	if (!p->claim_spi)
++		return -ENOSYS;
++#endif
++	if (current_el() != 1 || !plan || !plan->finish || !hlos || size > SZ_2M ||
++	    size < sizeof(struct fdt_header) ||
++#ifdef CONFIG_YLP_ARMD_BOARD
++	    !ylp_layout_checked(hlos, size) ||
++#else
++	    fdt_check_full(hlos, size) ||
++#endif
++	    fdt_totalsize(hlos) != size ||
++	    !equal(hlos, "/rootparam", "qcom,board_name", "YLP_W00_VB") ||
++	    !equal(hlos, "/soc/psci", "method", "smc") ||
++	    fdt_path_offset(hlos, "/hypervisor") < 0)
++		return -EINVAL;
++
++	if ((plan->target.generation != YLP_CURRENT &&
++	     plan->target.generation != YLP_PREVIOUS_MANUAL) ||
++	    !memchr_inv(plan->target.guid, 0, 16) || !memchr_inv(plan->fs_uuid, 0, 16))
++		return -EINVAL;
++
++	ylp_stage(4, "Resolve resources");
++	rc = ylp_resolve_resources(hlos, gd->fdt_blob, &h->request);
++	if (rc)
++		return rc;
++	h->platform = p;
++	ylp_stage(5, "Claim / check providers");
++	rc = p->claim(hlos, plan, &h->request, l);
++	if (rc)
++		return rc;
++	if (!l->clock_parents || !l->rails_and_domains || !l->l1d ||
++	    !l->tlmm_output || !l->rpmh_client || l->ref_hz != h->request.ref_hz)
++		return -EACCES;
++#ifdef CONFIG_YLP_ARMD_BOARD
++	rc = ylp_s1_prepared(l);
++#else
++	rc = domain(h);
++#endif
++	if (rc)
++		return rc;
++	h->clocks.shared_held = l->clock_parents;
++	h->power.rpmh_client = l->rpmh_client;
++	h->power.l1d_held = l->l1d;
++	rc = resource(h, 0x0c400000, 0x3000, &h->power.core);
++	if (!rc)
++		rc = resource(h, 0x0c403000, 0x8000, &h->power.map);
++	if (!rc)
++		rc = resource(h, 0x0c42a000, 0x8000, &h->power.owner);
++	if (!rc)
++		rc = resource(h, 0x0c4c0000, 0x400000, &h->power.observer);
++	if (!rc)
++		rc = resource(h, 0x00100000, 0x1f4200, &h->clocks.gcc);
++	if (!rc)
++		rc = resource(h, h->request.qref_reg, sizeof(u32), &h->clocks.qref);
++	if (!rc)
++		rc = resource(h, 0x01d84000, 0x3000, &h->regs);
++	if (!rc)
++		rc = resource(h, 0x01d80000, 0x2000, &h->phy.base);
++	if (!rc)
++		rc = resource(h, GPIO217_IO, 4, &h->reset_io);
++	if (rc)
++		return rc;
++#ifdef CONFIG_YLP_ARMD_BOARD
++	dev = l->host;
++	if (!dev || !device_active(dev) || !dev->iommu || strcmp(dev->driver->name, "ylp_host"))
++		return -ENODEV;
++#else
++	rc = device_bind_driver(dm_root(), "ylp_host", "ylp_host", &dev);
++	if (rc)
++		return rc;
++#endif
++	device_find_first_child(dev, &h->scsi);
++	if (!h->scsi || strcmp(h->scsi->driver->name, "ylp_sdb"))
++		return -ENODEV;
++	scsi = dev_get_uclass_plat(h->scsi);
++	scsi->max_bytes_per_req = SZ_256K;
++	dev_set_priv(dev, h);
++	rc = ylp_sm8850_load(&h->state, &operations, h, h->scsi, plan);
++#ifdef CONFIG_YLP_ARMD_BOARD
++	read_complete = !rc && !h->error;
++#endif
++	return h->error ? h->error : rc;
++}
++
++U_BOOT_DRIVER(ylp_host) = {
++	.name = "ylp_host",
++	.id = UCLASS_UFS,
++#ifdef CONFIG_YLP_ARMD_BOARD
++	/* The board owner acquires the shared GDSCs before probing this host. */
++	.flags = DM_FLAG_DEFAULT_PD_CTRL_OFF,
++#endif
++};
++
++#ifdef CONFIG_YLP_ARMD_BOARD
++
++/* Success path only. Never retry, release on error or infer translation
++ * completion from HCE, CPU barriers or a zero doorbell.
++ */
++int ylp_board_finish_io(void)
++{
++	static const enum ylp_release_step mark[NUM_BUFFERS] = {
++		[TR_LIST] = YLP_REL_TR, [TM_LIST] = YLP_REL_TM,
++		[COMMAND] = YLP_REL_CMD, [READ_DATA] = YLP_REL_DATA,
++	};
++	struct ylp_host *h = &host;
++	const struct ylp_platform *p = h->platform;
++	int i, rc;
++
++	if (!read_complete || !p)
++		return -EPERM;
++	read_complete = false;
++	rc = domain(h);
++	if (!rc)
++		rc = ylp_stop_lists(h);
++	if (!rc && h->polling) {
++		ylp_stage(62, "Poll idle / no IRQ");
++		rc = ylp_poll_finish(h);
++	} else if (!rc) {
++		ylp_stage(62, "Return IRQ");
++		rc = ylp_gic_unbind(h);
++	}
++	if (!rc) {
++		ylp_stage(63, "Drain / unmap DMA");
++		ylp_release_mark(YLP_REL_SID);
++		rc = p->drain_dma(&h->lease);
++	}
++	if (rc)
++		return rc;
++	for (i = NUM_BUFFERS - 1; i >= 0; i--) {
++		struct ylp_mapping *m = &h->map[i];
++
++		ylp_release_mark(mark[i]);
++		if (!m->cpu || !m->bytes)
++			return -ENODATA;
++		rc = p->unmap_sync(&h->lease, m);
++		if (rc)
++			return rc;
++		memset(m, 0, sizeof(*m));
++	}
++	return 0;
++}
++
++#endif
+diff --git a/drivers/ufs/ylp_clocks.c b/drivers/ufs/ylp_clocks.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..eb824ce6086c370111bf9057da57b450b1e53b5b
+--- /dev/null
++++ b/drivers/ufs/ylp_clocks.c
+@@ -0,0 +1,296 @@
++// SPDX-License-Identifier: GPL-2.0+
++/* Kaanapali UFS only. Parent clocks, domain control and votes belong to
++ * the platform. No clock disable, retry or compensating writes on error.
++ */
++#include <asm/io.h>
++#include <linux/bitops.h>
++#include <linux/delay.h>
++#include <linux/errno.h>
++#include <linux/kernel.h>
++#include <ylp_clocks.h>
++#include "ylp_screen.h"
++
++#define UFS_BCR		0x77000
++#define UFS_AXI_CMD	0x77034
++#define UFS_UNI_CMD	0x770a4
++#define UFS_AUX_CMD	0x770c0
++#define UFS_AXI		0x77018
++#define UFS_AGGRE	0x770f0
++#define UFS_AHB		0x77028
++#define UFS_UNI		0x7706c
++#define UFS_AUX		0x770bc
++
++#define GDSC_STATE	(BIT(16) | BIT(15))
++#define ROOT_EN		BIT(1)
++#define ROOT_OFF	BIT(31)
++#define CFG_DIRTY	BIT(4)
++#define UPDATE_CFG	BIT(0)
++/* HW_CLK_CTRL, SEL=5 (GPLL4), HID=3 (/2). AUX is XO/2, HID=1 (/1). */
++#define CFG_403M	(BIT(20) | (5U << 8) | 3U)
++#define CFG_19M2	(BIT(20) | 1U)
++#define CFG_RATE	(GENMASK(13, 12) | GENMASK(10, 8) | GENMASK(4, 0))
++#define REQUEST		BIT(0)
++#define HWCG		BIT(1)
++
++enum clock_phase {
++	HOST, ASSERT_BCR, RELEASE_BCR, QMP, TX0, RX0, RX1
++};
++
++static int enter(struct ylp_clocks *c, unsigned int phase)
++{
++	void *gcc;
++
++	if (!c)
++		return -EINVAL;
++	if (c->error)
++		return c->error;
++	gcc = c->gcc;
++	if (!gcc || !c->qref || c->shared_held != 1)
++		return c->error = -EACCES;
++	if (phase != c->phase || phase > RX1)
++		return c->error = -EINVAL;
++
++	/* POLL_CFG_GDSCR: PHY and Host powered up. GPLL4 already voted,
++	 * locked and driving. OPMODE.RUN alone is unreliable on this board.
++	 */
++	if ((readl(gcc + 0x9e004) & GDSC_STATE) != BIT(16) ||
++	    (readl(gcc + 0x77008) & GDSC_STATE) != BIT(16) ||
++	    !(readl(gcc + 0x52020) & BIT(4)) ||
++	    (readl(gcc + 0x4000) & (BIT(31) | BIT(0))) != (BIT(31) | BIT(0)))
++		return c->error = -EHOSTDOWN;
++	if ((readl(gcc + UFS_BCR) & 1) != (phase == RELEASE_BCR))
++		return c->error = -ESTALE;
++	return 0;
++}
++
++static int finish(struct ylp_clocks *c, int ret)
++{
++	if (ret)
++		c->error = ret;
++	else
++		c->phase++;
++	return ret;
++}
++
++/* Bounded waits for ROOT_OFF or the RCG configuration commit. */
++static int root_wait(void *cmd, u32 pending)
++{
++	unsigned int left = 500;
++
++	while (left--) {
++		u32 val = readl(cmd);
++
++		if (val == ROOT_EN)
++			return 0;
++		if ((val & ~pending) != ROOT_EN)
++			return -EIO;
++		udelay(1);
++	}
++	return -ETIMEDOUT;
++}
++
++/* RCG2 shared_no_init_park: SEL, HID and MODE define this rate. Keep
++ * the inherited HW_CLK_CTRL and force request when already configured.
++ * A parked source can be changed only before requesting its children.
++ */
++static int root_enable(void *cmd, u32 cfg, void *gate, void *peer)
++{
++	u32 before = readl(cmd), old = readl(cmd + 4);
++	int ret;
++
++	if ((before & ~(ROOT_EN | ROOT_OFF)) || readl(cmd) != before)
++		return -ESTALE;
++	if ((old & CFG_RATE) == (cfg & CFG_RATE))
++		return readl(cmd + 4) == old ? 0 : -ESTALE;
++	if (old || (before & ROOT_EN) || (readl(gate) & (REQUEST | HWCG)) ||
++	    (peer && (readl(peer) & (REQUEST | HWCG))))
++		return -ESTALE;
++	writel(ROOT_EN, cmd);
++	ret = root_wait(cmd, ROOT_OFF);
++	if (ret)
++		return ret;
++	writel(cfg, cmd + 4);
++	if (readl(cmd + 4) != cfg || (readl(cmd) & ~CFG_DIRTY) != ROOT_EN)
++		return -EIO;
++	writel(ROOT_EN | UPDATE_CFG, cmd);
++	ret = root_wait(cmd, CFG_DIRTY | UPDATE_CFG);
++	if (ret)
++		return ret;
++	if (readl(cmd + 4) != cfg)
++		return -EIO;
++	writel(0, cmd);
++	return readl(cmd) & ~ROOT_OFF ? -EIO : 0;
++}
++
++static int branch_enable(void *reg)
++{
++	unsigned int left = 200;
++	u32 old = readl(reg), val;
++
++	if (old == ~0U)
++		return -EIO;
++	if (!(old & REQUEST))
++		writel(old | REQUEST, reg);
++	while (left--) {
++		val = readl(reg);
++		if (val == ~0U || !(val & REQUEST) || ((val ^ old) & HWCG))
++			return -EIO;
++		/* clk_branch_wait skips halt polling for HWCG. Verify the
++		 * request above even if the physical clock is auto-gated.
++		 */
++		if (val & HWCG)
++			return 0;
++		if (!(val & BIT(31)) || (val & (7U << 28)) == BIT(29))
++			return 0;
++		udelay(1);
++	}
++	return -ETIMEDOUT;
++}
++
++/* BRANCH_HALT_DELAY for TCSR and the three symbol clocks. */
++static int delayed_enable(void *reg)
++{
++	u32 val = readl(reg);
++
++	if (val == ~0U)
++		return -EIO;
++	if (!(val & REQUEST))
++		writel(val | REQUEST, reg);
++	udelay(10);
++	val = readl(reg);
++	return val != ~0U && (val & REQUEST) ? 0 : -EIO;
++}
++
++static int root_check(void *cmd, u32 cfg, bool hwcg)
++{
++	unsigned int left = 500;
++
++	while (left--) {
++		u32 val = readl(cmd);
++
++		if ((val & ~(ROOT_EN | ROOT_OFF)) ||
++		    ((readl(cmd + 4) ^ cfg) & CFG_RATE))
++			return -ESTALE;
++		if (!(val & ROOT_OFF) || (hwcg && !(val & ROOT_EN)))
++			return 0;
++		udelay(1);
++	}
++	return -ETIMEDOUT;
++}
++
++int ylp_host_clocks(struct ylp_clocks *c)
++{
++	int ret = enter(c, HOST);
++	void *gcc, *axi, *uni;
++	static const u32 offsets[] = { UFS_AXI, UFS_AGGRE, UFS_AHB, UFS_UNI };
++	static const char *const name[] = { "AXI", "AGG", "AHB", "UNI" };
++	unsigned int i;
++
++	if (ret)
++		return ret;
++	gcc = c->gcc;
++	axi = gcc + UFS_AXI_CMD;
++	uni = gcc + UFS_UNI_CMD;
++	for (i = 0; i < ARRAY_SIZE(offsets); i++)
++		ylp_clock_word(i, name[i], readl(gcc + offsets[i]));
++	ylp_clock_word(4, "AX", readl(axi + 4));
++	ylp_clock_word(5, "UN", readl(uni + 4));
++	for (i = 0; i < ARRAY_SIZE(offsets); i++) {
++		void *gate = gcc + offsets[i];
++
++		if (!i || i == 3) {
++			void *cmd = !i ? axi : uni;
++
++			ylp_clock_mark(!i ? "AXRC" : "UNRC", readl(cmd));
++			ret = root_enable(cmd, CFG_403M, gate, !i ? gcc + UFS_AGGRE : NULL);
++			if (ret)
++				break;
++		}
++		ylp_clock_mark(name[i], readl(gate));
++		ret = branch_enable(gate);
++		if (ret) {
++			ylp_clock_mark(name[i], readl(gate));
++			break;
++		}
++		if (i == 1 || i == 3) {
++			void *cmd = i == 1 ? axi : uni;
++			bool auto_gate = readl(gate) & HWCG;
++
++			if (i == 1 && !(readl(gcc + UFS_AXI) & HWCG))
++				auto_gate = false;
++			ylp_clock_mark(i == 1 ? "AXOK" : "UNOK", readl(cmd));
++			ret = root_check(cmd, CFG_403M, auto_gate);
++			if (ret)
++				break;
++		}
++	}
++	if (!ret)
++		ylp_clock_mark("HELD", 0);
++	return finish(c, ret);
++}
++
++int ylp_bcr(struct ylp_clocks *c, int asserted)
++{
++	int ret = enter(c, asserted ? ASSERT_BCR : RELEASE_BCR);
++	void *reg;
++	u32 val;
++
++	if (ret)
++		return ret;
++	if (asserted != 0 && asserted != 1)
++		return finish(c, -EINVAL);
++	reg = c->gcc + UFS_BCR;
++	val = readl(reg);
++	if ((val & 1) == (u32)asserted)
++		return finish(c, -ESTALE);
++	writel((val & ~BIT(0)) | asserted, reg);
++	/* The caller owns both hold and settling times. */
++	return finish(c, (readl(reg) & 1) == (u32)asserted ? 0 : -EIO);
++}
++
++int ylp_qmp_clocks(struct ylp_clocks *c)
++{
++	int ret = enter(c, QMP);
++
++	if (ret)
++		return ret;
++	/* ref is the already held RPMH_CXO_CLK. No extra RPMh request. */
++	ret = root_enable(c->gcc + UFS_AUX_CMD, CFG_19M2, c->gcc + UFS_AUX, NULL);
++	if (!ret)
++		ret = branch_enable(c->gcc + UFS_AUX);
++	if (!ret)
++		ret = root_check(c->gcc + UFS_AUX_CMD, CFG_19M2, readl(c->gcc + UFS_AUX) & HWCG);
++	if (!ret)
++		ret = delayed_enable(c->qref);
++	return finish(c, ret);
++}
++
++int ylp_lane_clock(struct ylp_clocks *c, unsigned int index)
++{
++	static const struct {
++		u32 mux, gate;
++	} lanes[] = {
++		{ 0x77058, 0x7702c }, /* TX0 */
++		{ 0x77068, 0x77030 }, /* RX0 */
++		{ 0x770ec, 0x770d8 }, /* RX1 */
++	};
++	int ret = enter(c, index < 3 ? TX0 + index : RX1 + 1);
++	void *mux, *gate;
++	u32 val;
++
++	if (ret)
++		return ret;
++	mux = c->gcc + lanes[index].mux;
++	gate = c->gcc + lanes[index].gate;
++	/* clk-regmap-phy-mux: 2 selects reference, 0 selects QMP. */
++	val = readl(mux);
++	if (val & BIT(0))
++		return finish(c, -ESTALE);
++	if ((val & BIT(1)) && (readl(gate) & REQUEST))
++		return finish(c, -EBUSY);
++	if (val & BIT(1))
++		writel(val & ~3U, mux);
++	if (readl(mux) & 3)
++		return finish(c, -EIO);
++	return finish(c, delayed_enable(gate));
++}
+diff --git a/drivers/ufs/ylp_host.h b/drivers/ufs/ylp_host.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..50030da6603219cf8fa15b8bb6c11dfdbc6c7b91
+--- /dev/null
++++ b/drivers/ufs/ylp_host.h
+@@ -0,0 +1,57 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++#ifndef __YLP_HOST_H
++#define __YLP_HOST_H
++
++#include <ylp_platform.h>
++#include <ylp_power.h>
++#include <ylp_qmp.h>
++#include <ylp_clocks.h>
++
++enum ylp_buffer { TR_LIST, TM_LIST, COMMAND, READ_DATA, NUM_BUFFERS };
++
++/* One in-flight UIC command. UEC registers can be read-to-clear. */
++struct ylp_uic_trace {
++	u32 opcode, attr, status;
++	u32 layers[5];
++	const char *point;
++	bool sampled;
++};
++
++struct ylp_host {
++	const struct ylp_platform *platform;
++	struct ylp_resources request;
++	struct ylp_lease lease;
++	struct ylp_mapping map[NUM_BUFFERS];
++	struct ylp_power power;
++	struct ylp_clocks clocks;
++	struct ylp_qmp phy;
++	struct ylp_sm8850_state state;
++	struct udevice *scsi;
++	void *regs, *reset_io;
++	u32 spare;
++	volatile u32 expected, done, fault;
++	u32 sent, complete, returned, ua, scsi_count;
++	int error;
++	bool polling;
++	volatile bool link_cmd;
++	u16 manufacturer;
++	struct ylp_uic_trace trace;
++};
++
++#ifdef CONFIG_YLP_ARMD_BOARD
++void ylp_ufs_isr(struct ylp_host *h);
++int ylp_gic_irq(void);
++int ylp_gic_bind(struct ylp_host *h);
++int ylp_gic_open(struct ylp_host *h);
++void ylp_gic_close(void);
++int ylp_gic_sync(struct ylp_host *h);
++int ylp_gic_unbind(struct ylp_host *h);
++int ylp_poll_finish(struct ylp_host *h);
++int ylp_stop_lists(struct ylp_host *h);
++#endif
++
++int ylp_link_step(struct ylp_host *h, enum ylp_sm8850_step step,
++		  struct ylp_sm8850_sample *out);
++int ylp_set_init(void *ctx);
++int ylp_read_init(void *ctx, unsigned int *flag);
++#endif
+diff --git a/drivers/ufs/ylp_link.c b/drivers/ufs/ylp_link.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..4f74305713285e1152460713f726397a3d36e89c
+--- /dev/null
++++ b/drivers/ufs/ylp_link.c
+@@ -0,0 +1,1130 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* YLP-W00 UFSHCI 4.0, local IS or private IRQ, SDB tag 0. See Linux af583e3b
++ * drivers/ufs/{host/ufs-qcom,core/ufshcd}.c for the board sequence.
++ */
++#include <clk.h>
++#include <asm/gpio.h>
++#include <dm.h>
++#include <scsi.h>
++#include <time.h>
++#include <linux/delay.h>
++#include <linux/iopoll.h>
++#include <linux/sizes.h>
++#include "ufs.h"
++#include "ufs-qcom.h"
++#include "ylp_host.h"
++#include "ylp_screen.h"
++
++#define SPARE_CFG	0x284c
++#define ERRORS		(UFSHCD_ERROR_MASK | UIC_DME_END_PT_RESET)
++#define UIC_IRQS	(ERRORS | UIC_COMMAND_COMPL)
++#define IO_IRQS		(UIC_IRQS | UTP_TRANSFER_REQ_COMPL)
++#define PMC_IRQS	((IO_IRQS & ~UIC_COMMAND_COMPL) | UIC_POWER_MODE)
++#define TR_BASE		REG_UTP_TRANSFER_REQ_LIST_BASE_L
++#define TM_BASE		REG_UTP_TASK_REQ_LIST_BASE_L
++#define TR_RUN		REG_UTP_TRANSFER_REQ_LIST_RUN_STOP
++#define TM_RUN		REG_UTP_TASK_REQ_LIST_RUN_STOP
++#define TR_DB		REG_UTP_TRANSFER_REQ_DOOR_BELL
++#define TM_DB		REG_UTP_TASK_REQ_DOOR_BELL
++
++static int allocate(struct ylp_host *h, bool data)
++{
++	static const size_t sizes[NUM_BUFFERS] = {
++		[TR_LIST] = SZ_4K, [TM_LIST] = SZ_4K,
++		[COMMAND] = SZ_4K, [READ_DATA] = SZ_256K,
++	};
++	u64 top = min_t(u64, h->lease.end, 1ULL << 36);
++	unsigned int i, j, first = data ? READ_DATA : 0;
++	unsigned int end = data ? NUM_BUFFERS : READ_DATA;
++	int rc;
++
++	BUILD_BUG_ON(sizeof(struct utp_transfer_req_desc) * 32 > SZ_4K);
++	BUILD_BUG_ON(sizeof(struct utp_task_req_desc) * 8 > SZ_4K);
++	BUILD_BUG_ON(sizeof(struct utp_transfer_cmd_desc) > SZ_4K);
++	for (i = first; i < end; i++) {
++		struct ylp_mapping *m = &h->map[i];
++
++		rc = h->platform->alloc_iova(&h->lease, sizes[i], i == READ_DATA, m);
++		if (rc)
++			return rc;
++		if (!m->cpu || IS_ERR(m->cpu) || m->bytes != sizes[i] ||
++		    !IS_ALIGNED((ulong)m->cpu | m->iova, SZ_4K) ||
++		    (ulong)m->cpu + m->bytes < (ulong)m->cpu ||
++		    m->iova < max_t(u64, SZ_4K, h->lease.aperture) ||
++		    m->iova >= top || m->bytes > top - m->iova)
++			return -ERANGE;
++		for (j = 0; j < i; j++) {
++			struct ylp_mapping *b = &h->map[j];
++
++			if ((m->iova < b->iova + b->bytes && b->iova < m->iova + m->bytes) ||
++			    (m->cpu < b->cpu + b->bytes && b->cpu < m->cpu + m->bytes))
++				return -EEXIST;
++		}
++	}
++	for (i = first; i < end; i++)
++		memset(h->map[i].cpu, 0, h->map[i].bytes);
++	wmb();
++	return h->platform->check_domain(&h->lease);
++}
++
++#ifdef CONFIG_YLP_ARMD_BOARD
++static bool link_reset(struct ylp_host *h, u32 is, const char *point);
++#endif
++
++/* The IRQ owner delivers only this SPI to the submitting CPU. Never convert
++ * a polled doorbell transition into an interrupt completion.
++ */
++#ifdef CONFIG_YLP_ARMD_BOARD
++void ylp_ufs_isr(struct ylp_host *h)
++{
++#else
++static void irq(void *ctx)
++{
++	struct ylp_host *h = ctx;
++#endif
++	u32 is = readl(h->regs + REG_INTERRUPT_STATUS);
++	u32 ie = readl(h->regs + REG_INTERRUPT_ENABLE);
++	u32 delivered = is & ie;
++	u32 companion = h->link_cmd ? UIC_LINK_STARTUP : 0;
++
++#ifdef CONFIG_YLP_ARMD_BOARD
++	if (h->expected == UIC_POWER_MODE && ie == PMC_IRQS && !h->done && !h->fault) {
++		companion = UIC_COMMAND_COMPL;
++		if ((is & UIC_ERROR) && link_reset(h, is, "IRQ")) {
++			/* Only the validated PA indication is informational. */
++			companion |= UIC_ERROR;
++			delivered &= ~UIC_ERROR;
++			if (!delivered) {
++				writel(is, h->regs + REG_INTERRUPT_STATUS);
++				readl(h->regs + REG_INTERRUPT_STATUS);
++				return;
++			}
++		}
++	}
++#endif
++	/* A masked LinkStartup notification may accompany UIC completion.
++	 * It never completes a command on its own. Preserve every unexpected
++	 * status (including disabled error bits) for the first-fault path.
++	 */
++	if (!h->expected || h->done || delivered != h->expected ||
++	    (is & ~(delivered | companion))) {
++		h->fault = is ? is : ~0U;
++		/* Quarantine this private level IRQ without clearing fault evidence. */
++		writel(0, h->regs + REG_INTERRUPT_ENABLE);
++		return;
++	}
++	writel(is, h->regs + REG_INTERRUPT_STATUS);
++	readl(h->regs + REG_INTERRUPT_STATUS);
++	h->done = delivered;
++}
++
++/* Snapshot once per event, in ufshcd_update_uic_error() order. Do not
++ * infer LINERESET just from IS bit 2. No W1C here, including on error.
++ */
++static void uic_layers(struct ylp_host *h, u32 is, const char *point)
++{
++	struct ylp_uic_trace *t = &h->trace;
++	void *r = h->regs;
++
++	t->status = is;
++	t->point = point;
++	t->layers[0] = readl(r + REG_UIC_ERROR_CODE_PHY_ADAPTER_LAYER);
++	t->layers[1] = readl(r + REG_UIC_ERROR_CODE_DATA_LINK_LAYER);
++	t->layers[2] = readl(r + REG_UIC_ERROR_CODE_NETWORK_LAYER);
++	t->layers[3] = readl(r + REG_UIC_ERROR_CODE_TRANSPORT_LAYER);
++	t->layers[4] = readl(r + REG_UIC_ERROR_CODE_DME);
++	t->sampled = true;
++}
++
++static int arm(struct ylp_host *h, u32 event, struct ylp_scsi_trace *t)
++{
++	u32 ie, is;
++
++	if (h->fault || h->expected || h->error)
++		return -EIO;
++	is = readl(h->regs + REG_INTERRUPT_STATUS);
++	if (is) {
++		if (t) {
++			t->point = "IS";
++			t->sample = is;
++			t->have_sample = 1;
++		}
++		if (event == UIC_COMMAND_COMPL && h->state.step == YLP_SM_LINK_STARTUP) {
++			h->trace.status = is;
++			if (is != ~0U && (is & UIC_ERROR))
++				uic_layers(h, is, "PRE");
++		}
++		return -EIO;
++	}
++	ie = readl(h->regs + REG_INTERRUPT_ENABLE);
++	if (h->polling ? ie != 0 : !(ie & event)) {
++		if (t) {
++			t->point = "IE";
++			t->sample = ie;
++			t->have_sample = 1;
++		}
++		return -EIO;
++	}
++	h->done = 0;
++	h->expected = event;
++	wmb();
++	return 0;
++}
++
++#ifdef CONFIG_YLP_ARMD_BOARD
++/* Linux consumes the startup LINERESET and ignores an isolated PA generic
++ * indication during asynchronous DME_SET(PA_PWRMODE). Neither is a
++ * completion. No lane or other valid UEC errors are allowed.
++ */
++static bool link_reset(struct ylp_host *h, u32 is, const char *point)
++{
++	const u32 *ue = h->trace.layers;
++	bool pmc = h->expected == UIC_POWER_MODE;
++	u32 allowed = UIC_ERROR | UIC_COMMAND_COMPL | (pmc ? UIC_POWER_MODE : UIC_LINK_STARTUP);
++
++	if (is == ~0U || (!pmc && h->state.step != YLP_SM_LINK_STARTUP))
++		return false;
++	uic_layers(h, is, point);
++	if (!pmc && (!h->link_cmd || h->expected != UIC_COMMAND_COMPL))
++		return false;
++	return !(is & ~allowed) &&
++		(ue[0] & UIC_PHY_ADAPTER_LAYER_ERROR) &&
++		(ue[0] & UIC_PHY_ADAPTER_LAYER_ERROR_CODE_MASK) ==
++			UIC_PHY_ADAPTER_LAYER_GENERIC_ERROR &&
++		!(ue[1] & UIC_DATA_LINK_LAYER_ERROR) && !(ue[2] & UIC_NETWORK_LAYER_ERROR) &&
++		!(ue[3] & UIC_TRANSPORT_LAYER_ERROR) && !(ue[4] & UIC_DME_ERROR);
++}
++
++/* Read raw UFSHCI IS with IE kept zero. The submitter owns exactly one
++ * UIC command or SDB tag 0. A clear doorbell alone is never completion.
++ * Preserve error status and never resubmit, switch to IRQ, or clear
++ * unrelated events. The normal UIC result and OCS/UPIU checks follow.
++ */
++static int poll_event(struct ylp_host *h, ulong start)
++{
++	void *r = h->regs;
++	u32 want = h->expected;
++	u32 extra = h->link_cmd ? UIC_LINK_STARTUP : 0;
++	bool pmc = want == UIC_POWER_MODE;
++	u32 is, db = 0;
++	int rc = -EIO;
++
++	if (pmc)
++		extra = UIC_COMMAND_COMPL;
++	if ((!pmc && want != UIC_COMMAND_COMPL && want != UTP_TRANSFER_REQ_COMPL) ||
++	    h->done || h->fault)
++		return -EPROTO;
++	/* Order the command/doorbell write before sampling the completion. */
++	mb();
++	do {
++		is = readl(r + REG_INTERRUPT_STATUS);
++		if ((pmc || want == UIC_COMMAND_COMPL) && (is & UIC_ERROR)) {
++			if (!link_reset(h, is, "POLL"))
++				goto fail;
++		} else if (is & ~(want | extra)) {
++			goto fail;
++		}
++		/* W1C only observed bits. UCCS on its own cannot finish PMC. */
++		if (!(is & want) && ((is & UIC_ERROR) || (pmc && is))) {
++			if (readl(r + REG_INTERRUPT_ENABLE))
++				goto fail;
++			writel(pmc ? is : UIC_ERROR, r + REG_INTERRUPT_STATUS);
++			continue;
++		}
++		if (want == UTP_TRANSFER_REQ_COMPL) {
++			db = readl(r + TR_DB);
++			if (db & ~1U)
++				goto fail;
++		}
++		if (!(is & want) || db)
++			continue;
++		if (readl(r + REG_INTERRUPT_ENABLE))
++			goto fail;
++		writel(is, r + REG_INTERRUPT_STATUS);
++		is = readl(r + REG_INTERRUPT_STATUS);
++		if ((pmc || want == UIC_COMMAND_COMPL) && (is & UIC_ERROR)) {
++			/* A late indication can be first visible on the drain.
++			 * The completed event was already observed above.
++			 */
++			if (!link_reset(h, is, "ACK") || (is & want))
++				goto fail;
++			writel(is, r + REG_INTERRUPT_STATUS);
++			is = readl(r + REG_INTERRUPT_STATUS);
++		}
++		if (pmc && is == UIC_COMMAND_COMPL) {
++			writel(is, r + REG_INTERRUPT_STATUS);
++			is = readl(r + REG_INTERRUPT_STATUS);
++		}
++		if (is)
++			goto fail;
++		h->done = want;
++		return 0;
++	} while (timer_get_us() - start <= 1000000);
++	rc = -ETIMEDOUT;
++fail:
++	if ((pmc || want == UIC_COMMAND_COMPL) && !h->trace.sampled)
++		h->trace.status = is;
++	h->fault = is ? is : ~0U;
++	ylp_poll_error(want, is, db);
++	return rc;
++}
++#endif
++
++static int wait_irq(struct ylp_host *h, ulong start)
++{
++#ifdef CONFIG_YLP_ARMD_BOARD
++	int rc = ylp_gic_open(h);
++
++	if (rc)
++		return rc;
++#endif
++	while (!h->done && !h->fault && timer_get_us() - start <= 1000000)
++		;
++#ifdef CONFIG_YLP_ARMD_BOARD
++	ylp_gic_close();
++#endif
++	return !h->done && !h->fault ? -ETIMEDOUT : 0;
++}
++
++static int wait_completion(struct ylp_host *h)
++{
++	ulong start = timer_get_us();
++	int rc;
++
++#ifdef CONFIG_YLP_ARMD_BOARD
++	if (h->polling)
++		rc = poll_event(h, start);
++	else
++#endif
++		rc = wait_irq(h, start);
++	if (rc)
++		return rc;
++	rmb();
++	if (h->fault || h->done != h->expected)
++		return -EIO;
++	h->expected = 0;
++	return 0;
++}
++
++static int uic(struct ylp_host *h, u32 opcode, u32 attr, u32 value, u32 *out)
++{
++	void *r = h->regs;
++	struct ylp_uic_trace *t = &h->trace;
++	bool pmc = opcode == UIC_CMD_DME_SET && attr == PA_PWRMODE;
++	u32 hcs, result;
++	int rc;
++
++	*t = (struct ylp_uic_trace){ .opcode = opcode, .attr = attr, .point = "HCS" };
++	/* Same pre-submission wait as ufshcd_ready_for_uic_cmd(). No retry. */
++	rc = readl_poll_sleep_timeout(r + REG_CONTROLLER_STATUS, hcs,
++				      hcs & UIC_COMMAND_READY, 500, 500000);
++	if (rc || hcs == ~0U || (hcs & (HOST_ERROR_INDICATOR | DEVICE_ERROR_INDICATOR))) {
++		t->status = hcs;
++		return rc ? rc : -EIO;
++	}
++	t->point = "PRE";
++	if (pmc && !h->polling) {
++		if (readl(r + REG_INTERRUPT_ENABLE) != IO_IRQS)
++			return -EIO;
++		writel(PMC_IRQS, r + REG_INTERRUPT_ENABLE);
++		if (readl(r + REG_INTERRUPT_ENABLE) != PMC_IRQS)
++			return -EIO;
++	}
++	rc = arm(h, pmc ? UIC_POWER_MODE : UIC_COMMAND_COMPL, NULL);
++	if (rc)
++		return rc;
++	t->point = "WAIT";
++	h->link_cmd = opcode == UIC_CMD_DME_LINK_STARTUP;
++	writel(UIC_ARG_MIB(attr), r + REG_UIC_COMMAND_ARG_1);
++	writel(0, r + REG_UIC_COMMAND_ARG_2);
++	writel(value, r + REG_UIC_COMMAND_ARG_3);
++	writel(opcode, r + REG_UIC_COMMAND);
++	rc = wait_completion(h);
++	h->link_cmd = false;
++	if (rc) {
++		if (!h->polling && h->state.step == YLP_SM_LINK_STARTUP &&
++		    h->fault != ~0U && (h->fault & UIC_ERROR))
++			uic_layers(h, h->fault, "IRQ");
++		return rc;
++	}
++	if (pmc) {
++		/* ufshcd_uic_pwr_ctrl(): the asynchronous request result is
++		 * UPMCRS in HCS. A synchronous UCCS does not supply it.
++		 */
++		t->point = "PWR";
++		hcs = readl(r + REG_CONTROLLER_STATUS);
++		t->status = hcs;
++		if (!h->polling) {
++			writel(IO_IRQS, r + REG_INTERRUPT_ENABLE);
++			if (readl(r + REG_INTERRUPT_ENABLE) != IO_IRQS)
++				return -EIO;
++		}
++		if (!(hcs & DEVICE_PRESENT) ||
++		    (hcs & (HOST_ERROR_INDICATOR | DEVICE_ERROR_INDICATOR)) ||
++		    FIELD_GET(UIC_POWER_MODE_CHANGE_REQ_STATUS_MASK, hcs) != PWR_LOCAL)
++			return -EIO;
++		return 0;
++	}
++	result = readl(r + REG_UIC_COMMAND_ARG_2);
++	if (result & MASK_UIC_COMMAND_RESULT) {
++		t->point = "RESULT";
++		t->status = result;
++		return -EIO;
++	}
++	if (out)
++		*out = readl(r + REG_UIC_COMMAND_ARG_3);
++	return 0;
++}
++
++static int enable(struct ylp_host *h, struct ylp_sm8850_sample *s)
++{
++	void *r = h->regs;
++	ulong start;
++	u32 fsm;
++	int rc;
++
++	if (readl(r + REG_CONTROLLER_ENABLE) || readl(r + REG_INTERRUPT_ENABLE) ||
++	    readl(r + REG_INTERRUPT_STATUS))
++		return -EBUSY;
++	writel(1, r + REG_CONTROLLER_ENABLE);
++	udelay(1000);
++	start = timer_get_us();
++	while (readl(r + REG_CONTROLLER_ENABLE) != 1)
++		if (timer_get_us() - start > 100000)
++			return -ETIMEDOUT;
++	s->host.hce = readl(r + REG_CONTROLLER_ENABLE);
++	if (!h->polling)
++		writel(UIC_IRQS, r + REG_INTERRUPT_ENABLE);
++	if (readl(r + REG_INTERRUPT_ENABLE) != (h->polling ? 0 : UIC_IRQS))
++		return -EIO;
++	start = timer_get_us();
++	do {
++		rc = uic(h, UIC_CMD_DME_GET, MPHY_TX_FSM_STATE, 0, &fsm);
++		if (rc || fsm == TX_FSM_HIBERN8)
++			return rc;
++		udelay(100);
++	} while (timer_get_us() - start < 100000);
++	return -ETIMEDOUT;
++}
++
++static int link_startup(struct ylp_host *h)
++{
++	void *r = h->regs;
++	u32 v, cycles = UNIPRO_CORE_CLK_FREQ_403_MHZ;
++	int rc;
++
++	h->trace = (struct ylp_uic_trace){ .point = "SYSCLK" };
++	if (readl(r + REG_UFS_SYS1CLK_1US) != cycles)
++		writel(cycles, r + REG_UFS_SYS1CLK_1US);
++	h->trace.status = readl(r + REG_UFS_SYS1CLK_1US);
++	if (h->trace.status != cycles)
++		return -EIO;
++	rc = uic(h, UIC_CMD_DME_GET, DME_VS_CORE_CLK_CTRL, 0, &v);
++	if (rc)
++		return rc;
++	v &= ~(CLK_1US_CYCLES_MASK_V4 | DME_VS_CORE_CLK_CTRL_CORE_CLK_DIV_EN_BIT);
++	v |= FIELD_PREP(CLK_1US_CYCLES_MASK_V4, cycles);
++	rc = uic(h, UIC_CMD_DME_SET, DME_VS_CORE_CLK_CTRL, v, NULL);
++	if (!rc)
++		rc = uic(h, UIC_CMD_DME_GET, PA_VS_CORE_CLK_40NS_CYCLES, 0, &v);
++	if (!rc)
++		rc = uic(h, UIC_CMD_DME_SET, PA_VS_CORE_CLK_40NS_CYCLES,
++			 (v & ~PA_VS_CORE_CLK_40NS_CYCLES_MASK) | 16, NULL);
++	if (!rc)
++		rc = uic(h, UIC_CMD_DME_SET, PA_LOCAL_TX_LCC_ENABLE, 0, NULL);
++	if (rc)
++		return rc;
++	h->trace = (struct ylp_uic_trace){ .point = "SPARE" };
++	writel(h->spare, r + SPARE_CFG);
++	h->trace.status = readl(r + SPARE_CFG);
++	if (h->trace.status != h->spare)
++		return -EIO;
++	rc = uic(h, UIC_CMD_DME_LINK_STARTUP, 0, 0, NULL);
++	if (rc)
++		return rc;
++	v = readl(r + REG_CONTROLLER_STATUS);
++	if (v == ~0U || !(v & DEVICE_PRESENT) ||
++	    (v & (HOST_ERROR_INDICATOR | DEVICE_ERROR_INDICATOR))) {
++		h->trace.point = "PRESENT";
++		h->trace.status = v;
++		return !(v & DEVICE_PRESENT) ? -ENODEV : -EIO;
++	}
++	/* The accepted event already consumed the read-to-clear UECPA. */
++	if (h->trace.sampled)
++		return 0;
++	/* ufshcd_link_startup(): consume the post-LINERESET UECPA once
++	 * before starting the lists. Never accept a lane error as a reset.
++	 */
++	v = readl(r + REG_UIC_ERROR_CODE_PHY_ADAPTER_LAYER);
++	if ((v & UIC_PHY_ADAPTER_LAYER_ERROR) &&
++	    (v & UIC_PHY_ADAPTER_LAYER_ERROR_CODE_MASK) != UIC_PHY_ADAPTER_LAYER_GENERIC_ERROR) {
++		h->trace.point = "PA";
++		h->trace.status = v;
++		return -EIO;
++	}
++	h->trace.point = "LINK";
++	h->trace.status = v;
++	return 0;
++}
++
++static bool lists(struct ylp_host *h, u32 run)
++{
++	void *r = h->regs;
++	u32 status = readl(r + REG_CONTROLLER_STATUS);
++
++	return (status == 0xf || status == 0x10f) &&
++	       readl(r + REG_CONTROLLER_ENABLE) == 1 && !readl(r + REG_UFS_MEM_CFG) &&
++	       readl(r + TM_RUN) == run && readl(r + TR_RUN) == run &&
++	       !readl(r + TR_DB) && !readl(r + TM_DB);
++}
++
++static bool bases(struct ylp_host *h)
++{
++	void *r = h->regs;
++	u64 tr = h->map[TR_LIST].iova, tm = h->map[TM_LIST].iova;
++
++	return readl(r + TR_BASE) == lower_32_bits(tr) &&
++	       readl(r + TR_BASE + 4) == upper_32_bits(tr) &&
++	       readl(r + TM_BASE) == lower_32_bits(tm) &&
++	       readl(r + TM_BASE + 4) == upper_32_bits(tm);
++}
++
++#ifdef CONFIG_YLP_ARMD_BOARD
++/* Fixed YLP-W00 profile from the Linux 181cl boot (8d85aa3c).
++ * Keep the calibrated PHY, 403 MHz UniPro and maximum ICC vote.
++ */
++#define DEV_REF_CLK_EN		BIT(26)
++#define UFS_VENDOR_SAMSUNG	0x01ce
++#define PA_TX_HSG1_SYNC_LENGTH	0x1552
++#define TX_HS_EQUALIZER		0x0037
++#define DME_LOCAL_FC0_TIMEOUT	0xd041
++#define DME_LOCAL_TC0_TIMEOUT	0xd042
++#define DME_LOCAL_AFC0_TIMEOUT	0xd043
++
++static int check_pa(struct ylp_host *h, u32 mode)
++{
++	static const u16 attrs[] = {
++		PA_PWRMODE, PA_RXGEAR, PA_TXGEAR, PA_ACTIVERXDATALANES,
++		PA_ACTIVETXDATALANES, PA_RXTERMINATION, PA_TXTERMINATION, PA_HSSERIES,
++	};
++	const bool fast = mode == (FAST_MODE << 4 | FAST_MODE);
++	const u8 want[] = {
++		mode, UFS_HS_G1, UFS_HS_G1, UFS_LANE_1, UFS_LANE_1,
++		fast, fast, PA_HS_MODE_B,
++	};
++	unsigned int i;
++	u32 v;
++	int rc;
++
++	for (i = 0; i < ARRAY_SIZE(attrs) - !fast; i++) {
++		rc = uic(h, UIC_CMD_DME_GET, attrs[i], 0, &v);
++		if (rc)
++			return rc;
++		if (v != want[i]) {
++			h->trace.point = fast ? "AFTER" : "BEFORE";
++			h->trace.status = v;
++			return -EPROTO;
++		}
++	}
++	return 0;
++}
++
++/* Only the live Samsung descriptor selects these host and device quirks.
++ * PA_TACTIVATE is expressed in each endpoint's own granularity.
++ */
++static int samsung_timing(struct ylp_host *h)
++{
++	static const u8 us[] = { 1, 4, 8, 16, 32, 100 };
++	u32 g, pg, act, pact, h8;
++	int rc;
++
++	rc = uic(h, UIC_CMD_DME_PEER_SET, PA_TX_HSG1_SYNC_LENGTH, 0x4a, NULL);
++	if (!rc)
++		rc = uic(h, UIC_CMD_DME_GET, PA_GRANULARITY, 0, &g);
++	if (!rc)
++		rc = uic(h, UIC_CMD_DME_PEER_GET, PA_GRANULARITY, 0, &pg);
++	if (rc)
++		return rc;
++	if (!g || g > ARRAY_SIZE(us) || !pg || pg > ARRAY_SIZE(us)) {
++		h->trace.point = "GRAN";
++		h->trace.status = g << 16 | (pg & 0xffff);
++		return -ERANGE;
++	}
++	rc = uic(h, UIC_CMD_DME_GET, PA_TACTIVATE, 0, &act);
++	if (!rc)
++		rc = uic(h, UIC_CMD_DME_PEER_GET, PA_TACTIVATE, 0, &pact);
++	if (rc)
++		return rc;
++	if (act * us[g - 1] >= pact * us[pg - 1]) {
++		u32 next = act * us[g - 1] / us[pg - 1] + 1;
++
++		rc = uic(h, UIC_CMD_DME_PEER_SET, PA_TACTIVATE, next, NULL);
++		if (rc)
++			return rc;
++	}
++	rc = uic(h, UIC_CMD_DME_GET, PA_HIBERN8TIME, 0, &h8);
++	if (rc)
++		return rc;
++	return uic(h, UIC_CMD_DME_SET, PA_HIBERN8TIME, h8 + 1, NULL);
++}
++
++static int dev_ref(struct ylp_host *h, bool enable)
++{
++	void *cfg = h->regs + REG_UFS_CFG1;
++	u32 v = readl(cfg);
++
++	h->trace = (struct ylp_uic_trace){ .point = "REF", .status = v };
++	if (v == ~0U)
++		return -EIO;
++	if (enable) {
++		writel(v | DEV_REF_CLK_EN, cfg);
++		readl(cfg);
++		udelay(1);
++		v = readl(cfg);
++		h->trace.status = v;
++	}
++	return v != ~0U && (v & DEV_REF_CLK_EN) ? 0 : -EIO;
++}
++
++static int hs_g1b(struct ylp_host *h, u32 initial_mode)
++{
++	static const struct {
++		u16 attr, value;
++	} settings[] = {
++		{ PA_RXGEAR, UFS_HS_G1 }, { PA_ACTIVERXDATALANES, UFS_LANE_1 },
++		{ PA_RXTERMINATION, 1 },
++		{ PA_TXGEAR, UFS_HS_G1 }, { PA_ACTIVETXDATALANES, UFS_LANE_1 },
++		{ PA_TXTERMINATION, 1 }, { PA_HSSERIES, PA_HS_MODE_B },
++		/* UniPro FC protection, TC replay and AFC request defaults. */
++		{ PA_PWRMODEUSERDATA0, 8191 }, { PA_PWRMODEUSERDATA1, 65535 },
++		{ PA_PWRMODEUSERDATA2, 32767 }, { PA_PWRMODEUSERDATA3, 8191 },
++		{ PA_PWRMODEUSERDATA4, 65535 }, { PA_PWRMODEUSERDATA5, 32767 },
++		{ DME_LOCAL_FC0_TIMEOUT, 8191 }, { DME_LOCAL_TC0_TIMEOUT, 65535 },
++		{ DME_LOCAL_AFC0_TIMEOUT, 32767 },
++		{ PA_PWRMODE, FAST_MODE << 4 | FAST_MODE },
++	};
++	bool samsung = h->manufacturer == UFS_VENDOR_SAMSUNG;
++	unsigned int i;
++	u32 local, peer;
++	int rc;
++
++	h->trace = (struct ylp_uic_trace){ .point = "LISTS" };
++	if (!lists(h, 1) || !bases(h) || h->sent != h->returned ||
++	    h->complete != h->sent || h->scsi_count)
++		return -EBUSY;
++	/* Require the same validated PWM mode across the refclk query. */
++	rc = check_pa(h, initial_mode);
++	if (!rc)
++		rc = uic(h, UIC_CMD_DME_GET, PA_MAXRXHSGEAR, 0, &local);
++	if (!rc)
++		rc = uic(h, UIC_CMD_DME_PEER_GET, PA_MAXRXHSGEAR, 0, &peer);
++	if (rc)
++		return rc;
++	if (!local || local > 6 || !peer || peer > 6) {
++		h->trace.point = "CAPS";
++		h->trace.status = local << 16 | (peer & 0xffff);
++		return -ERANGE;
++	}
++	if (samsung)
++		rc = samsung_timing(h);
++	if (!rc)
++		rc = dev_ref(h, true);
++	if (!rc)
++		rc = uic(h, UIC_CMD_DME_SET, PA_TXHSADAPTTYPE, PA_NO_ADAPT, NULL);
++	if (!rc && samsung)
++		rc = uic(h, UIC_CMD_DME_SET, TX_HS_EQUALIZER, 0, NULL);
++	for (i = 0; !rc && i < ARRAY_SIZE(settings); i++)
++		rc = uic(h, UIC_CMD_DME_SET, settings[i].attr, settings[i].value, NULL);
++	if (!rc)
++		rc = check_pa(h, FAST_MODE << 4 | FAST_MODE);
++	if (rc)
++		return rc;
++	if (!lists(h, 1) || !bases(h)) {
++		h->trace = (struct ylp_uic_trace){ .point = "LISTS" };
++		return -EIO;
++	}
++	return dev_ref(h, false);
++}
++
++/* Only after the final verified file and the reader's CLOSED transition.
++ * Do not perform a device power transition, reset, or status clear here.
++ */
++int ylp_stop_lists(struct ylp_host *h)
++{
++	void *r = h->regs;
++	u32 v;
++	int rc;
++
++	if (h->state.step != YLP_SM_READY || h->state.rc || h->fault || h->error ||
++	    h->expected || !h->sent || h->sent != h->complete ||
++	    h->sent != h->returned || !h->scsi_count ||
++	    !lists(h, 1) || !bases(h) ||
++	    readl(r + REG_INTERRUPT_ENABLE) != (h->polling ? 0 : IO_IRQS) ||
++	    readl(r + REG_INTERRUPT_STATUS))
++		return -EBUSY;
++	if (!h->polling)
++		writel(0, r + REG_INTERRUPT_ENABLE);
++	if (readl(r + REG_INTERRUPT_ENABLE) || readl(r + REG_INTERRUPT_STATUS))
++		return -EIO;
++	if (!h->polling) {
++		rc = ylp_gic_sync(h);
++		if (rc)
++			return rc;
++	}
++	if (h->fault || readl(r + REG_INTERRUPT_STATUS) || !lists(h, 1))
++		return -EBUSY;
++	writel(0, r + TR_RUN);
++	rc = readl_poll_timeout(r + TR_RUN, v, !v, 1000);
++	if (rc)
++		return rc;
++	writel(0, r + TM_RUN);
++	rc = readl_poll_timeout(r + TM_RUN, v, !v, 1000);
++	if (rc)
++		return rc;
++	if (!lists(h, 0) || readl(r + REG_INTERRUPT_STATUS))
++		return -EBUSY;
++	writel(0, r + REG_CONTROLLER_ENABLE);
++	rc = readl_poll_timeout(r + REG_CONTROLLER_ENABLE, v, !v, 1000);
++	if (rc)
++		return rc;
++	if (readl(r + REG_UFS_VERSION) != 0x400 ||
++	    readl(r + REG_CONTROLLER_CAPABILITIES) != 0xd5c7031f ||
++	    readl(r + REG_AUTO_HIBERNATE_IDLE_TIMER) || readl(r + REG_UFS_MEM_CFG) ||
++	    readl(r + TR_RUN) || readl(r + TM_RUN) || readl(r + TR_DB) ||
++	    readl(r + TM_DB) || readl(r + REG_INTERRUPT_ENABLE) ||
++	    readl(r + REG_INTERRUPT_STATUS) || readl(r + SPARE_CFG) != 0x41 ||
++	    readl(r + REG_UFS_HW_VERSION) != 0x60020000 ||
++	    (v = readl(h->reset_io)) == ~0U || !(v & 1))
++		return -ESTALE;
++	return 0;
++}
++#endif
++
++static int publish(struct ylp_host *h, struct ylp_sm8850_sample *s)
++{
++	void *r = h->regs;
++	u64 tr = h->map[TR_LIST].iova, tm = h->map[TM_LIST].iova;
++	int rc = h->platform->check_domain(&h->lease);
++
++	if (rc)
++		return rc;
++	s->sdb.pre = readl(r + REG_CONTROLLER_STATUS);
++	if (!lists(h, 0) || h->fault || readl(r + REG_INTERRUPT_STATUS) ||
++	    readl(r + REG_CONTROLLER_CAPABILITIES) != 0xd5c7031f)
++		return -EBUSY;
++	if (!h->polling)
++		writel(IO_IRQS, r + REG_INTERRUPT_ENABLE);
++	if (readl(r + REG_INTERRUPT_ENABLE) != (h->polling ? 0 : IO_IRQS))
++		return -EIO;
++	writel(0, r + REG_UTP_TRANSFER_REQ_INT_AGG_CONTROL);
++	writel(lower_32_bits(tr), r + TR_BASE);
++	writel(upper_32_bits(tr), r + TR_BASE + 4);
++	writel(lower_32_bits(tm), r + TM_BASE);
++	writel(upper_32_bits(tm), r + TM_BASE + 4);
++	s->sdb.post = readl(r + REG_CONTROLLER_STATUS);
++	s->sdb.bases_match = bases(h);
++	if (s->sdb.pre != s->sdb.post || !s->sdb.bases_match || !lists(h, 0))
++		return -EIO;
++	wmb();
++	writel(1, r + TM_RUN);
++	writel(1, r + TR_RUN);
++	s->sdb.tm = readl(r + TM_RUN);
++	s->sdb.tr = readl(r + TR_RUN);
++	s->sdb.idle = lists(h, 1);
++	return s->sdb.idle && !h->fault ? 0 : -EIO;
++}
++
++/* One coherent command page. No device address is derived from a CPU pointer.
++ * Tag 0 is reused only after terminal completion and doorbell readback.
++ */
++static struct utp_upiu_req *prepare(struct ylp_host *h, u32 bytes)
++{
++	struct utp_transfer_req_desc *td = h->map[TR_LIST].cpu;
++	struct utp_transfer_cmd_desc *cd = h->map[COMMAND].cpu;
++	u64 addr = h->map[COMMAND].iova;
++	u32 header = UTP_REQ_DESC_INT_CMD | (UTP_CMD_TYPE_UFS_STORAGE << UPIU_COMMAND_TYPE_OFFSET);
++
++	memset(td, 0, sizeof(*td));
++	memset(cd, 0, sizeof(*cd));
++	if (bytes)
++		header |= UTP_DEVICE_TO_HOST << UPIU_DATA_DIRECTION_OFFSET;
++	td->header.dword_0 = cpu_to_le32(header);
++	td->header.dword_2 = cpu_to_le32(OCS_INVALID_COMMAND_STATUS);
++	td->command_desc_base_addr_lo = cpu_to_le32(lower_32_bits(addr));
++	td->command_desc_base_addr_hi = cpu_to_le32(upper_32_bits(addr));
++	td->response_upiu_offset = cpu_to_le16(offsetof(struct utp_transfer_cmd_desc,
++						      response_upiu) / 4);
++	td->response_upiu_length = cpu_to_le16(ALIGNED_UPIU_SIZE / 4);
++	td->prd_table_offset = cpu_to_le16(offsetof(struct utp_transfer_cmd_desc, prd_table) / 4);
++	if (bytes) {
++		struct ufshcd_sg_entry *prdt = cd->prd_table;
++
++		addr = h->map[READ_DATA].iova;
++		td->prd_table_length = cpu_to_le16(1);
++		prdt->base_addr = cpu_to_le32(lower_32_bits(addr));
++		prdt->upper_addr = cpu_to_le32(upper_32_bits(addr));
++		prdt->size = cpu_to_le32(bytes - 1);
++	}
++	return (void *)cd->command_upiu;
++}
++
++static int send_one(struct ylp_host *h, u8 type, u8 lun, struct utp_upiu_rsp **rsp,
++		    struct ylp_scsi_trace *t)
++{
++	struct utp_transfer_req_desc *td = h->map[TR_LIST].cpu;
++	struct utp_transfer_cmd_desc *cd = h->map[COMMAND].cpu;
++	struct utp_upiu_rsp *r = (void *)cd->response_upiu;
++	u32 status, ocs;
++	int rc;
++
++	if (t)
++		t->point = "LIST";
++	if (!lists(h, 1) || !bases(h) || h->sent != h->returned)
++		return -EBUSY;
++	if (t)
++		t->point = "DOMAIN";
++	rc = h->platform->check_domain(&h->lease);
++	if (rc)
++		return rc;
++	if (t)
++		t->point = "PRE";
++	rc = arm(h, UTP_TRANSFER_REQ_COMPL, t);
++	if (rc)
++		return rc;
++	if (t)
++		t->point = "WAIT";
++	h->sent++;
++	wmb();
++	writel(1, h->regs + TR_DB);
++	rc = wait_completion(h);
++	if (rc)
++		return rc;
++	h->complete++;
++	if (t)
++		t->point = "POST";
++	if (!lists(h, 1) || !bases(h))
++		return -EIO;
++	status = readl(h->regs + REG_INTERRUPT_STATUS);
++	if (status) {
++		if (t) {
++			t->point = "POSTIS";
++			t->sample = status;
++			t->have_sample = 1;
++		}
++		return -EIO;
++	}
++	rmb();
++	ocs = le32_to_cpu(td->header.dword_2) & MASK_OCS;
++	if (t) {
++		t->point = "OCS";
++		t->have_ocs = 1;
++		t->ocs = ocs;
++	}
++	if (ocs != OCS_SUCCESS)
++		return -EPROTO;
++	if (t)
++		t->point = "HEADER";
++	if ((be32_to_cpu(r->header.dword_0) & 0xff00ffff) != ((u32)type << 24 | lun << 8))
++		return -EPROTO;
++	*rsp = r;
++	h->returned++;
++	return 0;
++}
++
++static int nop(struct ylp_host *h, struct ylp_sm8850_sample *s)
++{
++	struct utp_transfer_req_desc *td = h->map[TR_LIST].cpu;
++	struct utp_upiu_rsp *r;
++	int rc;
++
++	if (h->sent || !lists(h, 1))
++		return -EBUSY;
++	/* NOP OUT, LUN 0, tag 0, remaining bytes reserved zero. */
++	prepare(h, 0);
++	rc = send_one(h, UPIU_TRANSACTION_NOP_IN, 0, &r, NULL);
++	if (rc)
++		return rc;
++	if (r->header.dword_0 != UPIU_HEADER_DWORD(UPIU_TRANSACTION_NOP_IN, 0, 0, 0) ||
++	    r->header.dword_1 || r->header.dword_2)
++		return -EPROTO;
++	s->nop.nop_in = be32_to_cpu(r->header.dword_0) >> 24 == UPIU_TRANSACTION_NOP_IN;
++	s->nop.tag = be32_to_cpu(r->header.dword_0) & 0xff;
++	s->nop.ocs = le32_to_cpu(td->header.dword_2) & MASK_OCS;
++	s->nop.irq = !h->polling && h->done == UTP_TRANSFER_REQ_COMPL;
++#ifdef CONFIG_YLP_ARMD_BOARD
++	s->nop.polled = h->polling && h->done == UTP_TRANSFER_REQ_COMPL;
++#endif
++	s->nop.submitted = h->sent;
++	s->nop.completed = h->complete;
++	s->nop.returned = h->returned;
++	s->nop.busy = !!(h->expected || h->fault);
++	s->nop.scsi = h->scsi_count;
++	s->nop.mapped = !!h->map[READ_DATA].cpu;
++	s->nop.lists_ok = lists(h, 1) && bases(h);
++	return 0;
++}
++
++static int query(struct ylp_host *h, u8 op, u8 id, u32 *result)
++{
++	struct utp_upiu_req *req = prepare(h, 0);
++	struct utp_upiu_rsp *rsp;
++	bool desc = op == UPIU_QUERY_OPCODE_READ_DESC;
++	u8 func = op == UPIU_QUERY_OPCODE_SET_FLAG ?
++		UPIU_QUERY_FUNC_STANDARD_WRITE_REQUEST : UPIU_QUERY_FUNC_STANDARD_READ_REQUEST;
++	u32 bytes;
++	int rc;
++
++	req->header.dword_0 = UPIU_HEADER_DWORD(UPIU_TRANSACTION_QUERY_REQ, 0, 0, 0);
++	req->header.dword_1 = UPIU_HEADER_DWORD(0, func, 0, 0);
++	req->qr.opcode = op;
++	req->qr.idn = id;
++	if (desc)
++		req->qr.length = cpu_to_be16(QUERY_DESC_MAX_SIZE);
++	rc = send_one(h, UPIU_TRANSACTION_QUERY_RSP, 0, &rsp, NULL);
++	if (rc)
++		return rc;
++	bytes = be32_to_cpu(rsp->header.dword_2) & MASK_RSP_UPIU_DATA_SEG_LEN;
++	if ((be32_to_cpu(rsp->header.dword_1) & 0xffff) ||
++	    rsp->qr.opcode != op || rsp->qr.idn != id ||
++	    rsp->qr.index || rsp->qr.selector || (!desc && bytes))
++		return -EPROTO;
++	if (desc) {
++		const u8 *data = (const u8 *)rsp + GENERAL_UPIU_REQUEST_SIZE;
++
++		if (bytes > QUERY_DESC_MAX_SIZE || bytes != be16_to_cpu(rsp->qr.length) ||
++		    bytes < QUERY_DESC_HDR_SIZE || data[0] != bytes || data[1] != id)
++			return -EBADMSG;
++		if (id == QUERY_DESC_IDN_DEVICE &&
++		    (bytes <= DEVICE_DESC_PARAM_NUM_LU || data[DEVICE_DESC_PARAM_NUM_LU] != 6))
++			return -ENODEV;
++#ifdef CONFIG_YLP_ARMD_BOARD
++		if (id == QUERY_DESC_IDN_DEVICE) {
++			if (bytes < DEVICE_DESC_PARAM_MANF_ID + 2)
++				return -EBADMSG;
++			h->manufacturer = (data[DEVICE_DESC_PARAM_MANF_ID] << 8) |
++					  data[DEVICE_DESC_PARAM_MANF_ID + 1];
++		}
++#endif
++	}
++	if (result)
++		*result = be32_to_cpu(rsp->qr.value);
++	return 0;
++}
++
++int ylp_set_init(void *ctx)
++{
++	struct ylp_host *h = ctx;
++
++	if (h->state.step != YLP_SM_FDEVICE_SET || h->returned != 1)
++		return -EPERM;
++	return query(h, UPIU_QUERY_OPCODE_SET_FLAG, QUERY_FLAG_IDN_FDEVICEINIT, NULL);
++}
++
++int ylp_read_init(void *ctx, unsigned int *flag)
++{
++	struct ylp_host *h = ctx;
++
++	if (h->state.step != YLP_SM_FDEVICE_WAIT)
++		return -EPERM;
++	return query(h, UPIU_QUERY_OPCODE_READ_FLAG, QUERY_FLAG_IDN_FDEVICEINIT, flag);
++}
++
++int ylp_link_step(struct ylp_host *h, enum ylp_sm8850_step step,
++		  struct ylp_sm8850_sample *s)
++{
++	u32 mode;
++	int rc;
++
++	switch (step) {
++	case YLP_SM_MAP_DESCRIPTORS:
++		rc = allocate(h, false);
++		break;
++	case YLP_SM_PRIVATE_IRQ:
++#ifdef CONFIG_YLP_ARMD_BOARD
++		rc = ylp_gic_bind(h);
++#else
++		rc = h->platform->claim_spi(&h->lease, irq, h);
++#endif
++		break;
++	case YLP_SM_HCE_ENABLE:
++		return enable(h, s);
++	case YLP_SM_LINK_STARTUP:
++		rc = link_startup(h);
++		ylp_link_result(h->trace.opcode, h->trace.attr, h->trace.point,
++				h->trace.status, h->trace.sampled ? h->trace.layers : NULL, rc);
++		break;
++	case YLP_SM_SDB:
++		return publish(h, s);
++	case YLP_SM_NOP:
++		return nop(h, s);
++	case YLP_SM_READ_DESCRIPTORS:
++		rc = query(h, UPIU_QUERY_OPCODE_READ_DESC, QUERY_DESC_IDN_DEVICE, NULL);
++		if (!rc)
++			rc = query(h, UPIU_QUERY_OPCODE_READ_DESC, QUERY_DESC_IDN_GEOMETRY, NULL);
++		break;
++	case YLP_SM_REFCLK_READ:
++		rc = uic(h, UIC_CMD_DME_GET, PA_PWRMODE, 0, &mode);
++		if (rc)
++			return rc;
++		if (mode != (SLOW_MODE << 4 | SLOW_MODE) &&
++		    mode != (SLOWAUTO_MODE << 4 | SLOWAUTO_MODE))
++			return -EPROTO;
++		s->refclk.low_speed = 1;
++		if (h->lease.ref_hz != 38400000)
++			return -ERANGE;
++		s->refclk.host = REF_CLK_FREQ_38_4_MHZ;
++		rc = query(h, UPIU_QUERY_OPCODE_READ_ATTR, QUERY_ATTR_IDN_REF_CLK_FREQ,
++			   &s->refclk.device);
++		if (rc || s->refclk.device != s->refclk.host)
++			return rc ? rc : -EPROTO;
++#ifdef CONFIG_YLP_ARMD_BOARD
++		rc = hs_g1b(h, mode);
++		ylp_link_result(h->trace.opcode, h->trace.attr, h->trace.point,
++				h->trace.status, h->trace.sampled ? h->trace.layers : NULL, rc);
++		if (rc)
++			return rc;
++#endif
++		return allocate(h, true);
++	default:
++		return -ENOSYS;
++	}
++	s->ok = !rc;
++	return rc;
++}
++
++/* Linux scsi_normalize_sense() uses different offsets for fixed and
++ * descriptor sense. Limit every access to bytes actually in this response.
++ * Retain the format byte for the screen, including a deferred response.
++ */
++static u32 sense_word(const struct utp_upiu_rsp *rsp, u32 segment, u32 length)
++{
++	const u8 *s = rsp->sr.sense_data;
++	u32 n, fmt;
++
++	if (segment < 2)
++		return 0;
++	n = min_t(u32, segment - 2, min_t(u32, length, sizeof(rsp->sr.sense_data)));
++	if (!n)
++		return 0;
++	fmt = s[0] & 0x7f;
++	if ((fmt == 0x70 || fmt == 0x71) && n >= 14 && s[7] >= 6)
++		return fmt << 24 | (s[2] & 15) << 16 | s[12] << 8 | s[13];
++	if ((fmt == 0x72 || fmt == 0x73) && n >= 4)
++		return fmt << 24 | (s[1] & 15) << 16 | s[2] << 8 | s[3];
++	return fmt << 24;
++}
++
++/* Only a current, explicitly reported Unit Attention during discovery.
++ * Linux scsi_probe_lun(), sd_spinup_disk() and read_capacity_10() also
++ * distinguish a reset from a failed data read. One allowance per LU.
++ */
++static bool scan_attention(const struct ylp_scsi_trace *t)
++{
++	u32 response = t->result >> UPIU_RSP_CODE_OFFSET;
++	u32 fmt = t->sense >> 24, code = t->sense & 0xffff;
++
++	/* Like ufshcd_scsi_cmd_status(), test the SCSI status byte.
++	 * LU0 reports response 01 with CHECK CONDITION after reset.
++	 * Allow 00/01 only here. A new command must still return 0000.
++	 */
++	if (response > 1 || (t->result & MASK_SCSI_STATUS) != S_CHECK_COND ||
++	    (fmt != 0x70 && fmt != 0x72) ||
++	    ((t->sense >> 16) & 0xff) != SENSE_UNIT_ATTENTION)
++		return false;
++	switch (t->op) {
++	case SCSI_INQUIRY:
++	case SCSI_TST_U_RDY:
++		return code == 0x2800 || code == 0x2900 ||
++		       (t->op == SCSI_TST_U_RDY && code >= 0x2901 && code <= 0x2904);
++	case SCSI_RD_CAPAC10:
++		return code == 0x2900;
++	default:
++		return false;
++	}
++}
++
++static int scsi_read_cmd(struct ylp_host *h, struct scsi_cmd *cmd,
++			 struct ylp_scsi_trace *t)
++{
++	struct utp_upiu_req *req;
++	struct utp_upiu_rsp *rsp;
++	u32 segment, length;
++	int rc;
++
++	*t = (struct ylp_scsi_trace) {
++		.lun = cmd->lun, .op = cmd->cmd[0], .point = "CMD",
++	};
++	if (!cmd->cmdlen || cmd->cmdlen > UFS_CDB_SIZE ||
++	    cmd->datalen > h->map[READ_DATA].bytes || (cmd->datalen & 3) ||
++	    (cmd->datalen && !cmd->pdata))
++		return -EINVAL;
++	rc = ylp_check_scsi(h->scsi, cmd);
++	if (rc)
++		return rc;
++	req = prepare(h, cmd->datalen);
++	req->header.dword_0 = UPIU_HEADER_DWORD(UPIU_TRANSACTION_COMMAND,
++			(cmd->datalen ? UPIU_CMD_FLAGS_READ : 0), cmd->lun, 0);
++	req->sc.exp_data_transfer_len = cpu_to_be32(cmd->datalen);
++	memcpy(req->sc.cdb, cmd->cmd, cmd->cmdlen);
++	h->scsi_count++;
++	rc = send_one(h, UPIU_TRANSACTION_RESPONSE, cmd->lun, &rsp, t);
++	if (rc)
++		return rc;
++	t->have_rsp = 1;
++	t->result = be32_to_cpu(rsp->header.dword_1) & MASK_RSP_UPIU_RESULT;
++	t->flags = (be32_to_cpu(rsp->header.dword_0) >> 16) & 0xff;
++	t->residual = be32_to_cpu(rsp->sr.residual_transfer_count);
++	cmd->status = t->result & MASK_SCSI_STATUS;
++	if (t->result || t->residual || (t->flags & 0x60)) {
++		t->point = t->result ? "STATUS" : "SHORT";
++		segment = be32_to_cpu(rsp->header.dword_2) & MASK_RSP_UPIU_DATA_SEG_LEN;
++		length = segment >= 2 ? be16_to_cpu(rsp->sr.sense_data_len) : 0;
++		t->lengths = segment << 16 | length;
++		t->sense = sense_word(rsp, segment, length);
++		return -EIO;
++	}
++	if (cmd->datalen)
++		memcpy(cmd->pdata, h->map[READ_DATA].cpu, cmd->datalen);
++	return 0;
++}
++
++static int execute(struct udevice *bus, struct scsi_cmd *cmd)
++{
++	struct ylp_host *h = dev_get_priv(bus->parent);
++	struct ylp_scsi_trace t;
++	int rc;
++
++	if (!h || h->scsi != bus || h->state.step != YLP_SM_READY)
++		return -EPERM;
++	if (h->error)
++		return h->error;
++	if (cmd->cmd[0] == SCSI_INQUIRY)
++		ylp_lu_step(cmd->lun, 0);
++	rc = scsi_read_cmd(h, cmd, &t);
++	/* ylp_check_scsi permits these three opcodes only in SCAN.
++	 * Never reissue READ(10), a transport failure or a short GOOD.
++	 * Rebuild the UPIU and require a fresh, complete success.
++	 */
++	if (rc == -EIO && t.have_rsp && scan_attention(&t) && !(h->ua & BIT(t.lun))) {
++		h->ua |= BIT(t.lun);
++		ylp_scsi_ua(&t, h->ua);
++		rc = scsi_read_cmd(h, cmd, &t);
++	}
++	if (rc) {
++		h->error = rc;
++		ylp_scsi_error(&t);
++	} else if (cmd->cmd[0] == SCSI_RD_CAPAC10) {
++		ylp_lu_step(cmd->lun, 1);
++	}
++	return rc;
++}
++
++static const struct scsi_ops sdb_ops = {
++	.exec = execute,
++};
++
++U_BOOT_DRIVER(ylp_sdb) = {
++	.id = UCLASS_SCSI,
++	.name = "ylp_sdb",
++	.ops = &sdb_ops,
++};
+diff --git a/drivers/ufs/ylp_native.h b/drivers/ufs/ylp_native.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..68f20359677d2600c41e27c16d437c2e5d12be7c
+--- /dev/null
++++ b/drivers/ufs/ylp_native.h
+@@ -0,0 +1,29 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef YLP_NATIVE_H
++#define YLP_NATIVE_H
++#include <ylp_platform.h>
++
++bool ylp_layout_checked(const void *blob, size_t size);
++int ylp_suppliers_prepare(const struct ylp_resources *r);
++int ylp_suppliers_get(struct ylp_lease *l, const struct ylp_resources *r);
++int ylp_suppliers_icc(struct ylp_lease *l, const struct ylp_path *ddr,
++		      const struct ylp_path *cpu);
++int ylp_suppliers_release(struct ylp_lease *l);
++int ylp_spi_prepare(const void *hlos, const void *control);
++int ylp_spi_route(struct ylp_lease *l, u32 intid);
++int ylp_spi_sync(struct ylp_lease *l, u32 intid);
++int ylp_spi_return(struct ylp_lease *l, u32 intid);
++int ylp_pages_init(u64 *ttbr);
++int ylp_pages_map(size_t bytes, bool data, struct ylp_mapping *m);
++int ylp_pages_remove(const struct ylp_mapping *m);
++int ylp_pages_done(void);
++int ylp_s1_prepare(struct ylp_lease *l);
++int ylp_s1_prepared(struct ylp_lease *l);
++bool ylp_hci_stopped(void *regs);
++int ylp_s1_attach(struct ylp_lease *l, void *regs);
++int ylp_s1_check(struct ylp_lease *l);
++int ylp_s1_map(struct ylp_lease *l, size_t bytes, bool data, struct ylp_mapping *m);
++int ylp_s1_drain(struct ylp_lease *l);
++int ylp_s1_unmap(struct ylp_lease *l, const struct ylp_mapping *m);
++int ylp_s1_detach(struct ylp_lease *l);
++#endif
+diff --git a/drivers/ufs/ylp_power.c b/drivers/ufs/ylp_power.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..a753e836bed1f2dd35ce867269896ad9983fb465
+--- /dev/null
++++ b/drivers/ufs/ylp_power.c
+@@ -0,0 +1,302 @@
++// SPDX-License-Identifier: GPL-2.0+
++/* YLP-W00 VB. Active-only VRM requests and SPMI0 observer reads. */
++#include <dm.h>
++#include <linux/errno.h>
++#include <ylp_power.h>
++
++#if IS_ENABLED(CONFIG_QCOM_RPMH) && IS_ENABLED(CONFIG_QCOM_COMMAND_DB)
++#include <asm/io.h>
++#include <dm/ofnode.h>
++#include <linux/delay.h>
++#include <linux/kernel.h>
++#include <soc/qcom/cmd-db.h>
++#include <soc/qcom/rpmh.h>
++
++#define ARB_NODE "/soc@0/arbiter@c400000"
++#define BUS_NODE ARB_NODE "/spmi@c426000"
++#define CORE 0x0c400000UL
++#define MAP_BASE 0x0c403000UL
++#define OWNER 0x0c42a000UL
++#define OBS 0x0c4c0000UL
++
++enum supply { D4, B17, G4, D1, N_RAILS };
++static const struct {
++	const char *id;
++	u32 base, ppid, subtype, mv;
++} rail[N_RAILS] = {
++	[D4]  = { "L4D_E0",  0x41700, 0x3c4, 0xba, 1200 },
++	[B17] = { "L17B_E0", 0x42000, 0x1d1, 0xb3, 2504 },
++	[G4]  = { "L4G_E0",  0x42b00, 0x6c4, 0xba, 912 },
++	[D1]  = { "L1D_E0",  0x42700, 0x3c1, 0xba, 1200 },
++};
++
++extern U_BOOT_DRIVER(qcom_rpmh_rsc);
++
++static bool window(ofnode n, const char *name, ulong addr, ulong len)
++{
++	int i = ofnode_stringlist_search(n, "reg-names", name);
++	fdt_size_t size;
++
++	return i >= 0 && ofnode_get_addr_size_index(n, i, &size) == addr &&
++	       size == len;
++}
++
++/* Only PMIC arbiter v8 family, bus 0, EE 0. Follow Linux's observer
++ * mapping rule: first matching APID, preferring the local write owner.
++ * No RW channel, IRQ, ownership or bus configuration is changed.
++ */
++static int bind_power(struct ylp_power *p)
++{
++	ofnode arb = ofnode_path(ARB_NODE), bus = ofnode_path(BUS_NODE);
++	ofnode rsc = ofnode_path("/soc@0/rsc@18900000");
++	ofnode pmic = ofnode_path(BUS_NODE "/pmic@0");
++	struct udevice *dev;
++	u32 count, i, j, version, ppid;
++
++	if (!p->rpmh_client || !p->l1d_held ||
++	    !p->core || !p->map || !p->owner || !p->observer)
++		return -ENOSYS;
++	dev = p->rpmh_client->parent;
++	if (!device_active(p->rpmh_client) || !dev || !device_active(dev) ||
++	    dev->driver != DM_DRIVER_GET(qcom_rpmh_rsc) || !dev_get_priv(dev) ||
++	    !ofnode_valid(rsc) || !ofnode_equal(dev_ofnode(dev), rsc) ||
++	    !ofnode_device_is_compatible(rsc, "qcom,rpmh-rsc") ||
++	    ofnode_read_u32_default(rsc, "qcom,drv-id", ~0U) != 2 ||
++	    ofnode_read_u32_default(rsc, "qcom,tcs-offset", 0) != 0xd00 ||
++	    !window(rsc, "drv-2", 0x18920000, 0x10000))
++		return -ENODEV;
++	if (!ofnode_valid(arb) || !ofnode_valid(bus) || !ofnode_valid(pmic) ||
++	    !ofnode_is_enabled(arb) || !ofnode_is_enabled(bus) ||
++	    !ofnode_is_enabled(pmic) ||
++	    !ofnode_device_is_compatible(arb, "qcom,kaanapali-spmi-pmic-arb") ||
++	    !ofnode_device_is_compatible(pmic, "qcom,pmk8850") ||
++	    ofnode_read_u32_default(arb, "qcom,ee", ~0U) ||
++	    ofnode_read_u32_default(arb, "qcom,channel", ~0U) ||
++	    !window(arb, "core", CORE, 0x3000) ||
++	    !window(arb, "chnl_map", MAP_BASE, 0x8000) ||
++	    !window(arb, "obsrvr", OBS, 0x400000) ||
++	    !window(bus, "chnl_owner", OWNER, 0x8000))
++		return -ENODEV;
++	for (j = 0; j < N_RAILS; j++) {
++		if (cmd_db_read_addr(rail[j].id) != rail[j].base ||
++		    cmd_db_read_slave_id(rail[j].id) != CMD_DB_HW_VRM)
++			return -ENODEV;
++		p->apid[j] = ~0U;
++	}
++	version = readl(p->core);
++	if ((version >> 28) != 8)
++		return -ENOSYS;
++	count = readl(p->core + 4) & 0x1fff;
++	if (!count || count == 0x1fff)
++		return -ENODEV;
++	for (i = 0; i < count; i++) {
++		ppid = readl(p->map + i * 4) & 0x1fff;
++		for (j = 0; j < N_RAILS; j++)
++			if (ppid == rail[j].ppid &&
++			    (p->apid[j] == ~0U || !(readl(p->owner + i * 4) & 7)))
++				p->apid[j] = i;
++	}
++	for (j = 0; j < N_RAILS; j++)
++		if (p->apid[j] == ~0U)
++			return -ENODEV;
++	return 0;
++}
++
++static int sample(struct ylp_power *p, enum supply s, u32 *mv)
++{
++	static const u8 off[] = { 4, 5, 0x46, 8, 0x42, 0x46, 8 };
++	const u32 want[] = { 4, rail[s].subtype, 0x80, 0x8b,
++			     rail[s].mv, 0x80, 0x8b };
++	void *obs = p->observer + 0x20 * p->apid[s];
++	u32 i, poll, status, code = 0;
++
++	for (i = 0; i < ARRAY_SIZE(off); i++) {
++		bool pair = off[i] == 0x42;
++
++		p->addr = (rail[s].ppid << 8) | off[i];
++		p->data = ~0U;
++		/* EXT_READL. The two-byte voltage code is one bus transfer. */
++		writel(0x08000000 | (off[i] << 4) | pair, obs);
++		for (poll = 0; poll < 1000; poll++) {
++			status = readl(obs + 8);
++			if (status & 1)
++				break;
++			udelay(1);
++		}
++		if (poll == 1000)
++			return -ETIMEDOUT;
++		if (status != 1)
++			return -EIO;
++		p->data = readl(obs + 0x18) & (pair ? 0xffff : 0xff);
++		if (p->data != want[i])
++			return -EPROTO;
++		if (pair)
++			code = p->data;
++	}
++	if (mv)
++		*mv = code;
++	return 0;
++}
++
++static int read_vrm(struct ylp_power *p, enum supply s, u32 off, u32 *value)
++{
++	struct tcs_cmd cmd = { .addr = rail[s].base + off };
++	int rc;
++
++	p->addr = cmd.addr;
++	p->data = ~0U;
++	rc = rpmh_read(p->rpmh_client, RPMH_ACTIVE_ONLY_STATE, &cmd);
++	if (rc)
++		return rc;
++	p->data = cmd.data;
++	*value = cmd.data;
++	return 0;
++}
++
++static int vote(struct ylp_power *p, enum supply s, u32 off, u32 data)
++{
++	struct tcs_cmd cmd = { .addr = rail[s].base + off, .data = data };
++	int rc;
++
++	p->addr = cmd.addr;
++	p->data = data;
++	rc = rpmh_write(p->rpmh_client, RPMH_ACTIVE_ONLY_STATE, &cmd, 1);
++	if (!rc)
++		p->votes++;
++	return rc;
++}
++
++static int d4_words(struct ylp_power *p, struct ylp_sm8850_sample *out)
++{
++	int rc = read_vrm(p, D4, 0, &out->rail.d4_volt);
++
++	if (!rc)
++		rc = read_vrm(p, D4, 4, &out->rail.d4_enable);
++	if (!rc)
++		rc = read_vrm(p, D4, 8, &out->rail.d4_mode);
++	if (rc)
++		return rc;
++	return out->rail.d4_volt == 0x800004b0 &&
++	       out->rail.d4_enable == 0x80000001 &&
++	       out->rail.d4_mode == 0x80000007 ? 0 : -EPROTO;
++}
++
++/* Require the existing active vote to match first. No cold ramp or
++ * lowering a shared vote. Re-read the caller's vote and the PMIC page.
++ */
++static int hold(struct ylp_power *p, enum supply s)
++{
++	u32 v, en;
++	int rc = read_vrm(p, s, 0, &v);
++
++	if (!rc)
++		rc = read_vrm(p, s, 4, &en);
++	if (rc)
++		return rc;
++	if (v != (0x80000000 | rail[s].mv) || en != 0x80000001)
++		return -EPROTO;
++	rc = vote(p, s, 0, rail[s].mv);
++	if (!rc)
++		rc = vote(p, s, 4, 1);
++	if (!rc)
++		rc = read_vrm(p, s, 0, &v);
++	if (!rc)
++		rc = read_vrm(p, s, 4, &en);
++	if (rc)
++		return rc;
++	if (v != (0x80000000 | rail[s].mv) || en != 0x80000001)
++		return -EPROTO;
++	return sample(p, s, NULL);
++}
++
++static int advance(struct ylp_power *p, int rc)
++{
++	if (rc)
++		p->error = rc;
++	else
++		p->stage++;
++	return rc;
++}
++
++int ylp_power_fast(struct ylp_power *p)
++{
++	if (!p)
++		return -EINVAL;
++	if (p->error)
++		return p->error;
++	if (p->stage != 1 || p->requests)
++		return advance(p, -EPROTO);
++	p->requests++;
++	return advance(p, vote(p, D4, 8, 7));
++}
++
++int ylp_power_step(struct ylp_power *p, enum ylp_sm8850_step step,
++		   struct ylp_sm8850_sample *out)
++{
++	u32 mode;
++	int rc = -EPROTO;
++
++	if (!p || !out)
++		return -EINVAL;
++	if (p->error)
++		return p->error;
++	if (step == YLP_SM_RAILS && !p->stage) {
++		rc = bind_power(p);
++		if (!rc)
++			rc = sample(p, D4, &out->rail.d4_mv);
++		if (!rc)
++			rc = d4_words(p, out);
++		if (!rc)
++			rc = sample(p, B17, &out->rail.b17_mv);
++		if (!rc)
++			rc = sample(p, G4, &out->rail.g4_mv);
++	} else if (step == YLP_SM_D4_FAST && p->stage == 2) {
++		rc = d4_words(p, out);
++		if (!rc)
++			rc = sample(p, D4, &out->rail.d4_mv);
++		out->rail.requests = p->requests;
++	} else if (step == YLP_SM_PHY_SUPPLIERS && p->stage == 3) {
++		rc = read_vrm(p, G4, 8, &mode);
++		if (!rc && mode != 0x80000007)
++			rc = -EPROTO;
++		if (!rc)
++			rc = sample(p, D1, NULL);
++		if (!rc)
++			out->ok = 1;
++	} else if (step == YLP_SM_VCC_VCCQ && p->stage == 4) {
++		rc = hold(p, B17);
++		if (!rc)
++			rc = hold(p, D4);
++		if (!rc)
++			out->ok = 1;
++	}
++	return advance(p, rc);
++}
++
++int ylp_power_qmp(struct ylp_power *p)
++{
++	if (!p)
++		return -EINVAL;
++	if (p->error)
++		return p->error;
++	if (p->stage != 5 || !p->l1d_held)
++		return advance(p, -EPROTO);
++	return advance(p, hold(p, G4));
++}
++#else
++int ylp_power_fast(struct ylp_power *p)
++{
++	return -ENOSYS;
++}
++
++int ylp_power_step(struct ylp_power *p, enum ylp_sm8850_step step,
++		   struct ylp_sm8850_sample *out)
++{
++	return -ENOSYS;
++}
++
++int ylp_power_qmp(struct ylp_power *p)
++{
++	return -ENOSYS;
++}
++#endif
+diff --git a/drivers/ufs/ylp_qmp.c b/drivers/ufs/ylp_qmp.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..4a48ef512293ba8d25bf9cf321ff96632ce00f03
+--- /dev/null
++++ b/drivers/ufs/ylp_qmp.c
+@@ -0,0 +1,307 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * YLP-W00 dual-lane UFS PHY, HS-G5 Rate B.
++ * Derived from Linux af583e3b0785eb102b79faf52d8ec736c05014f0
++ * drivers/phy/qualcomm/phy-qcom-qmp-ufs.c (sm8750_ufsphy_cfg).
++ * Copyright (c) 2017, The Linux Foundation. All rights reserved.
++ * Register definitions from phy-qcom-qmp-qserdes-com-v6.h and
++ * phy-qcom-qmp-qserdes-txrx-ufs-v7.h in the same directory.
++ * Copyright (c) 2023, Linaro Limited
++ * Copyright (c) 2024, Linaro Limited
++ */
++#include <dm.h>
++#include <dm/device_compat.h>
++#include <ylp_qmp.h>
++#include <asm/io.h>
++#include <linux/bitops.h>
++#include <linux/errno.h>
++#include <linux/iopoll.h>
++#include <linux/kernel.h>
++
++#include "../phy/qcom/phy-qcom-qmp-common.h"
++#include "../phy/qcom/phy-qcom-qmp-pcs-ufs-v6.h"
++#include "../phy/qcom/phy-qcom-qmp-qserdes-com-v6.h"
++
++/* Additional offsets used by these tables only. */
++#define QSERDES_V6_COM_ADAPTIVE_ANALOG_CONFIG               0x268
++#define QSERDES_V6_COM_CP_CTRL_ADAPTIVE_MODE0               0x26c
++#define QSERDES_V6_COM_PLL_RCCTRL_ADAPTIVE_MODE0            0x270
++#define QSERDES_V6_COM_PLL_CCTRL_ADAPTIVE_MODE0             0x274
++#define QSERDES_V6_COM_CP_CTRL_ADAPTIVE_MODE1               0x278
++#define QSERDES_V6_COM_PLL_RCCTRL_ADAPTIVE_MODE1            0x27c
++#define QSERDES_V6_COM_PLL_CCTRL_ADAPTIVE_MODE1             0x280
++#define QSERDES_UFS_V7_TX_RES_CODE_LANE_OFFSET_TX           0x30
++#define QSERDES_UFS_V7_TX_RES_CODE_LANE_OFFSET_RX           0x34
++#define QSERDES_UFS_V7_TX_LANE_MODE_1                       0x7c
++#define QSERDES_UFS_V7_RX_UCDR_FASTLOCK_FO_GAIN_RATE4       0x10
++#define QSERDES_UFS_V7_RX_UCDR_FASTLOCK_SO_GAIN_RATE4       0x24
++#define QSERDES_UFS_V7_RX_UCDR_SO_SATURATION                0x28
++#define QSERDES_UFS_V7_RX_UCDR_FASTLOCK_COUNT_HIGH_RATE4    0x54
++#define QSERDES_UFS_V7_RX_UCDR_PI_CTRL1                     0x58
++#define QSERDES_UFS_V7_RX_TERM_BW_CTRL0                     0xc4
++#define QSERDES_UFS_V7_RX_UCDR_FO_GAIN_RATE2                0xd4
++#define QSERDES_UFS_V7_RX_UCDR_FO_GAIN_RATE4                0xdc
++#define QSERDES_UFS_V7_RX_UCDR_SO_GAIN_RATE4                0xf0
++#define QSERDES_UFS_V7_RX_UCDR_PI_CONTROLS                  0xf4
++#define QSERDES_UFS_V7_RX_VGA_CAL_MAN_VAL                   0x178
++#define QSERDES_UFS_V7_RX_EQU_ADAPTOR_CNTRL4                0x1b4
++#define QSERDES_UFS_V7_RX_EQ_OFFSET_ADAPTOR_CNTRL1          0x1cc
++#define QSERDES_UFS_V7_RX_OFFSET_ADAPTOR_CNTRL3             0x1d4
++#define QSERDES_UFS_V7_RX_MODE_RATE_0_1_B0                  0x218
++#define QSERDES_UFS_V7_RX_MODE_RATE_0_1_B1                  0x21C
++#define QSERDES_UFS_V7_RX_MODE_RATE_0_1_B2                  0x220
++#define QSERDES_UFS_V7_RX_MODE_RATE_0_1_B3                  0x224
++#define QSERDES_UFS_V7_RX_MODE_RATE_0_1_B4                  0x228
++#define QSERDES_UFS_V7_RX_MODE_RATE_0_1_B6                  0x230
++#define QSERDES_UFS_V7_RX_MODE_RATE_0_1_B7                  0x234
++#define QSERDES_UFS_V7_RX_MODE_RATE2_B3                     0x248
++#define QSERDES_UFS_V7_RX_MODE_RATE2_B6                     0x254
++#define QSERDES_UFS_V7_RX_MODE_RATE2_B7                     0x258
++#define QSERDES_UFS_V7_RX_MODE_RATE3_B0                     0x260
++#define QSERDES_UFS_V7_RX_MODE_RATE3_B1                     0x264
++#define QSERDES_UFS_V7_RX_MODE_RATE3_B2                     0x268
++#define QSERDES_UFS_V7_RX_MODE_RATE3_B3                     0x26c
++#define QSERDES_UFS_V7_RX_MODE_RATE3_B4                     0x270
++#define QSERDES_UFS_V7_RX_MODE_RATE3_B5                     0x274
++#define QSERDES_UFS_V7_RX_MODE_RATE3_B7                     0x27c
++#define QSERDES_UFS_V7_RX_MODE_RATE3_B8                     0x280
++#define QSERDES_UFS_V7_RX_MODE_RATE4_SA_B0                  0x284
++#define QSERDES_UFS_V7_RX_MODE_RATE4_SA_B1                  0x288
++#define QSERDES_UFS_V7_RX_MODE_RATE4_SA_B2                  0x28c
++#define QSERDES_UFS_V7_RX_MODE_RATE4_SA_B3                  0x290
++#define QSERDES_UFS_V7_RX_MODE_RATE4_SA_B4                  0x294
++#define QSERDES_UFS_V7_RX_MODE_RATE4_SA_B5                  0x298
++#define QSERDES_UFS_V7_RX_MODE_RATE4_SA_B6                  0x29c
++#define QSERDES_UFS_V7_RX_MODE_RATE4_SA_B7                  0x2a0
++#define QSERDES_UFS_V7_RX_MODE_RATE4_SB_B0                  0x2a8
++#define QSERDES_UFS_V7_RX_MODE_RATE4_SB_B1                  0x2ac
++#define QSERDES_UFS_V7_RX_MODE_RATE4_SB_B2                  0x2b0
++#define QSERDES_UFS_V7_RX_MODE_RATE4_SB_B3                  0x2b4
++#define QSERDES_UFS_V7_RX_MODE_RATE4_SB_B4                  0x2b8
++#define QSERDES_UFS_V7_RX_MODE_RATE4_SB_B5                  0x2bc
++#define QSERDES_UFS_V7_RX_MODE_RATE4_SB_B6                  0x2c0
++#define QSERDES_UFS_V7_RX_MODE_RATE4_SB_B7                  0x2c4
++#define QSERDES_UFS_V7_RX_DLL0_FTUNE_CTRL                   0x348
++#define QSERDES_UFS_V7_RX_SIGDET_CAL_TRIM                   0x380
++
++static const struct qmp_phy_init_tbl sm8750_ufsphy_serdes[] = {
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_SYSCLK_EN_SEL, 0xd9),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_CMN_CONFIG_1, 0x16),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_HSCLK_SEL_1, 0x11),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_HSCLK_HS_SWITCH_SEL_1, 0x00),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_LOCK_CMP_EN, 0x01),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_LOCK_CMP_CFG, 0x60),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_PLL_IVCO, 0x1f),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_PLL_IVCO_MODE1, 0x1f),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_CMN_IETRIM, 0x07),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_CMN_IPTRIM, 0x20),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_VCO_TUNE_MAP, 0x04),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_VCO_TUNE_CTRL, 0x40),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_ADAPTIVE_ANALOG_CONFIG, 0x06),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_DEC_START_MODE0, 0x41),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_CP_CTRL_MODE0, 0x06),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_PLL_RCTRL_MODE0, 0x18),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_PLL_CCTRL_MODE0, 0x14),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_CP_CTRL_ADAPTIVE_MODE0, 0x06),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_PLL_RCCTRL_ADAPTIVE_MODE0, 0x18),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_PLL_CCTRL_ADAPTIVE_MODE0, 0x14),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_LOCK_CMP1_MODE0, 0x7f),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_LOCK_CMP2_MODE0, 0x06),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_BIN_VCOCAL_CMP_CODE1_MODE0, 0x92),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_BIN_VCOCAL_CMP_CODE2_MODE0, 0x1e),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_DEC_START_MODE1, 0x4c),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_CP_CTRL_MODE1, 0x06),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_PLL_RCTRL_MODE1, 0x18),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_PLL_CCTRL_MODE1, 0x14),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_CP_CTRL_ADAPTIVE_MODE1, 0x06),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_PLL_RCCTRL_ADAPTIVE_MODE1, 0x18),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_PLL_CCTRL_ADAPTIVE_MODE1, 0x14),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_LOCK_CMP1_MODE1, 0x99),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_LOCK_CMP2_MODE1, 0x07),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_BIN_VCOCAL_CMP_CODE1_MODE1, 0xbe),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_BIN_VCOCAL_CMP_CODE2_MODE1, 0x23),
++};
++
++static const struct qmp_phy_init_tbl sm8750_ufsphy_tx[] = {
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_TX_LANE_MODE_1, 0x00),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_TX_RES_CODE_LANE_OFFSET_TX, 0x07),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_TX_RES_CODE_LANE_OFFSET_RX, 0x17),
++};
++
++static const struct qmp_phy_init_tbl sm8750_ufsphy_rx[] = {
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_UCDR_FO_GAIN_RATE2, 0x0c),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_UCDR_FO_GAIN_RATE4, 0x0c),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_UCDR_SO_GAIN_RATE4, 0x04),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_EQ_OFFSET_ADAPTOR_CNTRL1, 0x14),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_UCDR_PI_CONTROLS, 0x07),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_OFFSET_ADAPTOR_CNTRL3, 0x0e),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_UCDR_FASTLOCK_COUNT_HIGH_RATE4, 0x02),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_UCDR_FASTLOCK_FO_GAIN_RATE4, 0x1c),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_UCDR_FASTLOCK_SO_GAIN_RATE4, 0x06),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_VGA_CAL_MAN_VAL, 0x8e),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_EQU_ADAPTOR_CNTRL4, 0x0f),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_MODE_RATE_0_1_B0, 0xce),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_MODE_RATE_0_1_B1, 0xce),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_MODE_RATE_0_1_B2, 0x18),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_MODE_RATE_0_1_B3, 0x1a),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_MODE_RATE_0_1_B4, 0x0f),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_MODE_RATE_0_1_B6, 0x60),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_MODE_RATE_0_1_B7, 0x62),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_MODE_RATE2_B3, 0x9a),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_MODE_RATE2_B6, 0xe2),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_MODE_RATE2_B7, 0x06),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_MODE_RATE3_B0, 0x1b),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_MODE_RATE3_B1, 0x1b),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_MODE_RATE3_B2, 0x98),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_MODE_RATE3_B3, 0x9b),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_MODE_RATE3_B4, 0x2a),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_MODE_RATE3_B5, 0x12),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_MODE_RATE3_B7, 0x06),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_MODE_RATE3_B8, 0x01),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_MODE_RATE4_SA_B0, 0x93),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_MODE_RATE4_SA_B1, 0x93),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_MODE_RATE4_SA_B2, 0x60),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_MODE_RATE4_SA_B3, 0x99),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_MODE_RATE4_SA_B4, 0x5f),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_MODE_RATE4_SA_B5, 0x92),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_MODE_RATE4_SA_B6, 0xe3),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_MODE_RATE4_SA_B7, 0x06),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_MODE_RATE4_SB_B0, 0x9b),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_MODE_RATE4_SB_B1, 0x9b),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_MODE_RATE4_SB_B2, 0x60),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_MODE_RATE4_SB_B3, 0x99),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_MODE_RATE4_SB_B4, 0x5f),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_MODE_RATE4_SB_B5, 0x92),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_MODE_RATE4_SB_B6, 0xfb),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_MODE_RATE4_SB_B7, 0x06),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_UCDR_SO_SATURATION, 0x1f),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_UCDR_PI_CTRL1, 0x94),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_TERM_BW_CTRL0, 0xfa),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_DLL0_FTUNE_CTRL, 0x30),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V7_RX_SIGDET_CAL_TRIM, 0x77),
++};
++
++static const struct qmp_phy_init_tbl sm8750_ufsphy_pcs[] = {
++	QMP_PHY_INIT_CFG(QPHY_V6_PCS_UFS_MULTI_LANE_CTRL1, 0x02),
++	QMP_PHY_INIT_CFG(QPHY_V6_PCS_UFS_TX_MID_TERM_CTRL1, 0x43),
++	QMP_PHY_INIT_CFG(QPHY_V6_PCS_UFS_PCS_CTRL1, 0x40),
++	QMP_PHY_INIT_CFG(QPHY_V6_PCS_UFS_PLL_CNTL, 0x33),
++	QMP_PHY_INIT_CFG(QPHY_V6_PCS_UFS_TX_LARGE_AMP_DRV_LVL, 0x0f),
++	QMP_PHY_INIT_CFG(QPHY_V6_PCS_UFS_RX_SIGDET_CTRL2, 0x68),
++	QMP_PHY_INIT_CFG(QPHY_V6_PCS_UFS_TX_POST_EMP_LVL_S4, 0x0e),
++	QMP_PHY_INIT_CFG(QPHY_V6_PCS_UFS_TX_POST_EMP_LVL_S5, 0x12),
++	QMP_PHY_INIT_CFG(QPHY_V6_PCS_UFS_TX_POST_EMP_LVL_S6, 0x15),
++	QMP_PHY_INIT_CFG(QPHY_V6_PCS_UFS_TX_POST_EMP_LVL_S7, 0x19),
++};
++
++static const struct qmp_phy_init_tbl sm8650_ufsphy_g5_pcs[] = {
++	QMP_PHY_INIT_CFG(QPHY_V6_PCS_UFS_TX_HSGEAR_CAPABILITY, 0x05),
++	QMP_PHY_INIT_CFG(QPHY_V6_PCS_UFS_RX_HSGEAR_CAPABILITY, 0x05),
++	QMP_PHY_INIT_CFG(QPHY_V6_PCS_UFS_RX_HS_G5_SYNC_LENGTH_CAPABILITY, 0x4d),
++	QMP_PHY_INIT_CFG(QPHY_V6_PCS_UFS_RX_HSG5_SYNC_WAIT_TIME, 0x9e),
++};
++
++static const struct qmp_phy_init_tbl sm8750_ufsphy_hs_b_pcs[] = {
++	QMP_PHY_INIT_CFG(QPHY_V6_PCS_UFS_PCS_CTRL1, 0x41),
++};
++
++#define YLP_PCS		0x0400
++#define YLP_TX0		0x1000
++#define YLP_RX0		0x1200
++#define YLP_TX1		0x1800
++#define YLP_RX1		0x1a00
++
++/* U-Boot QMP helpers accept a NULL log device. The host owns the mapping. */
++static void configure_g5b(void __iomem *base)
++{
++	void __iomem *pcs = base + YLP_PCS;
++
++	qmp_configure(NULL, base, sm8750_ufsphy_serdes, ARRAY_SIZE(sm8750_ufsphy_serdes));
++	qmp_configure_lane(NULL, base + YLP_TX0, sm8750_ufsphy_tx, ARRAY_SIZE(sm8750_ufsphy_tx), 1);
++	qmp_configure_lane(NULL, base + YLP_RX0, sm8750_ufsphy_rx, ARRAY_SIZE(sm8750_ufsphy_rx), 1);
++	qmp_configure_lane(NULL, base + YLP_TX1, sm8750_ufsphy_tx, ARRAY_SIZE(sm8750_ufsphy_tx), 2);
++	qmp_configure_lane(NULL, base + YLP_RX1, sm8750_ufsphy_rx, ARRAY_SIZE(sm8750_ufsphy_rx), 2);
++	qmp_configure(NULL, pcs, sm8750_ufsphy_pcs, ARRAY_SIZE(sm8750_ufsphy_pcs));
++	qmp_configure(NULL, pcs, sm8650_ufsphy_g5_pcs, ARRAY_SIZE(sm8650_ufsphy_g5_pcs));
++	qmp_configure(NULL, pcs, sm8750_ufsphy_hs_b_pcs, ARRAY_SIZE(sm8750_ufsphy_hs_b_pcs));
++}
++
++static int check_phase(struct ylp_qmp *qmp, enum ylp_qmp_phase expected)
++{
++	if (!qmp)
++		return -EINVAL;
++	if (qmp->rc)
++		return qmp->rc;
++	if (!qmp->base || ((uintptr_t)qmp->base & 3))
++		qmp->rc = -EINVAL;
++	else if (qmp->phase != expected)
++		qmp->rc = -EBUSY;
++	return qmp->rc;
++}
++
++/* As in Linux qphy_clrbits/setbits, the same-word read drains the write.
++ * SW_RESET and START are requests. PCS_READY determines calibration.
++ * Preserve the failing sample, including an invalid read before the RMW.
++ */
++static int pcs_bit(struct ylp_qmp *qmp, unsigned int offset, bool set, u32 *sample)
++{
++	void __iomem *reg = qmp->base + YLP_PCS + offset;
++
++	*sample = readl(reg);
++	if (*sample == ~0U)
++		return -EIO;
++	writel(set ? *sample | BIT(0) : *sample & ~BIT(0), reg);
++	*sample = readl(reg);
++	return *sample == ~0U ? -EIO : 0;
++}
++
++int ylp_qmp_init(struct ylp_qmp *qmp)
++{
++	int ret = check_phase(qmp, YLP_QMP_NEW);
++
++	if (ret)
++		return ret;
++	/* Fixed G5B profile. This PHY uses PCS SW_RESET, no external reset. */
++	qmp->phase = YLP_QMP_INITIALIZED;
++	return 0;
++}
++
++int ylp_qmp_power(struct ylp_qmp *qmp)
++{
++	int ret = check_phase(qmp, YLP_QMP_INITIALIZED);
++
++	if (ret)
++		return ret;
++	/* Device reset still asserted, host BCR released, rails and clocks held. */
++	qmp->rc = pcs_bit(qmp, QPHY_V6_PCS_UFS_POWER_DOWN_CONTROL, true, &qmp->power);
++	/* The power hold is a separate prerequisite at step 37. */
++	if (!qmp->rc && !(qmp->power & BIT(0)))
++		qmp->rc = -EIO;
++	if (!qmp->rc)
++		qmp->phase = YLP_QMP_POWERED;
++	return qmp->rc;
++}
++
++int ylp_qmp_calibrate(struct ylp_qmp *qmp)
++{
++	void __iomem *status;
++	int ret = check_phase(qmp, YLP_QMP_POWERED);
++
++	if (ret)
++		return ret;
++	configure_g5b(qmp->base);
++	qmp->rc = pcs_bit(qmp, QPHY_V6_PCS_UFS_SW_RESET, false, &qmp->reset);
++	if (qmp->rc)
++		return qmp->rc;
++	qmp->rc = pcs_bit(qmp, QPHY_V6_PCS_UFS_PHY_START, true, &qmp->start);
++	if (qmp->rc)
++		return qmp->rc;
++	status = qmp->base + YLP_PCS + QPHY_V6_PCS_UFS_READY_STATUS;
++	qmp->rc = readl_poll_sleep_timeout(status, qmp->ready, qmp->ready & BIT(0),
++					   200, 10000);
++	if (qmp->ready == ~0U)
++		qmp->rc = -EIO;
++	if (!qmp->rc)
++		qmp->phase = YLP_QMP_CALIBRATED;
++	return qmp->rc;
++}
+diff --git a/drivers/ufs/ylp_resources.c b/drivers/ufs/ylp_resources.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..9b8bd0518fcd32ff56cd68825d00300efca780e0
+--- /dev/null
++++ b/drivers/ufs/ylp_resources.c
+@@ -0,0 +1,203 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Resolve the two YLP descriptions without probing a device or voting. */
++#ifdef YLP_HOST
++#include <libfdt.h>
++#else
++#include <linux/libfdt.h>
++#endif
++#include <dt-bindings/clock/qcom,kaanapali-gcc.h>
++#include <dt-bindings/clock/qcom,rpmh.h>
++#include <dt-bindings/clock/qcom,sm8750-tcsr.h>
++#include <dt-bindings/interconnect/qcom,icc.h>
++#include <dt-bindings/interconnect/qcom,kaanapali-rpmh.h>
++#include <ylp_resources.h>
++
++#define BAD	(-FDT_ERR_BADVALUE)
++
++static int available(const void *f, int node, const char *compat)
++{
++	int len;
++
++	if (node < 0 || fdt_node_check_compatible(f, node, compat))
++		return 0;
++	if (!fdt_getprop(f, node, "status", &len))
++		return len == -FDT_ERR_NOTFOUND;
++	return fdt_stringlist_search(f, node, "status", "okay") == 0 ||
++	       fdt_stringlist_search(f, node, "status", "ok") == 0;
++}
++
++static unsigned int cell(const void *f, int n, const char *name)
++{
++	int len;
++	const fdt32_t *p = fdt_getprop(f, n, name, &len);
++
++	return p && len == 4 ? fdt32_ld(p) : ~0U;
++}
++
++/* The two board buses use 2 address cells and 2 size cells. */
++static int window(const void *f, int n, unsigned int base, unsigned int size)
++{
++	int len;
++	const fdt32_t *p = fdt_getprop(f, n, "reg", &len);
++
++	return p && len >= 16 && !fdt32_ld(p) && fdt32_ld(p + 1) == base &&
++	       !fdt32_ld(p + 2) && fdt32_ld(p + 3) >= size;
++}
++
++/* Walk by provider width. The stock PHY also lists zero-cell clocks. */
++static int endpoint(const void *f, int n, int clock, int index, const char *compat,
++		    unsigned int id, unsigned int tag, struct ylp_endpoint *out)
++{
++	const char *width = clock ? "#clock-cells" : "#interconnect-cells";
++	const fdt32_t *p;
++	unsigned int cells;
++	int len, provider;
++
++	p = fdt_getprop(f, n, clock ? "clocks" : "interconnects", &len);
++	if (!p || index < 0 || len % 4)
++		return BAD;
++	len /= 4;
++	for (;;) {
++		if (len < 1)
++			return BAD;
++		provider = fdt_node_offset_by_phandle(f, fdt32_ld(p));
++		if (provider < 0)
++			return BAD;
++		cells = cell(f, provider, width);
++		if (cells >= (unsigned int)len)
++			return BAD;
++		if (!index--)
++			break;
++		len -= 1 + cells;
++		p += 1 + cells;
++	}
++	if (!available(f, provider, compat) || cells != (tag ? 2 : 1) ||
++	    fdt32_ld(p + 1) != id || (tag && fdt32_ld(p + 2) != tag))
++		return BAD;
++	out->phandle = fdt32_ld(p);
++	out->id = id;
++	return provider;
++}
++
++static int clock_ref(const void *f, int node, const char *name, const char *compat,
++		     unsigned int id, struct ylp_endpoint *out)
++{
++	int i = fdt_stringlist_search(f, node, "clock-names", name);
++
++	return endpoint(f, node, 1, i, compat, id, 0, out);
++}
++
++static int clocks(const void *f, int host, int phy, int stock, struct ylp_resources *r)
++{
++	const char *gcc = stock ? "qcom,canoe-gcc" : "qcom,kaanapali-gcc";
++	const char *rpmh = stock ? "qcom,canoe-rpmh-clk" : "qcom,kaanapali-rpmh-clk";
++	unsigned int base = stock ? 0x1fd5044 : 0x1fc0000;
++	unsigned int offset = stock ? 0x10 : 0x15054;
++	int core, ref, tcsr, xo;
++
++	core = clock_ref(f, host, "core_clk", gcc, stock ? 155 : GCC_UFS_PHY_AXI_CLK,
++			 &r->core);
++	ref = clock_ref(f, host, "ref_clk", rpmh, stock ? 4 : RPMH_LN_BB_CLK3, &r->ln_bb);
++	tcsr = clock_ref(f, phy, stock ? "qref_clk" : "qref",
++			 stock ? "qcom,canoe-tcsrcc" : "qcom,kaanapali-tcsr",
++			 stock ? 1 : TCSR_UFS_CLKREF_EN, &r->qref);
++	if (core < 0 || ref < 0 || tcsr < 0 ||
++	    !window(f, core, 0x100000, 0x1f4200) || !window(f, tcsr, base, offset + 4) ||
++	    clock_ref(f, phy, stock ? "ref_aux_clk" : "ref_aux", gcc,
++		      stock ? 161 : GCC_UFS_PHY_PHY_AUX_CLK, &r->aux) != core ||
++	    clock_ref(f, phy, stock ? "ref_clk_src" : "ref", rpmh,
++		      stock ? 0 : RPMH_CXO_CLK, &r->cxo) != ref)
++		return BAD;
++	r->qref_reg = base + offset;
++	if (stock)
++		return 0;
++	xo = fdt_node_offset_by_phandle(f, cell(f, ref, "clocks"));
++	if (!available(f, xo, "fixed-clock") || cell(f, xo, "#clock-cells") != 0)
++		return BAD;
++	r->xo_hz = cell(f, xo, "clock-frequency");
++	if (r->xo_hz != 76800000)
++		return BAD;
++	/* Kaanapali RPMh LN_BB_CLK3 and CXO request the divided rate. */
++	r->ref_hz = r->xo_hz / 2;
++	return 0;
++}
++
++static int path(const void *f, int host, const char *name, struct ylp_path *out,
++		const char *src, unsigned int from, const char *dst, unsigned int to,
++		unsigned int tag, unsigned int peak)
++{
++	int i = fdt_stringlist_search(f, host, "interconnect-names", name);
++
++	if (i < 0 || endpoint(f, host, 0, 2 * i, src, from, tag, &out->src) < 0 ||
++	    endpoint(f, host, 0, 2 * i + 1, dst, to, tag, &out->dst) < 0)
++		return BAD;
++	out->tag = tag;
++	out->peak_kbps = peak;
++	return 0;
++}
++
++static int describe(const void *f, int stock, struct ylp_resources *r)
++{
++	int host = fdt_path_offset(f, stock ? "/soc/ufshc@1d84000" : "/soc@0/ufs@1d84000");
++	const fdt32_t *p;
++	int phy, smmu, parent, gic, len;
++
++	if (!available(f, host, stock ? "qcom,ufshc" : "qcom,kaanapali-ufshc") ||
++	    !window(f, host, 0x1d84000, 0x3000))
++		return BAD;
++	phy = fdt_node_offset_by_phandle(f, cell(f, host, "phys"));
++	if (!available(f, phy, stock ? "qcom,ufs-phy-qmp-v4-canoe" :
++				       "qcom,kaanapali-qmp-ufs-phy") ||
++	    !window(f, phy, 0x1d80000, 0x2000) || cell(f, phy, "#phy-cells") ||
++	    clocks(f, host, phy, stock, r))
++		return BAD;
++
++	p = fdt_getprop(f, host, "iommus", &len);
++	if (!p || len != 12 || !fdt_getprop(f, host, "dma-coherent", NULL))
++		return BAD;
++	smmu = fdt_node_offset_by_phandle(f, fdt32_ld(p));
++	r->sid = fdt32_ld(p + 1);
++	r->mask = fdt32_ld(p + 2);
++	if (!available(f, smmu, stock ? "qcom,qsmmu-v500" : "qcom,kaanapali-smmu-500") ||
++	    !window(f, smmu, 0x15000000, 0x100000) || cell(f, smmu, "#iommu-cells") != 2 ||
++	    r->sid != 0x60 || r->mask)
++		return BAD;
++	parent = host;
++	while (parent >= 0 && !fdt_getprop(f, parent, "interrupt-parent", NULL))
++		parent = fdt_parent_offset(f, parent);
++	if (parent < 0 || fdt_getprop(f, host, "interrupts-extended", NULL))
++		return BAD;
++	gic = fdt_node_offset_by_phandle(f, cell(f, parent, "interrupt-parent"));
++	p = fdt_getprop(f, host, "interrupts", &len);
++	if (!available(f, gic, "arm,gic-v3") || cell(f, gic, "#interrupt-cells") != 3 ||
++	    !p || len != 12 || fdt32_ld(p) || fdt32_ld(p + 2) != 4)
++		return BAD;
++	r->spi = fdt32_ld(p + 1);
++	if (r->spi != 265)
++		return BAD;
++
++	/* Canoe has global endpoint IDs and no tag. Only the control binding
++	 * carries the vote tags. Use the UFS host's initial MODE_MAX peaks.
++	 */
++	if (stock)
++		return path(f, host, "ufs-ddr", &r->ddr, "qcom,canoe-aggre_noc", 58,
++			    "qcom,canoe-mc_virt", 512, 0, 0) ||
++		       path(f, host, "cpu-ufs", &r->cpu, "qcom,canoe-gem_noc", 2,
++			    "qcom,canoe-cnoc_cfg", 545, 0, 0) ? BAD : 0;
++	return path(f, host, "ufs-ddr", &r->ddr, "qcom,kaanapali-aggre-noc", MASTER_UFS_MEM,
++		    "qcom,kaanapali-mc-virt", SLAVE_EBI1, QCOM_ICC_TAG_ALWAYS, 7643136) ||
++	       path(f, host, "cpu-ufs", &r->cpu, "qcom,kaanapali-gem-noc", MASTER_APPSS_PROC,
++		    "qcom,kaanapali-cnoc-cfg", SLAVE_UFS_MEM_CFG, QCOM_ICC_TAG_ACTIVE_ONLY,
++		    819200) ? BAD : 0;
++}
++
++int ylp_resolve_resources(const void *hlos, const void *control, struct ylp_resources *request)
++{
++	struct ylp_resources stock = {}, board = {};
++
++	if (!hlos || !control || !request || describe(hlos, 1, &stock) ||
++	    describe(control, 0, &board) || stock.qref_reg != board.qref_reg)
++		return BAD;
++	*request = board;
++	return 0;
++}
+diff --git a/drivers/ufs/ylp_sm8850.c b/drivers/ufs/ylp_sm8850.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..aeaf064859891e449a8de0bcaceee75e448df159
+--- /dev/null
++++ b/drivers/ufs/ylp_sm8850.c
+@@ -0,0 +1,228 @@
++// SPDX-License-Identifier: GPL-2.0+
++/* YLP-W00 VB. Compare against entry181cc, with the post-BCR PHY order
++ * first observed in 181bw. No device access outside the supplied callbacks.
++ */
++#include "ylp_screen.h"
++#include <ylp_sm8850.h>
++
++static int idle(enum ylp_sm8850_step step, const struct ylp_sm8850_sample *s)
++{
++	unsigned int tr = step == YLP_SM_INHERITED;
++	unsigned int hce = tr || step == YLP_SM_TR_STOP;
++
++	if (s->host.version != 0x400 || s->host.mem_cfg || s->host.tm ||
++	    s->host.tr_db || s->host.tm_db || s->host.ie ||
++	    s->host.tr != tr || s->host.hce != hce)
++		return 0;
++	if (tr)
++		return s->host.cap == 0xd5c7031f && s->host.hcs == 0x10f &&
++		       !s->host.ahit && s->host.status == 0x400;
++	if (step == YLP_SM_BEFORE_IRQ)
++		return !s->host.status;
++	return !(s->host.status & ~0x400U);
++}
++
++static int matches(enum ylp_sm8850_step step, const struct ylp_sm8850_sample *s)
++{
++	switch (step) {
++	case YLP_SM_MX_HELD:
++		return s->mx.level == 256 && s->mx.active == 6;
++	case YLP_SM_RAILS:
++	case YLP_SM_D4_FAST:
++		/* Require the observed HPM case. Never guess a cold rail state. */
++		if (s->rail.d4_mv != 1200 || s->rail.d4_volt != 0x800004b0 ||
++		    s->rail.d4_enable != 0x80000001 || s->rail.d4_mode != 0x80000007)
++			return 0;
++		if (step == YLP_SM_RAILS)
++			return s->rail.b17_mv == 2504 && s->rail.g4_mv == 912;
++		return s->rail.requests == 1;
++	case YLP_SM_DMA_DOMAIN:
++		return s->dma.sid == 0x60 && s->dma.delegated == 1 &&
++		       s->dma.strict == 1 && s->dma.exclusive == 1 &&
++		       s->dma.usb_separate == 1;
++	case YLP_SM_INHERITED:
++	case YLP_SM_TR_STOP:
++	case YLP_SM_HCE_STOP:
++	case YLP_SM_BEFORE_IRQ:
++		return idle(step, s);
++	case YLP_SM_HCE_ENABLE:
++		return s->host.hce == 1;
++	case YLP_SM_SDB:
++		return (s->sdb.pre == 0xf || s->sdb.pre == 0x10f) &&
++		       s->sdb.post == s->sdb.pre && s->sdb.tr == 1 &&
++		       s->sdb.tm == 1 && s->sdb.bases_match == 1 && s->sdb.idle == 1;
++	case YLP_SM_NOP:
++		return s->nop.nop_in == 1 && !s->nop.tag && !s->nop.ocs &&
++#ifdef CONFIG_YLP_ARMD_BOARD
++		       ((s->nop.irq == 1 && !s->nop.polled) ||
++			(s->nop.polled == 1 && !s->nop.irq)) &&
++#else
++		       s->nop.irq == 1 &&
++#endif
++		       s->nop.submitted == 1 &&
++		       s->nop.completed == 1 && s->nop.returned == 1 &&
++		       !s->nop.busy && !s->nop.scsi && !s->nop.mapped &&
++		       s->nop.lists_ok == 1;
++	case YLP_SM_FDEVICE_SET:
++		return s->sets == 1;
++	case YLP_SM_FDEVICE_WAIT:
++		return s->init.reads && s->init.reads != ~0U && !s->init.flag;
++	case YLP_SM_REFCLK_READ:
++		return s->refclk.device == 2 && s->refclk.host == 2 &&
++		       s->refclk.low_speed == 1;
++	default:
++		return s->ok == 1;
++	}
++}
++
++/* UFSHCI 4.0 offsets relative to this host. Never follow inherited pointers
++ * or write IS. The owner must already have ruled out MCQ and live IRQ users.
++ */
++static int host_sample(const struct ylp_sm8850_ops *ops, void *ctx,
++		       struct ylp_sm8850_sample *out, enum ylp_sm8850_step step)
++{
++	int rc;
++
++#define SAMPLE(reg, field) do { \
++	rc = ops->host_read(ctx, reg, &out->host.field); \
++	if (rc) \
++		return rc; \
++} while (0)
++	if (step == YLP_SM_INHERITED) {
++		SAMPLE(0x00, cap);
++		SAMPLE(0x30, hcs);
++		SAMPLE(0x18, ahit);
++	}
++	SAMPLE(0x08, version);
++	SAMPLE(0x34, hce);
++	SAMPLE(0x300, mem_cfg);
++	SAMPLE(0x60, tr);
++	SAMPLE(0x80, tm);
++	SAMPLE(0x58, tr_db);
++	SAMPLE(0x78, tm_db);
++	SAMPLE(0x24, ie);
++	SAMPLE(0x20, status);
++#undef SAMPLE
++	return 0;
++}
++
++static int stop_one(const struct ylp_sm8850_ops *ops, void *ctx, unsigned int reg)
++{
++	unsigned long long start;
++	unsigned int value, i;
++	int rc;
++
++	rc = ops->host_stop(ctx, reg);
++	if (rc)
++		return rc;
++	start = ops->now_us(ctx);
++	for (i = 0; i <= 100; i++) {
++		rc = ops->host_read(ctx, reg, &value);
++		if (rc)
++			return rc;
++		if (!(value & 1))
++			return 0;
++		if (ops->now_us(ctx) - start >= 1000 || i == 100)
++			break;
++		rc = ops->delay_us(ctx, 10, 10);
++		if (rc)
++			return rc;
++	}
++	return -110;
++}
++
++static int run_step(const struct ylp_sm8850_ops *ops, void *ctx,
++		    enum ylp_sm8850_step step, struct ylp_sm8850_sample *out)
++{
++	unsigned long long start;
++	int rc, device, asserted;
++
++	switch (step) {
++	case YLP_SM_D4_FAST:
++		rc = ops->vote_d4_hpm(ctx);
++		if (rc)
++			return rc;
++		/* Sample the three VRM words again after the mode vote. */
++		return ops->step(ctx, step, out);
++	case YLP_SM_TR_STOP:
++	case YLP_SM_HCE_STOP:
++		rc = stop_one(ops, ctx, step == YLP_SM_TR_STOP ? 0x60 : 0x34);
++		if (rc)
++			return rc;
++		return host_sample(ops, ctx, out, step);
++	case YLP_SM_INHERITED:
++	case YLP_SM_BEFORE_IRQ:
++		return host_sample(ops, ctx, out, step);
++	case YLP_SM_DEVICE_ASSERT:
++	case YLP_SM_BCR_ASSERT:
++	case YLP_SM_BCR_RELEASE:
++	case YLP_SM_DEVICE_RELEASE:
++		device = step == YLP_SM_DEVICE_ASSERT || step == YLP_SM_DEVICE_RELEASE;
++		asserted = step == YLP_SM_DEVICE_ASSERT || step == YLP_SM_BCR_ASSERT;
++		rc = ops->edge(ctx, device ? YLP_TLMM_GPIO217_N : YLP_GCC_UFS_PHY_BCR_25,
++			       asserted);
++		if (rc)
++			return rc;
++		if (device)
++			rc = ops->delay_us(ctx, 10, 15);
++		else if (asserted)
++			rc = ops->delay_us(ctx, 200, 210);
++		else
++			rc = ops->delay_us(ctx, 1000, 1100);
++		out->ok = !rc;
++		return rc;
++	case YLP_SM_FDEVICE_SET:
++		out->sets = 1;
++		return ops->set_device_init(ctx);
++	case YLP_SM_FDEVICE_WAIT:
++		start = ops->now_us(ctx);
++		out->init.reads = 0;
++		do {
++			out->init.flag = ~0U;
++			out->init.reads++;
++			rc = ops->read_device_init(ctx, &out->init.flag);
++			if (rc || !out->init.flag)
++				return rc;
++			if (out->init.flag != 1)
++				return -71;
++			rc = ops->delay_us(ctx, 500, 1000);
++			if (rc)
++				return rc;
++		} while (out->init.reads < 3000 && ops->now_us(ctx) - start < 1500000);
++		return -110;
++	default:
++		return ops->step(ctx, step, out);
++	}
++}
++
++int ylp_sm8850_start(struct ylp_sm8850_state *state,
++		     const struct ylp_sm8850_ops *ops, void *ctx)
++{
++	unsigned char *raw;
++	unsigned int i;
++	int rc;
++
++	if (!state)
++		return -22; /* EINVAL */
++	if (state->step != YLP_SM_FRESH)
++		return state->rc ? state->rc : -114; /* EALREADY */
++	if (!ops || !ops->step || !ops->vote_d4_hpm || !ops->host_read ||
++	    !ops->host_stop || !ops->edge || !ops->delay_us || !ops->now_us ||
++	    !ops->set_device_init || !ops->read_device_init)
++		return -22;
++
++	raw = (unsigned char *)&state->last;
++	for (state->step = YLP_SM_MX_HELD; state->step < YLP_SM_READY; state->step++) {
++		for (i = 0; i < sizeof(state->last); i++)
++			raw[i] = 0xff;
++		ylp_sm_stage(state->step);
++		rc = run_step(ops, ctx, state->step, &state->last);
++		if (!rc && !matches(state->step, &state->last))
++			rc = -71; /* EPROTO */
++		if (rc) {
++			state->rc = rc;
++			return rc;
++		}
++	}
++	return 0;
++}
+diff --git a/drivers/ufs/ylp_suppliers.c b/drivers/ufs/ylp_suppliers.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..c829cd499ae70ab33e478a7ea4a7fa123b7ba03e
+--- /dev/null
++++ b/drivers/ufs/ylp_suppliers.c
+@@ -0,0 +1,485 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* YLP-W00 VB: consume the control tree, never manufacture a resource lease. */
++#include "ylp_screen.h"
++#include <dm.h>
++#include <asm/global_data.h>
++#include <dm/lists.h>
++#include <clk-uclass.h>
++#include <power-domain-uclass.h>
++#include <ylp_icc.h>
++#include <linux/err.h>
++#include <linux/kernel.h>
++#include <linux/string.h>
++#include <dt-bindings/clock/qcom,kaanapali-gcc.h>
++#include <dt-bindings/clock/qcom,rpmh.h>
++#include <dm/root.h>
++#include <dm/device-internal.h>
++#include <power/regulator.h>
++#include <ylp_rpmhpd.h>
++#include <ylp_pmh0110.h>
++#include <ylp_rpmh.h>
++#include "ylp_native.h"
++
++DECLARE_GLOBAL_DATA_PTR;
++
++extern U_BOOT_DRIVER(qcom_icc_bcm_voter);
++extern U_BOOT_DRIVER(ylp_rpmh_clk);
++extern U_BOOT_DRIVER(ylp_rpmhpd);
++extern U_BOOT_DRIVER(ylp_pmh0110);
++extern U_BOOT_DRIVER(ylp_pmh0110_l1d);
++extern U_BOOT_DRIVER(ylp_tlmm);
++extern U_BOOT_DRIVER(ylp_gcc);
++extern U_BOOT_DRIVER(ylp_gcc_clk);
++extern U_BOOT_DRIVER(ylp_gcc_power);
++
++#define HOST_PATH "/soc@0/ufs@1d84000"
++#define PHY_PATH  "/soc@0/phy@1d80000"
++#define RSC_PATH  "/soc@0/rsc@18900000"
++
++static struct {
++	struct ylp_lease *owner;
++	const void *checked_tree;
++	struct clk ref, cxo, div, pll;
++	struct udevice *l1d;
++	struct power_domain host_pd, phy_pd;
++	struct ylp_domains domains;
++	struct ylp_resources req;
++	int error;
++	bool ready, attempted;
++} held;
++
++/* Like lists_bind_fdt(), but read the linker list only. In particular,
++ * do not bind cmd-db, probe the RSC or enable any parent here.
++ */
++static const struct driver *match(const char *compat, enum uclass_id id)
++{
++	const struct driver *drv = ll_entry_start(struct driver, driver);
++	const struct driver *end = drv + ll_entry_count(struct driver, driver);
++	const struct udevice_id *m;
++
++	if (!lists_uclass_lookup(id))
++		return NULL;
++	for (; drv != end; drv++) {
++		if (drv->id != id)
++			continue;
++		for (m = drv->of_match; m && m->compatible; m++)
++			if (!strcmp(compat, m->compatible))
++				return drv;
++	}
++	return NULL;
++}
++
++static bool enabled(ofnode node, const char *compat)
++{
++	return ofnode_valid(node) && ofnode_is_enabled(node) &&
++	       ofnode_device_is_compatible(node, compat);
++}
++
++static int binding(ofnode n, const char *prop, const char *cells, int i,
++		   const struct ylp_endpoint *ep, u32 tag)
++{
++	struct ofnode_phandle_args a;
++	int ret = ofnode_parse_phandle_with_args(n, prop, cells, 0, i, &a);
++
++	if (ret)
++		return ret;
++	if (!ep->phandle || !ofnode_equal(a.node, ofnode_get_by_phandle(ep->phandle)) ||
++	    !ofnode_is_enabled(a.node) || a.args_count != (tag ? 2 : 1) ||
++	    a.args[0] != ep->id || (tag && a.args[1] != tag))
++		return -EINVAL;
++	return 0;
++}
++
++int ylp_suppliers_prepare(const struct ylp_resources *r)
++{
++	ofnode host = ofnode_path(HOST_PATH), phy = ofnode_path(PHY_PATH);
++	ofnode gcc, rpmh;
++	const struct driver *drv;
++	const struct clk_ops *clk;
++	const struct power_domain_ops *pd;
++	struct ylp_endpoint domain;
++	int rc;
++
++	if (held.checked_tree)
++		return -EALREADY;
++	if (!r || !r->core.phandle || !r->ln_bb.phandle ||
++	    r->ln_bb.id != RPMH_LN_BB_CLK3 || r->cxo.id != RPMH_CXO_CLK ||
++	    r->ln_bb.phandle != r->cxo.phandle || r->ref_hz != 38400000)
++		return -EINVAL;
++	gcc = ofnode_get_by_phandle(r->core.phandle);
++	rpmh = ofnode_get_by_phandle(r->ln_bb.phandle);
++	if (!enabled(host, "qcom,kaanapali-ufshc") ||
++	    !enabled(phy, "qcom,kaanapali-qmp-ufs-phy") ||
++	    !enabled(gcc, "qcom,kaanapali-gcc") ||
++	    !enabled(rpmh, "qcom,kaanapali-rpmh-clk") ||
++	    !enabled(ofnode_path(RSC_PATH), "qcom,rpmh-rsc") ||
++	    !enabled(ofnode_path(RSC_PATH "/power-controller"), "qcom,kaanapali-rpmhpd") ||
++	    !enabled(ofnode_path(RSC_PATH "/bcm-voter"), "qcom,bcm-voter"))
++		return -ENOENT;
++
++	domain.phandle = r->core.phandle;
++	domain.id = GCC_UFS_PHY_GDSC;
++	rc = binding(host, "power-domains", "#power-domain-cells", 0, &domain, 0);
++	domain.id = GCC_UFS_MEM_PHY_GDSC;
++	if (!rc)
++		rc = binding(phy, "power-domains", "#power-domain-cells", 0, &domain, 0);
++	if (!rc)
++		rc = ylp_icc_prepare(&r->ddr, &r->cpu);
++	if (rc)
++		return rc;
++
++	drv = match("qcom,kaanapali-rpmh-clk", UCLASS_CLK);
++	if (!drv)
++		return -ENODEV;
++	clk = drv->ops;
++	if (drv != DM_DRIVER_GET(ylp_rpmh_clk) || !clk || !clk->request ||
++	    !clk->enable || !clk->get_rate || !clk->disable)
++		return -EOPNOTSUPP;
++	drv = match("qcom,kaanapali-rpmhpd", UCLASS_POWER_DOMAIN);
++	if (!drv)
++		return -ENODEV;
++	pd = drv->ops;
++	if (drv != DM_DRIVER_GET(ylp_rpmhpd) || !pd || !pd->request || !pd->on || !pd->off)
++		return -ENOSYS;
++	if (match("qcom,pmh0110-rpmh-regulators", UCLASS_MISC) != DM_DRIVER_GET(ylp_pmh0110) ||
++	    match("qcom,kaanapali-tlmm", UCLASS_GPIO) != DM_DRIVER_GET(ylp_tlmm))
++		return -ENODEV;
++	/* Independent GCC clock and GDSC children share the same DT node. */
++	drv = match("qcom,kaanapali-gcc", UCLASS_NOP);
++	if (drv != DM_DRIVER_GET(ylp_gcc) || !drv->bind ||
++	    lists_driver_lookup_name("ylp_gcc_power") != DM_DRIVER_GET(ylp_gcc_power) ||
++	    lists_driver_lookup_name("ylp_gcc_clk") != DM_DRIVER_GET(ylp_gcc_clk) ||
++	    !match("qcom,rpmh-rsc", UCLASS_MISC) ||
++	    !match("qcom,cmd-db", UCLASS_MISC) ||
++	    !match("qcom,bcm-voter", UCLASS_MISC))
++		return -ENODEV;
++	/* The claim binds both consumers between prepare and get. Only
++	 * the immutable description is shared across that boundary.
++	 */
++	held.req = *r;
++	held.checked_tree = gd->fdt_blob;
++	return 0;
++}
++
++static int ref_get(struct udevice *dev, const char *name,
++		   const struct ylp_endpoint *ep, struct clk *clk)
++{
++	ulong rate;
++	int rc = clk_get_by_name(dev, name, clk);
++
++	if (rc)
++		return rc;
++	if (!clk->dev || clk->dev->driver != DM_DRIVER_GET(ylp_rpmh_clk) ||
++	    clk->id != ep->id ||
++	    !ofnode_equal(dev_ofnode(clk->dev), ofnode_get_by_phandle(ep->phandle)))
++		return -ENODEV;
++	rate = clk_get_rate(clk);
++	if (IS_ERR_VALUE(rate))
++		return (long)rate;
++	return rate == held.req.ref_hz ? 0 : -ERANGE;
++}
++
++/* Bind only dependencies of the two consumers. cmd-db has a bind-time
++ * mapping. RSC and BCM voter must have the correct parent relationship.
++ */
++static int bind_one(struct udevice *parent, ofnode node, struct udevice **out)
++{
++	struct udevice *dev = NULL;
++	int rc;
++
++	if (!ofnode_valid(node) || !ofnode_is_enabled(node))
++		return -ENOENT;
++	rc = lists_bind_fdt(parent, node, &dev, NULL, false);
++	if (rc)
++		return rc;
++	if (!dev || dev->parent != parent || !ofnode_equal(dev_ofnode(dev), node))
++		return -ENODEV;
++	if (out)
++		*out = dev;
++	return 0;
++}
++
++/* UCLASS_MISC.post_bind has already scanned the RSC. Resolve each
++ * direct child exactly once, without probing it or binding a duplicate.
++ * In particular a second regulators-1 bind would recreate pmh0110_d_l1.
++ */
++static int bound_child(struct udevice *parent, const char *name,
++		       const struct driver *drv, struct udevice **out)
++{
++	ofnode node = ofnode_find_subnode(dev_ofnode(parent), name);
++	struct udevice *child, *found = NULL;
++
++	if (!ofnode_valid(node) || !ofnode_is_enabled(node))
++		return -ENOENT;
++	device_foreach_child(child, parent) {
++		if (!ofnode_equal(dev_ofnode(child), node))
++			continue;
++		if (found)
++			return -EEXIST;
++		found = child;
++	}
++	if (!found || found->parent != parent || found->driver != drv)
++		return -ENODEV;
++	if (out)
++		*out = found;
++	return 0;
++}
++
++static int bind_tree(struct ylp_lease *l)
++{
++	struct udevice *bank;
++	struct udevice *root = dm_root(), *rsc = NULL;
++	ofnode n = ofnode_by_compatible(ofnode_null(), "qcom,cmd-db");
++	ofnode r = ofnode_path(RSC_PATH);
++	int rc;
++
++	if (!ofnode_valid(r) || ofnode_read_u32_default(r, "qcom,drv-id", ~0U) != 2 ||
++	    ofnode_read_u32_default(r, "qcom,tcs-offset", 0) != 0xd00)
++		return -ENODEV;
++	ylp_stage(6, "Command DB");
++	rc = bind_one(root, n, NULL);
++	if (!rc) {
++		ylp_stage(7, "Bind clocks / RPMh RSC");
++		rc = bind_one(root, ofnode_path("/clocks/xo-board"), NULL);
++	}
++	if (!rc)
++		rc = bind_one(root, r, &rsc);
++	if (!rc)
++		rc = bound_child(rsc, "bcm-voter", DM_DRIVER_GET(qcom_icc_bcm_voter),
++				 &l->rpmh_client);
++	if (!rc)
++		rc = bound_child(rsc, "clock-controller", DM_DRIVER_GET(ylp_rpmh_clk), NULL);
++	if (!rc)
++		rc = bound_child(rsc, "power-controller", DM_DRIVER_GET(ylp_rpmhpd), NULL);
++	if (!rc)
++		rc = bound_child(rsc, "regulators-1", DM_DRIVER_GET(ylp_pmh0110), &bank);
++	if (!rc)
++		rc = bound_child(bank, "ldo1", DM_DRIVER_GET(ylp_pmh0110_l1d), NULL);
++	if (!rc)
++		rc = bind_one(root, ofnode_path("/clocks/bi-tcxo-div2"), NULL);
++	if (!rc)
++		rc = bind_one(root, ofnode_path("/soc@0/clock-controller@100000"), NULL);
++	if (!rc)
++		rc = bind_one(root, ofnode_path("/soc@0/pinctrl@f100000"), NULL);
++	if (rc)
++		return rc;
++	if (strcmp(rsc->driver->name, "qcom_rpmh_rsc") ||
++	    strcmp(l->rpmh_client->driver->name, "qcom_bcm_voter"))
++		return -ENODEV;
++	return device_probe(l->rpmh_client);
++}
++
++static int verify_rate(struct clk *clk, ulong expected)
++{
++	ulong hz = clk_get_rate(clk);
++
++	if (IS_ERR_VALUE(hz))
++		return (long)hz;
++	return hz == expected ? 0 : -ERANGE;
++}
++
++/* bi-tcxo-div2 has no gate. Its parent is the same RPMh CXO held by
++ * the PHY. Requesting enable on a fixed factor clock returns -ENOSYS.
++ */
++static int verify_divider(void)
++{
++	struct ofnode_phandle_args parent;
++	ofnode div;
++	int rc;
++
++	if (!held.div.dev)
++		return -ENODEV;
++	div = dev_ofnode(held.div.dev);
++	if (!enabled(div, "fixed-factor-clock") ||
++	    !ofnode_equal(div, ofnode_path("/clocks/bi-tcxo-div2")) ||
++	    ofnode_read_u32_default(div, "clock-mult", 0) != 1 ||
++	    ofnode_read_u32_default(div, "clock-div", 0) != 2)
++		return -EINVAL;
++	rc = ofnode_parse_phandle_with_args(div, "clocks", "#clock-cells", 0, 0, &parent);
++	if (rc)
++		return rc;
++	if (!ofnode_equal(parent.node, dev_ofnode(held.cxo.dev)) ||
++	    parent.args_count != 1 || parent.args[0] != RPMH_CXO_CLK)
++		return -EINVAL;
++	return 0;
++}
++
++static int held_clocks(void)
++{
++	int rc = ylp_rpmh_clock_held(&held.ref);
++
++	if (!rc)
++		rc = ylp_rpmh_clock_held(&held.cxo);
++	if (!rc)
++		rc = verify_rate(&held.ref, held.req.ref_hz);
++	if (!rc)
++		rc = verify_rate(&held.cxo, held.req.ref_hz);
++	if (!rc)
++		rc = verify_rate(&held.div, held.req.ref_hz / 2);
++	if (!rc)
++		/* Observed PLL4 alpha rate, before the UFS root /2. */
++		rc = verify_rate(&held.pll, 805999804);
++	return rc;
++}
++
++static int hold(struct ylp_lease *l, struct udevice *phy)
++{
++	int rc;
++
++	rc = device_get_supply_regulator(phy, "vdda-pll-supply", &held.l1d);
++	if (rc)
++		return rc;
++	if (held.l1d->driver != DM_DRIVER_GET(ylp_pmh0110_l1d) ||
++	    !ofnode_equal(dev_ofnode(held.l1d), ofnode_path(RSC_PATH "/regulators-1/ldo1")))
++		return -ENODEV;
++	ylp_stage(9, "CX vote");
++	rc = power_domain_on_lowlevel(&held.domains.cx);
++	if (!rc) {
++		ylp_stage(10, "MX vote");
++		rc = power_domain_on_lowlevel(&held.domains.mx);
++	}
++	if (!rc)
++		rc = ylp_rpmhpd_held(&held.domains, &l->mx_level, &l->mx_active);
++	if (!rc) {
++		ylp_stage(11, "L1D vote");
++		rc = regulator_set_enable(held.l1d, true);
++	}
++	if (!rc)
++		rc = ylp_pmh0110_held(held.l1d);
++	if (rc)
++		return rc;
++	l->l1d = true;
++	ylp_stage(12, "Host / PHY GDSCs");
++	rc = power_domain_on(&held.host_pd);
++	if (!rc)
++		rc = power_domain_on(&held.phy_pd);
++	if (rc)
++		return rc;
++	l->rails_and_domains = true;
++
++	ylp_stage(13, "Ref / CXO / GPLL4");
++	held.pll.id = GCC_GPLL4;
++	rc = uclass_get_device_by_ofnode(UCLASS_CLK, ofnode_get_by_phandle(held.req.core.phandle),
++					 &held.pll.dev);
++	if (!rc)
++		rc = clk_request(held.pll.dev, &held.pll);
++	if (!rc)
++		rc = clk_get_by_index_nodev(ofnode_get_by_phandle(held.req.core.phandle),
++					     0, &held.div);
++	if (!rc)
++		rc = verify_divider();
++	if (!rc)
++		rc = clk_enable(&held.ref);
++	if (!rc)
++		rc = clk_enable(&held.cxo);
++	if (!rc)
++		rc = clk_enable(&held.pll);
++	if (!rc)
++		rc = held_clocks();
++	if (rc)
++		return rc;
++	l->ref_hz = held.req.ref_hz;
++	l->clock_parents = true;
++	return 0;
++}
++
++int ylp_suppliers_get(struct ylp_lease *l, const struct ylp_resources *r)
++{
++	struct udevice *host, *phy, *gcc;
++	int rc;
++
++	if (held.owner)
++		return held.error ? held.error : -EALREADY;
++	if (!r || !held.checked_tree || held.checked_tree != gd->fdt_blob ||
++	    memcmp(r, &held.req, sizeof(*r)))
++		return -ESTALE;
++	if (!l || !l->host)
++		return -EINVAL;
++	held.owner = l;
++	rc = bind_tree(l);
++	if (!rc)
++		rc = device_find_global_by_ofnode(ofnode_path(HOST_PATH), &host);
++	if (!rc)
++		rc = device_find_global_by_ofnode(ofnode_path(PHY_PATH), &phy);
++	if (!rc)
++		rc = uclass_get_device_by_ofnode(UCLASS_NOP, ofnode_get_by_phandle(r->core.phandle),
++						 &gcc);
++	if (!rc) {
++		ylp_stage(8, "Domains / ICC data");
++		rc = ylp_rpmhpd_get(&held.domains, gcc);
++	}
++	if (!rc)
++		rc = power_domain_get_by_index(host, &held.host_pd, 0);
++	if (!rc)
++		rc = power_domain_get_by_index(phy, &held.phy_pd, 0);
++	if (!rc && (!held.host_pd.dev || !held.phy_pd.dev ||
++		    held.host_pd.dev != held.phy_pd.dev || held.host_pd.dev->parent != gcc ||
++		    held.host_pd.dev->driver != DM_DRIVER_GET(ylp_gcc_power) ||
++		    held.host_pd.id != GCC_UFS_PHY_GDSC ||
++		    held.phy_pd.id != GCC_UFS_MEM_PHY_GDSC))
++		rc = -ENODEV;
++	if (!rc)
++		rc = ref_get(host, "ref_clk", &r->ln_bb, &held.ref);
++	if (!rc)
++		rc = ref_get(phy, "ref", &r->cxo, &held.cxo);
++	if (!rc)
++		rc = ylp_icc_check_db();
++	if (!rc)
++		rc = hold(l, phy);
++	held.ready = !rc;
++	held.error = rc;
++	return rc;
++}
++
++int ylp_suppliers_icc(struct ylp_lease *l, const struct ylp_path *ddr,
++		      const struct ylp_path *cpu)
++{
++	if (!l || held.owner != l)
++		return -EACCES;
++	if (held.error)
++		return held.error;
++	if (!held.ready || held.attempted)
++		return -EALREADY;
++	held.attempted = true;
++	if (!ddr || !cpu || held.checked_tree != gd->fdt_blob ||
++	    memcmp(ddr, &held.req.ddr, sizeof(*ddr)) ||
++	    memcmp(cpu, &held.req.cpu, sizeof(*cpu)))
++		return held.error = -EINVAL;
++	held.error = ylp_icc_vote(l->rpmh_client, ddr, cpu);
++	if (!held.error)
++		held.error = ylp_rpmh_batch_held(l->rpmh_client);
++	return held.error;
++}
++
++/* The stopped-v1 handoff keeps hardware votes live. Retire this client's
++ * access without dropping shared rails, disabling clocks, or sending a
++ * second ICC request. Linux installs independent references.
++ */
++int ylp_suppliers_release(struct ylp_lease *l)
++{
++	int rc;
++
++	ylp_release_mark(YLP_REL_ICC);
++	if (!l || held.owner != l || !held.ready || !held.attempted ||
++	    held.error || l->translation_active || !device_active(l->rpmh_client))
++		return -EPERM;
++	rc = ylp_rpmh_batch_held(l->rpmh_client);
++	if (!rc) {
++		ylp_release_mark(YLP_REL_PD);
++		rc = ylp_rpmhpd_held(&held.domains, NULL, NULL);
++	}
++	if (!rc) {
++		ylp_release_mark(YLP_REL_L1D);
++		rc = ylp_pmh0110_held(held.l1d);
++	}
++	if (!rc) {
++		ylp_release_mark(YLP_REL_CLK);
++		rc = held_clocks();
++	}
++	if (rc)
++		return rc;
++	held.ready = false;
++	l->rpmh_client = NULL;
++	l->clock_parents = l->rails_and_domains = l->l1d = false;
++	return 0;
++}
+diff --git a/include/ylp_clocks.h b/include/ylp_clocks.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..08562977e52430b62b852f25ec588e3cb1b7024a
+--- /dev/null
++++ b/include/ylp_clocks.h
+@@ -0,0 +1,22 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++#ifndef __YLP_CLOCKS_H
++#define __YLP_CLOCKS_H
++
++/* Single owner. Supply both authorized mappings and keep the parent votes
++ * (CX, MX, GPLL4, LN_BB_CLK3, CXO and div2) and the two domains live.
++ * Initialize phase and error to zero once. Retain the state on all exits.
++ */
++struct ylp_clocks {
++	void *gcc;
++	void *qref;	/* Just the UFS clock gate register */
++	unsigned int shared_held;
++	unsigned int phase;
++	int error;
++};
++
++int ylp_host_clocks(struct ylp_clocks *clocks);
++int ylp_bcr(struct ylp_clocks *clocks, int asserted);
++int ylp_qmp_clocks(struct ylp_clocks *clocks);
++int ylp_lane_clock(struct ylp_clocks *clocks, unsigned int index);
++
++#endif
+diff --git a/include/ylp_power.h b/include/ylp_power.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..7eba47986c9d041ba39c212f62ccf9d486f02f9c
+--- /dev/null
++++ b/include/ylp_power.h
+@@ -0,0 +1,28 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++#ifndef __YLP_POWER_H
++#define __YLP_POWER_H
++
++#include <ylp_sm8850.h>
++
++struct udevice;
++
++/* A single cold-entry owner. Access, checked MMIO mappings, a validated
++ * command DB and exclusive use of DRV2 AMC and EE0 OBS are caller duties.
++ * The existing L1D holder must remain live throughout UFS use.
++ */
++struct ylp_power {
++	struct udevice *rpmh_client;
++	void *core, *map, *owner, *observer;
++	unsigned int l1d_held;
++	/* Private progress and the last transfer, retained on the first error. */
++	unsigned int stage, apid[4], addr, data, requests, votes;
++	int error;
++};
++
++int ylp_power_step(struct ylp_power *power, enum ylp_sm8850_step step,
++		   struct ylp_sm8850_sample *out);
++int ylp_power_fast(struct ylp_power *power);
++/* Only after GCC BCR release, before the first QMP clock. */
++int ylp_power_qmp(struct ylp_power *power);
++
++#endif
+diff --git a/include/ylp_qmp.h b/include/ylp_qmp.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..2aa535d5095b246226ac0d533ed9d7f306891fa1
+--- /dev/null
++++ b/include/ylp_qmp.h
+@@ -0,0 +1,27 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __YLP_QMP_H
++#define __YLP_QMP_H
++
++#include <linux/compiler.h>
++#include <linux/types.h>
++
++enum ylp_qmp_phase {
++	YLP_QMP_NEW,
++	YLP_QMP_INITIALIZED,
++	YLP_QMP_POWERED,
++	YLP_QMP_CALIBRATED,
++};
++
++/* One exclusive owner. Zero once and supply the checked 0x2000-byte mapping. */
++struct ylp_qmp {
++	void __iomem *base;
++	enum ylp_qmp_phase phase;
++	int rc;
++	u32 power, reset, start, ready;
++};
++
++int ylp_qmp_init(struct ylp_qmp *qmp);
++int ylp_qmp_power(struct ylp_qmp *qmp);
++int ylp_qmp_calibrate(struct ylp_qmp *qmp);
++
++#endif
+diff --git a/include/ylp_resources.h b/include/ylp_resources.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..0826037d7969733b9ab3b09b60d17ed0ddf51f60
+--- /dev/null
++++ b/include/ylp_resources.h
+@@ -0,0 +1,25 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __YLP_RESOURCES_H
++#define __YLP_RESOURCES_H
++
++/* Only the control tree's phandles and binding IDs leave the resolver. */
++struct ylp_endpoint {
++	unsigned int phandle, id;
++};
++
++struct ylp_path {
++	struct ylp_endpoint src, dst;
++	unsigned int tag, peak_kbps;
++};
++
++/* Demand only. Does not describe any live mapping or completed vote. */
++struct ylp_resources {
++	struct ylp_endpoint core, aux, ln_bb, cxo, qref;
++	struct ylp_path ddr, cpu;
++	unsigned int xo_hz, ref_hz, qref_reg, sid, mask, spi;
++};
++
++/* Both blobs must already have passed fdt_check_full(). */
++int ylp_resolve_resources(const void *hlos, const void *control,
++			  struct ylp_resources *request);
++#endif
+diff --git a/include/ylp_sm8850.h b/include/ylp_sm8850.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..4c5821a4bf8435e39c1f373a97ec6537a96e7721
+--- /dev/null
++++ b/include/ylp_sm8850.h
+@@ -0,0 +1,117 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++/* YLP-W00 VB, single-controller UFS handover. No default MMIO backend. */
++#ifndef __YLP_SM8850_H
++#define __YLP_SM8850_H
++
++/* Ordered actions. Never restart midway or reuse the inherited lists. */
++enum ylp_sm8850_step {
++	YLP_SM_FRESH,
++	YLP_SM_MX_HELD,
++	YLP_SM_RAILS,
++	YLP_SM_D4_FAST,
++	YLP_SM_PHY_SUPPLIERS,
++#ifndef CONFIG_YLP_ARMD_BOARD
++	YLP_SM_DMA_DOMAIN,
++#endif
++	YLP_SM_HOST_CLOCKS,
++	YLP_SM_VCC_VCCQ,
++	YLP_SM_INHERITED,
++	YLP_SM_TR_STOP,
++	YLP_SM_HCE_STOP,
++#ifdef CONFIG_YLP_ARMD_BOARD
++	/* Switch the inherited SID only after idle(), TR and HCE stop. */
++	YLP_SM_DMA_DOMAIN,
++#endif
++	YLP_SM_ICC_G5B,
++	YLP_SM_MAP_DESCRIPTORS,
++	YLP_SM_PHY_INIT_MODE,
++	YLP_SM_DEVICE_ASSERT,
++	YLP_SM_BCR_ASSERT,
++	YLP_SM_BCR_RELEASE,
++	YLP_SM_QMP_POWER,
++	YLP_SM_DEVICE_RELEASE,
++	YLP_SM_BEFORE_IRQ,
++	YLP_SM_PRIVATE_IRQ,
++	YLP_SM_QMP_CALIBRATE,
++	YLP_SM_TX0_CLK,
++	YLP_SM_RX0_CLK,
++	YLP_SM_RX1_CLK,
++	YLP_SM_HCE_ENABLE,
++	YLP_SM_LINK_STARTUP,
++	YLP_SM_SDB,
++	YLP_SM_NOP,
++	YLP_SM_FDEVICE_SET,
++	YLP_SM_FDEVICE_WAIT,
++	YLP_SM_READ_DESCRIPTORS,
++	YLP_SM_REFCLK_READ,
++	YLP_SM_READY
++};
++
++/* Fill only the current action's fields. All start at unknown (~0U).
++ * 'ok' means the provider actually confirmed the action, including waits.
++ */
++struct ylp_sm8850_sample {
++	union {
++		unsigned int ok;
++		struct { unsigned int level, active; } mx;
++		struct {
++			unsigned int d4_mv, d4_volt, d4_enable, d4_mode;
++			unsigned int b17_mv, g4_mv, requests;
++		} rail;
++		struct { unsigned int sid, delegated, strict, exclusive, usb_separate; } dma;
++		struct {
++			unsigned int cap, hcs, ahit, version, mem_cfg;
++			unsigned int hce, tr, tm, tr_db, tm_db, ie, status;
++		} host;
++		struct { unsigned int pre, post, tr, tm, bases_match, idle; } sdb;
++		struct {
++			unsigned int nop_in, tag, ocs, irq, submitted, completed;
++			unsigned int returned, busy, scsi, mapped, lists_ok;
++#ifdef CONFIG_YLP_ARMD_BOARD
++			unsigned int polled;
++#endif
++		} nop;
++		unsigned int sets;
++		struct { unsigned int reads, flag; } init;
++		struct { unsigned int device, host, low_speed; } refclk;
++	};
++};
++
++enum ylp_reset_line {
++	YLP_TLMM_GPIO217_N, /* logical assert, output low */
++	YLP_GCC_UFS_PHY_BCR_25
++};
++
++struct ylp_sm8850_ops {
++	/* These callbacks operate only on resources already held by the BL.
++	 * All return 0 on acknowledged success. No polling or retries inside
++	 * a single register or Query access. Delay uses the BL's own timer.
++	 */
++	int (*vote_d4_hpm)(void *ctx); /* mode 7 only, no voltage/enable vote */
++	int (*host_read)(void *ctx, unsigned int offset, unsigned int *value);
++	int (*host_stop)(void *ctx, unsigned int offset); /* one zero write */
++	int (*edge)(void *ctx, enum ylp_reset_line line, int asserted);
++	int (*delay_us)(void *ctx, unsigned int min, unsigned int max);
++	unsigned long long (*now_us)(void *ctx);
++	int (*set_device_init)(void *ctx);
++	int (*read_device_init)(void *ctx, unsigned int *flag);
++	/* Remaining provider actions. D4_FAST samples the result only.
++	 * PHY_INIT_MODE and QMP_POWER must verify their own reference counts.
++	 * Synchronous, bounded. Return the first provider error verbatim.
++	 * No fallback, replay, compensating writes or release on failure.
++	 */
++	int (*step)(void *ctx, enum ylp_sm8850_step step,
++		    struct ylp_sm8850_sample *out);
++};
++
++/* Zero once per controller at cold entry. Serialize and retain on all exits. */
++struct ylp_sm8850_state {
++	enum ylp_sm8850_step step;
++	int rc;
++	struct ylp_sm8850_sample last;
++};
++
++int ylp_sm8850_start(struct ylp_sm8850_state *state,
++		     const struct ylp_sm8850_ops *ops, void *ctx);
++
++#endif

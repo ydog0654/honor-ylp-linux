@@ -1,0 +1,5 @@
+0001-ylp-volume-and-ufs.patch
+0002-ylp-power-and-clock-providers.patch
+0003-ylp-sm8850-ufs-host.patch
+0004-ylp-dma-and-irq-lifecycle.patch
+0005-ylp-arm64-entry-and-fdt.patch

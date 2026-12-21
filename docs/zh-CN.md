@@ -1,8 +1,8 @@
 # 荣耀 MagicPad 3 Pro 主线 Linux 适配
 
-[English](../README.md) · [构建步骤](build.md) · [实机回执](hardware.md) · [板级接线与服务](integration.md) · [补丁与版本](sources.md)
+[English](../README.md) · [构建步骤](build.md) · [U-Boot](../u-boot/README.md) · [实机回执](hardware.md) · [板级接线与服务](integration.md) · [补丁与版本](sources.md)
 
-本项目面向 YLP-W00 VB（SM8850P），基于 Linux v7.4-rc6，提供 ARM64 内核补丁、设备树、Pogo 键盘与触板支持，以及最小 NixOS 第二阶段示例。项目由社区独立维护。
+本项目面向 YLP-W00 VB（SM8850P），基于 Linux v7.4-rc6，提供 ARM64 内核补丁、设备树、独立 U-Boot 移植、Pogo 键盘与触板支持，以及最小 NixOS 第二阶段示例。项目由社区独立维护。
 
 **当前交付的是源码预览版。** 公开基础设备树保留启动时的帧缓冲，默认关闭原生显示、PCIe0 和 ADSP。平板实测另外使用了组合设备树、早期用户空间、固件、校准、保护组件及桌面配置。仓库没有可刷镜像，请勿用基础 DTB 替换平板现有配置。
 
@@ -23,6 +23,12 @@ tools/build.sh "$work/linux" "$work/obj" full
 - `test.sh` 在主机上用临时文件、模拟事件和本地套接字运行 6 个脚本，不连接平板。
 - `check` 编译 40 个内核对象和基础 DTB，另用临时双无线组合检查供电接线。`full` 继续链接内核、34 个树内模块和 2 个外部 Pogo 模块。
 - 离开内核构建环境后可用 `nix-instantiate nixos -A rootfs` 求值最小 NixOS。该示例不启动桌面、远程登录或平板专属服务。
+
+## U-Boot 源码
+
+[U-Boot 构建指南](../u-boot/README.md)使用单独的 `nix-shell --pure u-boot/shell.nix`。固定上游 `e82ab63c`，重放 5 个补丁，核对 68 个移植文件和一份配置。AArch64 ELF 链接通过，内存模拟覆盖读取成功、分段失败和重试。
+
+公开源码保留原有卷和文件摘要核对。实机上的开发加载器另有集成差异。公开 ELF 未上板，不含控制树、设备选择记录、封装或刷写工具。
 
 ## 第五轮联合验收
 

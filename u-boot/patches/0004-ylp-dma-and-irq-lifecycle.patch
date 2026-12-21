@@ -1,0 +1,1807 @@
+diff --git a/drivers/ufs/ylp_gic.c b/drivers/ufs/ylp_gic.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..fdc3465bc0996d463223a7400550b9a3327c82d4
+--- /dev/null
++++ b/drivers/ufs/ylp_gic.c
+@@ -0,0 +1,163 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Guest CPU side of an optional private GICv3 Group 1 SPI. No discovery,
++ * distributor writes, PMR changes or resource requests here.
++ */
++#include <asm/barriers.h>
++#include <asm/gic.h>
++#include <linux/kernel.h>
++#include <linux/errno.h>
++#include <linux/stringify.h>
++#include "ufs.h"
++#include "ylp_host.h"
++
++#define UFS_INTID	(32 + 265)
++#define EOIMODE_SPLIT	(1UL << 1)
++
++#define sys_read(reg) ({ unsigned long value; \
++	asm volatile("mrs %0, " __stringify(reg) : "=r"(value) : : "memory"); \
++	value; })
++#define sys_write(reg, val) \
++	asm volatile("msr " __stringify(reg) ", %0" : : "r"((ulong)(val)) : "memory")
++
++extern char vectors[];
++static struct ylp_host *active;
++static unsigned long saved_vbar;
++static bool split;
++
++int ylp_gic_bind(struct ylp_host *h)
++{
++	int rc;
++
++	if (active || h->polling || h->lease.spi != 265 || sys_read(CurrentEL) != 4 ||
++	    !sys_read(SPSel) || sys_read(daif) != 0x3c0 || ((ulong)vectors & 2047))
++		return -EPERM;
++	/* Sole authority boundary. No access to the guest ICC interface before
++	 * the platform establishes the exclusive route on this CPU.
++	 */
++	rc = h->platform->route_spi(&h->lease, UFS_INTID);
++	if (rc == YLP_SPI_POLL) {
++		if (readl(h->regs + REG_INTERRUPT_ENABLE) ||
++		    readl(h->regs + REG_INTERRUPT_STATUS))
++			return -EBUSY;
++		saved_vbar = sys_read(vbar_el1);
++		h->polling = true;
++		return 0;
++	}
++	if (rc)
++		return rc;
++	if (!(sys_read(ICC_SRE_EL1) & 1) || !(sys_read(ICC_IGRPEN1_EL1) & 1))
++		return -EACCES;
++	split = !!(sys_read(ICC_CTLR_EL1) & EOIMODE_SPLIT);
++	saved_vbar = sys_read(vbar_el1);
++	active = h;
++	dsb();
++	sys_write(vbar_el1, vectors);
++	isb();
++	return sys_read(vbar_el1) == (ulong)vectors ? 0 : -EIO;
++}
++
++/* No vector or route was installed. Check the quiescent source after
++ * stop, rather than claiming that an IRQ was synchronized or returned.
++ */
++int ylp_poll_finish(struct ylp_host *h)
++{
++	dsb();
++	if (!h->polling || active || h->expected || h->fault || h->error ||
++	    sys_read(daif) != 0x3c0 || sys_read(vbar_el1) != saved_vbar ||
++	    readl(h->regs + REG_CONTROLLER_ENABLE) ||
++	    readl(h->regs + REG_INTERRUPT_ENABLE) ||
++	    readl(h->regs + REG_INTERRUPT_STATUS) ||
++	    readl(h->regs + REG_UTP_TRANSFER_REQ_DOOR_BELL) ||
++	    readl(h->regs + REG_UTP_TASK_REQ_DOOR_BELL))
++		return -EBUSY;
++	return 0;
++}
++
++/* Only a synchronous UIC command or tag 0 wait may unmask IRQ. */
++int ylp_gic_open(struct ylp_host *h)
++{
++	if (active != h || !h->expected || h->fault || h->done ||
++	    sys_read(daif) != 0x3c0 || sys_read(vbar_el1) != (ulong)vectors)
++		return -EPERM;
++	dsb();
++	asm volatile("msr daifclr, #2" : : : "memory");
++	isb();
++	return 0;
++}
++
++void ylp_gic_close(void)
++{
++	asm volatile("msr daifset, #2" : : : "memory");
++	isb();
++}
++
++/* exceptions.S saved the interrupted EL1h frame. No nesting. Return 1 to
++ * resume with I set after the single completion or a fault. Special INTIDs
++ * have no active state and cannot complete the request.
++ */
++int ylp_gic_irq(void)
++{
++	struct ylp_host *h = active;
++	ulong id;
++
++	if (!h)
++		return 1;
++	id = sys_read(ICC_HPPIR1_EL1);
++	if (id >= 1020 && id <= 1023)
++		return 0;
++	if (id != UFS_INTID)
++		goto foreign;
++	id = sys_read(ICC_IAR1_EL1);
++	dsb();
++	if (id >= 1020 && id <= 1023)
++		return 0;
++	if (id != UFS_INTID)
++		goto foreign;
++	if (split)
++		sys_write(ICC_EOIR1_EL1, id);
++	isb();
++	ylp_ufs_isr(h);
++	dsb();
++	if (split)
++		sys_write(ICC_DIR_EL1, id);
++	else
++		sys_write(ICC_EOIR1_EL1, id);
++	isb();
++	/* A PA LINERESET during PMC can precede the actual completion. */
++	return h->done || h->fault;
++
++foreign:
++	/* The exclusive-route contract was violated. Preserve the lease and
++	 * never issue a completion for an interrupt we do not own.
++	 */
++	h->fault = ~0U;
++	return 1;
++}
++
++int ylp_gic_sync(struct ylp_host *h)
++{
++	if (active != h || h->expected || h->fault || sys_read(daif) != 0x3c0 ||
++	    sys_read(vbar_el1) != (ulong)vectors)
++		return -EBUSY;
++	dsb();
++	return h->platform->sync_spi(&h->lease, UFS_INTID);
++}
++
++int ylp_gic_unbind(struct ylp_host *h)
++{
++	int rc;
++
++	if (active != h || h->expected || h->fault || sys_read(daif) != 0x3c0 ||
++	    sys_read(vbar_el1) != (ulong)vectors)
++		return -EBUSY;
++	rc = h->platform->return_spi(&h->lease, UFS_INTID);
++	if (rc)
++		return rc;
++	dsb();
++	sys_write(vbar_el1, saved_vbar);
++	isb();
++	if (sys_read(vbar_el1) != saved_vbar)
++		return -EIO;
++	active = NULL;
++	return 0;
++}
+diff --git a/drivers/ufs/ylp_owner.c b/drivers/ufs/ylp_owner.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..eeff15d16d3e5241809e69902939ffe376e5c4fc
+--- /dev/null
++++ b/drivers/ufs/ylp_owner.c
+@@ -0,0 +1,279 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Fixed YLP EL1 board. The root-only DM is private to this single CPU.
++ * Use only the platform ranges assigned to HLOS. Never infer an IOVA
++ * from an MMIO mapping or from the address of a U-Boot buffer.
++ */
++#include "ylp_screen.h"
++#include <asm/global_data.h>
++#include <asm/gpio.h>
++#include <asm/io.h>
++#include <asm/system.h>
++#include <dm.h>
++#include <dm/device-internal.h>
++#include <dm/lists.h>
++#include <dm/root.h>
++#include <dm/uclass-internal.h>
++#include <linux/sizes.h>
++#include <linux/err.h>
++#include <linux/string.h>
++#include <mapmem.h>
++#include <iommu.h>
++#include <ylp_armd.h>
++#include "ylp_native.h"
++
++DECLARE_GLOBAL_DATA_PTR;
++
++static const struct ylp_load_plan *load;
++static struct ylp_lease *owned;
++static struct gpio_desc reset;
++static bool ready;
++
++#define ARB "/soc@0/arbiter@c400000"
++#define BUS ARB "/spmi@c426000"
++
++static const struct {
++	const char *path, *name;
++	ulong base, size;
++} windows[] = {
++	{ ARB, "core", 0xc400000, 0x3000 },
++	{ ARB, "chnl_map", 0xc403000, 0x8000 },
++	{ BUS, "chnl_owner", 0xc42a000, 0x8000 },
++	{ ARB, "obsrvr", 0xc4c0000, 0x400000 },
++	{ "/soc@0/clock-controller@100000", NULL, 0x100000, 0x1f4200 },
++	{ "/soc@0/clock-controller@1fc0000", NULL, 0x1fd5054, 4 },
++	{ "/soc@0/ufs@1d84000", NULL, 0x1d84000, 0x3000 },
++	{ "/soc@0/phy@1d80000", NULL, 0x1d80000, 0x2000 },
++	{ "/soc@0/pinctrl@f100000", NULL, 0xf1e9000, 4 },
++};
++
++static int mmio(struct ylp_lease *l, u64 base, size_t bytes, void **ptr)
++{
++	unsigned int i;
++
++	/* CPU windows for the supplier checks and inherited HCI stop.
++	 * DMA is still unavailable, including through the generic uclass.
++	 */
++	if (!ready || l != owned || !ptr || ylp_s1_prepared(l))
++		return -EPERM;
++	for (i = 0; i < ARRAY_SIZE(windows); i++) {
++		if (base == windows[i].base && bytes == windows[i].size) {
++			*ptr = map_sysmem(base, bytes);
++			return IS_ERR_OR_NULL(*ptr) ? -EFAULT : 0;
++		}
++	}
++	return -ERANGE;
++}
++
++static int ranges(void)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(windows); i++) {
++		const typeof(*windows) *w = &windows[i];
++		ofnode n = ofnode_path(w->path);
++		fdt_size_t len;
++		fdt_addr_t start;
++		int index;
++
++		if (!ofnode_valid(n) || !ofnode_is_enabled(n))
++			return -ENODEV;
++		index = w->name ? ofnode_stringlist_search(n, "reg-names", w->name) : 0;
++		if (index < 0)
++			return index;
++		start = ofnode_get_addr_size_index(n, index, &len);
++		if (start > w->base || len < w->size || w->base - start > len - w->size)
++			return -ERANGE;
++	}
++	return 0;
++}
++
++/* The DT describes one coherent APPS instance. This build has no other
++ * IOMMU manager and no USB driver. Reject a duplicate local owner or
++ * conflicting OF master instead of trying to evict it.
++ */
++static int apps(void)
++{
++	ofnode n = ofnode_path("/soc@0/iommu@15000000");
++	ofnode host = ofnode_path("/soc@0/ufs@1d84000");
++	ofnode usb = ofnode_path("/soc@0/usb@a600000");
++	struct ofnode_phandle_args a;
++	struct udevice *dev;
++	int rc;
++
++	if (!ofnode_valid(n) || !ofnode_is_enabled(n) ||
++	    !ofnode_read_bool(n, "dma-coherent") || !ofnode_valid(usb))
++		return -ENODEV;
++	rc = uclass_find_device_by_ofnode(UCLASS_IOMMU, n, &dev);
++	if (rc != -ENODEV)
++		return rc ? rc : -EBUSY;
++	rc = ofnode_parse_phandle_with_args(usb, "iommus", "#iommu-cells", 0, 0, &a);
++	if (rc || !ofnode_equal(n, a.node) || a.args_count != 2 ||
++	    a.args[0] != 0x40 || a.args[1])
++		return -EINVAL;
++	rc = ofnode_parse_phandle_with_args(host, "iommus", "#iommu-cells", 0, 0, &a);
++	return !rc && ofnode_equal(n, a.node) && a.args_count == 2 &&
++	       a.args[0] == 0x60 && !a.args[1] ? 0 : -EINVAL;
++}
++
++/* Only this host may connect to our private APPS S1 client. Let DM
++ * probe the real UFS device and consume its iommus specifier. This is
++ * a read-only reservation. The HCI must stop before actual attachment.
++ */
++static struct udevice *apps_provider;
++
++static int ylp_apps_connect(struct udevice *dev)
++{
++	struct ofnode_phandle_args args;
++	int rc;
++
++	if (!owned || dev != owned->host || !apps_provider ||
++	    dev->iommu != apps_provider || !device_active(apps_provider) ||
++	    !owned->tlmm_output || !owned->clock_parents || !owned->rails_and_domains ||
++	    dev_count_phandle_with_args(dev, "iommus", "#iommu-cells", 0) != 1)
++		return -EPERM;
++	rc = dev_read_phandle_with_args(dev, "iommus", "#iommu-cells", 0, 0, &args);
++	if (rc)
++		return rc;
++	if (!ofnode_equal(args.node, dev_ofnode(apps_provider)) ||
++	    args.args_count != 2 || args.args[0] != owned->sid ||
++	    args.args[1] != owned->mask)
++		return -EINVAL;
++	return ylp_s1_prepare(owned);
++}
++
++/* This driver allocates its four private IOVA ranges through ylp_s1_map.
++ * Reject generic DMA requests instead of allowing the uclass to fall back
++ * to dev_phys_to_bus() on a missing ->map method.
++ */
++static dma_addr_t reject_generic_map(struct udevice *dev, void *addr, size_t size)
++{
++	return ~(dma_addr_t)0;
++}
++
++static const struct iommu_ops apps_ops = {
++	.connect = ylp_apps_connect,
++	.map = reject_generic_map,
++};
++
++U_BOOT_DRIVER(ylp_apps_s1) = {
++	.name = "ylp_apps_s1",
++	.id = UCLASS_IOMMU,
++	.ops = &apps_ops,
++	.flags = DM_FLAG_DEFAULT_PD_CTRL_OFF,
++};
++
++/* GPIO uclass negates the raw result for active-low consumers. Check
++ * the raw result here so a negative read error cannot mean deasserted.
++ */
++static int reset_high(void)
++{
++	int raw = gpio_get_ops(reset.dev)->get_value(reset.dev, reset.offset);
++
++	return raw < 0 ? raw : raw == 1 ? 0 : -ESTALE;
++}
++
++static int claim(const void *hlos, const struct ylp_load_plan *plan,
++		 const struct ylp_resources *r, struct ylp_lease *l)
++{
++	struct udevice *phy;
++	int rc;
++
++	if (owned || !l || !r || !plan || current_el() != 1 || !dm_root() ||
++	    plan->addr[0] != YLP_IMAGE || plan->addr[1] != YLP_BOARD ||
++	    plan->addr[2] != YLP_INITRD || plan->limit[0] != YLP_MAX ||
++	    plan->limit[1] != YLP_DT_MAX || plan->limit[2] != YLP_MAX)
++		return -EINVAL;
++	owned = l;
++	load = plan;
++	l->sid = r->sid;
++	l->mask = r->mask;
++	l->spi = r->spi;
++	/* No peripheral access during the driver availability checks. */
++	rc = ylp_suppliers_prepare(r);
++	if (!rc)
++		rc = ylp_spi_prepare(hlos, gd->fdt_blob);
++	if (!rc)
++		rc = ranges();
++	if (!rc)
++		rc = apps();
++	if (rc)
++		return rc;
++
++	/* Bind the real consumers without automatic probe or IOMMU fallback. */
++	rc = device_bind_driver_to_node(dm_root(), "ylp_host", "ylp_host",
++					ofnode_path("/soc@0/ufs@1d84000"), &l->host);
++	if (!rc)
++		rc = device_bind_driver_to_node(dm_root(), "ylp_phy_ref", "ylp_phy_ref",
++						ofnode_path("/soc@0/phy@1d80000"), &phy);
++	if (!rc)
++		rc = ylp_suppliers_get(l, r);
++	if (!rc) {
++		ylp_stage(14, "Reset pad GPIO217");
++		rc = gpio_request_by_name(l->host, "reset-gpios", 0, &reset, 0);
++	}
++	if (rc)
++		return rc;
++	if (reset.offset != 217 || !(reset.flags & GPIOD_ACTIVE_LOW) ||
++	    gpio_get_raw_function(reset.dev, 217, NULL) != GPIOF_OUTPUT)
++		return -ESTALE;
++	rc = reset_high();
++	if (rc)
++		return rc;
++	l->tlmm_output = true;
++	ylp_stage(15, "Bind UFS / SMMU");
++	rc = device_bind_driver_to_node(dm_root(), "ylp_apps_s1", "ylp_apps_s1",
++					ofnode_path("/soc@0/iommu@15000000"), &apps_provider);
++	if (!rc)
++		rc = device_probe(l->host);
++	if (!rc && l->host->iommu != apps_provider)
++		rc = -ENODEV;
++	if (!rc)
++		rc = ylp_s1_prepared(l);
++	ready = !rc;
++	return rc;
++}
++
++static int release(const struct ylp_load_plan *plan)
++{
++	int rc;
++
++	if (!ready || plan != load || !owned || owned->translation_active ||
++	    current_el() != 1)
++		return -EPERM;
++	ylp_release_mark(YLP_REL_RST);
++	rc = reset_high();
++	if (rc)
++		return rc;
++	ready = false;
++	rc = ylp_s1_detach(owned);
++	if (!rc)
++		rc = ylp_suppliers_release(owned);
++	if (!rc) {
++		ylp_release_mark(YLP_REL_GPIO);
++		rc = dm_gpio_free(owned->host, &reset);
++	}
++	return rc;
++}
++
++static const struct ylp_platform native = {
++	.claim = claim, .mmio = mmio, .check_domain = ylp_s1_check,
++	.alloc_iova = ylp_s1_map, .icc = ylp_suppliers_icc,
++	.route_spi = ylp_spi_route, .sync_spi = ylp_spi_sync,
++	.return_spi = ylp_spi_return, .drain_dma = ylp_s1_drain,
++	.unmap_sync = ylp_s1_unmap,
++};
++
++static const struct ylp_owner board_owner = {
++	.platform = &native, .release = release,
++};
++
++const struct ylp_owner *ylp_owner(void)
++{
++	return &board_owner;
++}
++
++U_BOOT_DRIVER(ylp_phy_ref) = {
++	.name = "ylp_phy_ref",
++	.id = UCLASS_NOP,
++	.flags = DM_FLAG_DEFAULT_PD_CTRL_OFF,
++};
+diff --git a/drivers/ufs/ylp_pages.c b/drivers/ufs/ylp_pages.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..3561415377d8c6680033c1b40311445ef83b7d21
+--- /dev/null
++++ b/drivers/ufs/ylp_pages.c
+@@ -0,0 +1,177 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Private UFS SMMUv2 S1 tables. The caller owns the stream and context,
++ * authorizes the ARMd BSS as contiguous guest IPA, and performs all device
++ * quiescence, TLBI and completion checks. These functions only edit memory.
++ */
++#ifdef YLP_HOST
++#include <errno.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <string.h>
++typedef uint64_t u64;
++struct ylp_mapping {
++	void *cpu;
++	u64 iova;
++	size_t bytes;
++};
++#else
++#include <linux/errno.h>
++#include <linux/string.h>
++#include <ylp_platform.h>
++#endif
++
++#define GRANULE		4096U
++#define ENTRIES		(GRANULE / sizeof(u64))
++#define IOVA_BASE	0x200000ULL
++#define IPA_LIMIT	(1ULL << 36)
++#define LIST_PAGES	3U	/* TR, TM, command */
++#define DATA_PAGES	64U
++#define BLOCKS		(LIST_PAGES + 1)
++
++/* As in Linux io-pgtable-arm.c, coherent WBWA (MAIR[1] = 0xff),
++ * inner shareable, AF, nG, PXN, UXN and unprivileged RW. DMA_FROM_DEVICE
++ * specifies the transfer direction. S1 AP cannot enforce write-only data.
++ * Reject a requirement for that permission before enabling this provider.
++ */
++#define TABLE_DESC	3ULL
++#define PAGE_DESC	(3ULL | (1ULL << 2) | (1ULL << 6) | (3ULL << 8) | \
++			 (1ULL << 10) | (1ULL << 11) | (3ULL << 53))
++
++/* ARMd enters with translation off. Guest CPU addresses here denote IPAs,
++ * never device addresses. The table pages are outside every leaf mapping.
++ */
++static struct {
++	volatile u64 table[4][ENTRIES];
++	unsigned char pool[(LIST_PAGES + DATA_PAGES) * GRANULE];
++} pages __attribute__((aligned(GRANULE)));
++
++_Static_assert(sizeof(pages.pool) <= 0x400000ULL - IOVA_BASE, "UFS IOVA range");
++
++static bool initialized;
++static unsigned int issued, live;
++
++static u64 ipa(const volatile void *p)
++{
++	return (unsigned long)p;
++}
++
++static void publish(void)
++{
++#ifdef YLP_HOST
++	__atomic_thread_fence(__ATOMIC_RELEASE);
++#else
++	asm volatile("dsb sy" : : : "memory");
++#endif
++}
++
++static u64 leaf(unsigned int i)
++{
++	return ipa(pages.pool + i * GRANULE) | PAGE_DESC;
++}
++
++/* 40-bit VA, 4 KiB granule. Only L0[0] -> L1[0] -> L2[1] is present.
++ * Check the entire path and every unused slot before modifying any PTE.
++ */
++static int check_tables(void)
++{
++	unsigned int count = live == BLOCKS ? LIST_PAGES + DATA_PAGES : live;
++	unsigned int i;
++
++	if (!initialized || issued > BLOCKS || live > issued)
++		return -EINVAL;
++	for (i = 0; i < ENTRIES; i++) {
++		if (pages.table[0][i] != (i == 0 ? ipa(pages.table[1]) | TABLE_DESC : 0) ||
++		    pages.table[1][i] != (i == 0 ? ipa(pages.table[2]) | TABLE_DESC : 0) ||
++		    pages.table[2][i] != (i == 1 ? ipa(pages.table[3]) | TABLE_DESC : 0) ||
++		    pages.table[3][i] != (i < count ? leaf(i) : 0))
++			return -EIO;
++	}
++	return 0;
++}
++
++int ylp_pages_init(u64 *ttbr)
++{
++	unsigned int i, j;
++
++	if (!ttbr)
++		return -EINVAL;
++	if (initialized)
++		return -EALREADY;
++	if ((ipa(&pages) & (GRANULE - 1)) || ipa(&pages) > IPA_LIMIT - sizeof(pages))
++		return -ERANGE;
++
++	/* The packed image includes zeroed BSS. Do not clear stale entries. */
++	for (i = 0; i < 4; i++)
++		for (j = 0; j < ENTRIES; j++)
++			if (pages.table[i][j])
++				return -EIO;
++	pages.table[2][1] = ipa(pages.table[3]) | TABLE_DESC;
++	pages.table[1][0] = ipa(pages.table[2]) | TABLE_DESC;
++	pages.table[0][0] = ipa(pages.table[1]) | TABLE_DESC;
++	publish();
++	initialized = true;
++	if (check_tables())
++		return -EIO;
++	*ttbr = ipa(pages.table[0]);
++	return 0;
++}
++
++int ylp_pages_map(size_t bytes, bool data, struct ylp_mapping *m)
++{
++	unsigned int i, first = issued;
++	int rc;
++
++	if (!m || !initialized)
++		return -EINVAL;
++	if (issued >= BLOCKS || live != issued)
++		return -ENOSPC;
++	if (data != (first == LIST_PAGES) ||
++	    bytes != (data ? DATA_PAGES : 1) * GRANULE)
++		return -EINVAL;
++	rc = check_tables();
++	if (rc)
++		return rc;
++
++	memset(pages.pool + first * GRANULE, 0, bytes);
++	publish();
++	for (i = first; i < first + bytes / GRANULE; i++)
++		pages.table[3][i] = leaf(i);
++	publish();
++	live = ++issued;
++	m->cpu = pages.pool + first * GRANULE;
++	m->iova = IOVA_BASE + first * GRANULE;
++	m->bytes = bytes;
++	return check_tables();
++}
++
++int ylp_pages_remove(const struct ylp_mapping *m)
++{
++	unsigned int i, first;
++	int rc;
++
++	if (!m || !live)
++		return -EINVAL;
++	rc = check_tables();
++	if (rc)
++		return rc;
++	first = live - 1;
++	if (m->cpu != pages.pool + first * GRANULE ||
++	    m->iova != IOVA_BASE + first * GRANULE ||
++	    m->bytes != (first == LIST_PAGES ? DATA_PAGES : 1) * GRANULE)
++		return -ESTALE;
++	for (i = first; i < first + m->bytes / GRANULE; i++)
++		pages.table[3][i] = 0;
++	publish();
++	live--;
++	return check_tables();
++}
++
++/* No page can be reissued, even if the caller's subsequent sync fails.
++ * Empty leaf entries alone say nothing about outstanding translations.
++ */
++int ylp_pages_done(void)
++{
++	if (issued != BLOCKS || live)
++		return -EBUSY;
++	return check_tables();
++}
+diff --git a/drivers/ufs/ylp_s1.c b/drivers/ufs/ylp_s1.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..e1c4086ea3455b4fec0fb2dfca614720680b044e
+--- /dev/null
++++ b/drivers/ufs/ylp_s1.c
+@@ -0,0 +1,690 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Single-client, cold U-Boot, HLOS APPS SMMUv2 only. Like the Linux
++ * arm-smmu default DMA domain, use private S1 tables. Never reset GR0,
++ * probe by writing a test stream, inherit a translation or map identity.
++ * The caller must own the guest instance during allocation. A vacant
++ * register alone cannot establish that ownership.
++ */
++#include "ylp_screen.h"
++#include <asm/barriers.h>
++#include <asm/io.h>
++#include <linux/iopoll.h>
++#include <linux/bitops.h>
++#include <linux/sizes.h>
++#include <linux/string.h>
++#include "ylp_native.h"
++
++#define GR0		0x15000000UL
++#define GR1		(GR0 + SZ_4K)
++#define SMR(i)		(GR0 + 0x800 + 4 * (i))
++#define S2CR(i)		(GR0 + 0xc00 + 4 * (i))
++#define CBAR(i)		(GR1 + 4 * (i))
++#define CBA2R(i)	(GR1 + 0x800 + 4 * (i))
++#define CB(i)		(GR0 + SZ_512K + SZ_4K * (i))
++#define SMR_VALID	BIT(31)
++#define FAULT		(2U << 16)
++#define TRANS_MASK	GENMASK(17, 16)
++#define UFS_MATCH	(SMR_VALID | 0x60U)
++#define GROUPS		116
++#define BANKS		81
++
++/* 181cf geometry. AArch64 S1, ASID16, TTBR0 only, 4K, WBWA, ISH,
++ * 40-bit IOVA, 36-bit IPA. Unmapped pages fault. No context fault IRQ
++ * is routed by this loader, so check the sticky FSR at each boundary.
++ */
++#define S1_CBAR		(BIT(16) | (0xfU << 12) | (3U << 8))
++#define CBAR_KIND	(GENMASK(17, 16) | BIT(10))
++#define CBAR_REGIME	(CBAR_KIND | GENMASK(7, 0))
++#define CBAR_USED	(CBAR_REGIME | GENMASK(15, 12) | GENMASK(9, 8))
++#define VA64		BIT(0)
++#define TCR2		((7U << 15) | BIT(4) | 1)
++#define TCR2_USED	(GENMASK(17, 15) | BIT(4) | GENMASK(3, 0))
++#define TCR		(BIT(23) | (3U << 12) | BIT(10) | BIT(8) | 24)
++#define TCR_USED	(GENMASK(23, 22) | GENMASK(15, 7) | GENMASK(5, 0))
++#define TCR_EAE		BIT(31)
++#define MAIR0		0xff00U
++#define SCTLR		(BIT(12) | BIT(5) | BIT(2) | BIT(1) | BIT(0))
++#define SCTLR_M		BIT(0)
++/* HUPCF, CFCFG, CFIE, CFRE, E, M. No context IRQ or stall handling. */
++#define SCTLR_POLICY	(GENMASK(8, 4) | SCTLR_M)
++#define ACTLR		0x04
++#define CPRE		BIT(1)
++#define TTBR0		0x20
++#define TTBR1		0x28
++#define TTBR_ASID	GENMASK_ULL(63, 48)
++#define FSR		0x58
++#define FSR_FAULT	(GENMASK(31, 30) | GENMASK(8, 1))
++#define TLBIALL		0x618
++#define TLBIASID	0x610
++#define TLBSYNC		0x7f0
++#define TLBSTATUS	0x7f4
++
++struct peer {
++	u32 bar, a2, ctl;
++	bool used;
++};
++
++/* Pre-attach stability snapshot only. Never walk or replay old roots.
++ */
++struct bank_image {
++	u32 ctl, actlr, bar, a2, tcr, tcr2, mair0, mair1;
++	u64 ttbr0, ttbr1;
++};
++
++static struct {
++	struct ylp_lease *owner;
++	unsigned int group, bank;
++	ulong cb;
++	u64 root, asid;
++	u32 old_route, cr;
++	struct { u32 match, route; } slot[GROUPS];
++	struct peer peer[BANKS];
++	struct bank_image old;
++	bool inherited, prepared, attached, drained;
++	int error;
++} s1;
++
++static bool classic(u32 cr)
++{
++	return (cr & (BIT(31) | BIT(30) | BIT(10) | BIT(3) | BIT(0))) == BIT(10);
++}
++
++static int geometry(bool trace)
++{
++	u32 cr, id0, id1, id2;
++
++	cr = readl(GR0);
++	if (trace)
++		ylp_smmu_read_done(0);
++	id0 = readl(GR0 + 0x20);
++	if (trace)
++		ylp_smmu_read_done(1);
++	id1 = readl(GR0 + 0x24);
++	if (trace)
++		ylp_smmu_read_done(2);
++	id2 = readl(GR0 + 0x28);
++	if (trace)
++		ylp_smmu_read_done(3);
++
++	/* Already enabled. Require unmatched stream fault, classic SMR
++	 * format and the observed S1-only instance with 8-bit VMIDs.
++	 */
++	if (!classic(cr) ||
++	    (id0 & (GENMASK(30, 27) | 0xff)) != (BIT(30) | BIT(27) | GROUPS) ||
++	    (id1 & (GENMASK(31, 28) | GENMASK(23, 16) | 0xff)) !=
++	    ((6U << 28) | BANKS) || (id2 & 0x9f0f) != 0x1201)
++		return -EOPNOTSUPP;
++	return 0;
++}
++
++static bool covers_ufs(u32 match)
++{
++	return !((match ^ 0x60) & 0xffff & ~((match >> 16) & 0x7fff));
++}
++
++/* Snapshot only live SMR/S2CR pairs and the controls of their routed
++ * banks. No inherited roots or descriptor addresses are consumed. One
++ * guest allocator runs from reservation through Linux entry. Recheck
++ * against the snapshot after stopping HCI and just before publication.
++ */
++static int routes(bool first)
++{
++	struct ylp_cb0_report r = {};
++	unsigned int i, refs[BANKS] = {};
++
++	r.cr0 = readl(GR0);
++	if (!classic(r.cr0) || (!first && r.cr0 != s1.cr))
++		return -ESTALE;
++	for (i = 0; i < GROUPS; i++) {
++		u32 match = readl(SMR(i)), route = 0;
++
++		/* After drain our own slot must be invalid. Every other
++		 * route must still match the original inventory.
++		 */
++		if (s1.drained && i == s1.group) {
++			if (match || readl(S2CR(i)) != s1.old_route)
++				return -ESTALE;
++			continue;
++		}
++		if (match & SMR_VALID) {
++			route = readl(S2CR(i));
++			if ((match & BIT(15)) || (route & ~0x030300ffU) ||
++			    (route & TRANS_MASK) == TRANS_MASK)
++				return -EIO;
++			if (covers_ufs(match)) {
++				if (first && !r.hits)
++					ylp_smmu_match(i, match, route, BANKS);
++				r.hits++;
++			}
++			if (!(route & TRANS_MASK)) {
++				if ((route & 0xff) >= BANKS)
++					return -ERANGE;
++				refs[route & 0xff]++;
++			}
++		}
++		if (first) {
++			s1.slot[i].match = match;
++			s1.slot[i].route = route;
++		} else if (s1.slot[i].match != match || s1.slot[i].route != route) {
++			return -ESTALE;
++		}
++	}
++
++	/* Only D4's exact slot 0 TRANS -> CB0 may change. Retain the
++	 * original vacant FAULT slot path when no rule covers this SID.
++	 */
++	if (r.hits && (r.hits != 1 || s1.slot[0].match != UFS_MATCH ||
++		       s1.slot[0].route || refs[0] != 1))
++		return -EBUSY;
++	r.refs = refs[0];
++	for (i = 0; i < BANKS; i++) {
++		struct peer *p = &s1.peer[i];
++		u32 bar, a2, ctl;
++
++		if (!refs[i])
++			continue;
++		bar = readl(CBAR(i));
++		a2 = readl(CBA2R(i));
++		/* Non-Hyp, non-monitor, AArch64 S1 only (entry181d). */
++		if ((bar & CBAR_KIND) != BIT(16) || a2 != VA64)
++			return -EOPNOTSUPP;
++		ctl = readl(CB(i));
++		if (ctl == ~0U)
++			return -EIO;
++		if (first) {
++			p->bar = bar;
++			p->a2 = a2;
++			p->ctl = ctl;
++			p->used = true;
++		} else if (bar != p->bar || a2 != p->a2 || ctl != p->ctl) {
++			return -ESTALE;
++		}
++		/* VMID 0 global entries can match across ASIDs. Do not
++		 * invalidate an active peer's entries or risk its refills.
++		 */
++		if (!(bar & 0xff) && (ctl & SCTLR_M))
++			r.live++;
++	}
++	if (r.hits) {
++		r.cbar = s1.peer[0].bar;
++		r.cba2r = s1.peer[0].a2;
++		r.sctlr = s1.peer[0].ctl;
++		if (first)
++			ylp_cb0_show(&r);
++		if (r.cbar & 0xff)
++			return -EOPNOTSUPP;
++	}
++	if (r.live)
++		return -EADDRINUSE;
++	if (readl(GR0) != r.cr0)
++		return -ESTALE;
++	if (first) {
++		s1.cr = r.cr0;
++		s1.inherited = r.hits;
++	}
++	return 0;
++}
++
++static bool faulted(ulong cb)
++{
++	/* Linux ARM_SMMU_CB_FSR_FAULT excludes FORMAT (including 0x400). */
++	return readl(cb + FSR) & FSR_FAULT;
++}
++
++/* Linux arm_smmu_write_context_bank uses 32-bit TTBR accesses only
++ * for short-descriptor S1. CONTEXTIDR is never touched by our A64 S1.
++ */
++static bool short_s1(const struct bank_image *b)
++{
++	return (b->bar & CBAR_KIND) == BIT(16) &&
++	       !(b->a2 & VA64) && !(b->tcr & TCR_EAE);
++}
++
++/* Linux frees a context by disabling it and releasing its bitmap bit.
++ * Neither TTBR has to be zero. Our guest allocator excludes live routes,
++ * enabled contexts, reserved banks, foreign regimes, faults and busy
++ * banks. Capture inactive state for the post-HCI comparison.
++ */
++static enum ylp_bank_skip sample_bank(unsigned int i, struct bank_image *b)
++{
++	ulong cb = CB(i);
++
++	if (s1.peer[i].used)
++		return YLP_CB_ROUTED;
++	b->ctl = readl(cb);
++	if (b->ctl == ~0U)
++		return YLP_CB_INVALID;
++	if (b->ctl & SCTLR_M)
++		return YLP_CB_ENABLED;
++	b->bar = readl(CBAR(i));
++	b->a2 = readl(CBA2R(i));
++	if (b->bar == ~0U || b->a2 == ~0U)
++		return YLP_CB_INVALID;
++	/* Reset or ordinary S1, VMID 0, no Hyp/monitor or nested regime.
++	 * The instance is S1-only and uses 8-bit VMIDs (geometry).
++	 */
++	if (((b->bar & CBAR_REGIME) && (b->bar & CBAR_REGIME) != BIT(16)) ||
++	    (b->a2 & ~VA64))
++		return YLP_CB_REGIME;
++	if (faulted(cb))
++		return YLP_CB_FAULT;
++	if (readl(cb + TLBSTATUS) & BIT(0))
++		return YLP_CB_SYNC;
++	b->tcr2 = readl(cb + 0x10);
++	b->tcr = readl(cb + 0x30);
++	if (short_s1(b)) {
++		b->ttbr0 = readl(cb + TTBR0);
++		b->ttbr1 = readl(cb + TTBR1);
++		if (b->ttbr0 == ~0U || b->ttbr1 == ~0U)
++			return YLP_CB_TTBR;
++	} else {
++		b->ttbr0 = readq(cb + TTBR0);
++		b->ttbr1 = readq(cb + TTBR1);
++		if (b->ttbr0 == ~0ULL || b->ttbr1 == ~0ULL)
++			return YLP_CB_TTBR;
++	}
++	b->mair0 = readl(cb + 0x38);
++	b->mair1 = readl(cb + 0x3c);
++	b->actlr = readl(cb + ACTLR);
++	if (b->tcr == ~0U || b->tcr2 == ~0U || b->actlr == ~0U ||
++	    readl(cb) != b->ctl)
++		return YLP_CB_INVALID;
++	return YLP_CB_FREE;
++}
++
++static bool same_bank(void)
++{
++	struct bank_image current_bank;
++
++	return sample_bank(s1.bank, &current_bank) == YLP_CB_FREE &&
++	       !memcmp(&current_bank, &s1.old, sizeof(current_bank));
++}
++
++static const char *old_format(const struct bank_image *b)
++{
++	if (!(b->bar & CBAR_KIND))
++		return "T00";
++	if (b->a2 & VA64)
++		return "A64";
++	return short_s1(b) ? "S32" : "L32";
++}
++
++static int reserve(void)
++{
++	unsigned int i, sample = 0, ctl = 0, skip[YLP_CB_FREE] = {};
++	struct bank_image b;
++	int rc = routes(true);
++
++	if (!rc)
++		rc = routes(false);
++	if (rc)
++		return rc;
++	if (!s1.inherited) {
++		for (i = 0; i < GROUPS; i++) {
++			u32 route;
++
++			if (s1.slot[i].match)
++				continue;
++			route = readl(S2CR(i));
++			if ((route & TRANS_MASK) == FAULT) {
++				s1.group = i;
++				s1.old_route = route;
++				break;
++			}
++		}
++		if (i == GROUPS) {
++			ylp_s1_issue("NO SLOT");
++			return -ENOSPC;
++		}
++	}
++	/* Never write CB0 or Qualcomm's potential last-bank reservation. */
++	for (i = 1; i < BANKS - 1; i++) {
++		enum ylp_bank_skip why = sample_bank(i, &b);
++		u64 words;
++
++		if (why != YLP_CB_FREE) {
++			if (!sample && why != YLP_CB_ROUTED) {
++				sample = i;
++				ctl = b.ctl;
++			}
++			skip[why]++;
++			continue;
++		}
++		s1.old = b;
++		s1.bank = i;
++		s1.cb = CB(i);
++		s1.asid = (u64)i << 48;
++		ylp_bank_scan(skip, i, b.ctl);
++		words = b.ttbr0 | b.ttbr1;
++		ylp_selected_bank(i, old_format(&b),
++				  !words ? "ZERO" : (words & ~TTBR_ASID) ? "LOW" : "HIGH");
++		return 0;
++	}
++	ylp_bank_scan(skip, sample, ctl);
++	ylp_s1_issue("NO BANK");
++	return -ENOSPC;
++}
++
++static int sync_s1(bool inherited)
++{
++	u32 v;
++	int rc;
++
++	/* The initial CB-local TLBIALL includes VMID 0 global entries.
++	 * All new mappings are nG. Later maintenance targets our ASID.
++	 */
++	dsb();
++	if (inherited)
++		writel(0, s1.cb + TLBIALL);
++	else
++		writel(s1.bank, s1.cb + TLBIASID);
++	writel(~0U, s1.cb + TLBSYNC);
++	rc = readl_poll_sleep_timeout(s1.cb + TLBSTATUS, v, !(v & 1), 1, 100000);
++	dsb();
++	if (!rc && faulted(s1.cb))
++		rc = -EIO;
++	if (rc) {
++		ylp_s1_issue(rc == -EIO ? "FSR" : "TLBSYNC");
++		s1.error = rc;
++	}
++	return rc;
++}
++
++static bool mismatch(const char *field)
++{
++	ylp_s1_issue(field);
++	return false;
++}
++
++static bool s1_format(void)
++{
++	if (readl(CBA2R(s1.bank)) != VA64)
++		return mismatch("CBA2R");
++	if ((readl(CBAR(s1.bank)) & CBAR_USED) != S1_CBAR)
++		return mismatch("CBAR");
++	return true;
++}
++
++static bool policy(bool enabled)
++{
++	u32 target = enabled ? SCTLR : SCTLR & ~SCTLR_M;
++
++	/* Check the actual policy, not implementation readback or the
++	 * ASIDPNE, AFE and TRE hints. Never copy the old policy into S1.
++	 */
++	if ((readl(s1.cb) ^ target) & SCTLR_POLICY)
++		return mismatch("SCTLR");
++	return true;
++}
++
++static bool context(bool enabled)
++{
++	ulong cb = s1.cb;
++
++	if (!s1_format() || !policy(enabled))
++		return false;
++	if (readl(cb + ACTLR) != (s1.old.actlr & ~CPRE))
++		return mismatch("ACTLR");
++	if ((readl(cb + 0x10) ^ TCR2) & TCR2_USED)
++		return mismatch("TCR2");
++	if ((readl(cb + 0x30) ^ TCR) & TCR_USED)
++		return mismatch("TCR");
++	if (readq(cb + TTBR0) != (s1.asid | s1.root) ||
++	    readq(cb + TTBR1) != s1.asid)
++		return mismatch("TTBR");
++	if (readl(cb + 0x38) != MAIR0 || readl(cb + 0x3c))
++		return mismatch("MAIR");
++	if (faulted(cb))
++		return mismatch("FSR");
++	return true;
++}
++
++int ylp_s1_check(struct ylp_lease *l)
++{
++	if (!l || l != s1.owner || !s1.attached || s1.drained)
++		return -EPERM;
++	if (s1.error)
++		return s1.error;
++	if (geometry(false) || readl(GR0) != s1.cr || !context(true) ||
++	    readl(SMR(s1.group)) != UFS_MATCH || readl(S2CR(s1.group)) != s1.bank)
++		return s1.error = -ESTALE;
++	return 0;
++}
++
++int ylp_s1_prepare(struct ylp_lease *l)
++{
++	int rc;
++
++	if (!l || s1.owner || l->sid != 0x60 || l->mask || l->translation_active)
++		return -EPERM;
++	s1.owner = l;
++	ylp_stage(16, "SMMU geometry");
++	rc = geometry(true);
++	if (!rc) {
++		ylp_stage(17, "Reserve SID / bank");
++		rc = reserve();
++	}
++	s1.prepared = !rc;
++	return rc;
++}
++
++int ylp_s1_prepared(struct ylp_lease *l)
++{
++	if (!l || l != s1.owner || !s1.prepared || l->translation_active ||
++	    l->sid != 0x60 || l->mask)
++		return -EPERM;
++	return 0;
++}
++
++static int recheck(void *regs)
++{
++	int rc = geometry(false);
++
++	if (!rc)
++		rc = routes(false);
++	if (rc)
++		return rc;
++	if (readl(SMR(s1.group)) != (s1.inherited ? UFS_MATCH : 0) ||
++	    readl(S2CR(s1.group)) != s1.old_route)
++		return -ESTALE;
++	return ylp_hci_stopped(regs) ? 0 : -EBUSY;
++}
++
++int ylp_s1_attach(struct ylp_lease *l, void *regs)
++{
++	ulong cb = s1.cb;
++	int rc = ylp_s1_prepared(l);
++
++	if (rc)
++		return rc;
++	s1.prepared = false;
++	ylp_stage(27, "Stopped / recheck S1");
++	rc = recheck(regs);
++	if (rc)
++		return rc;
++	if (!same_bank()) {
++		ylp_s1_issue("CHANGED");
++		return -ESTALE;
++	}
++	rc = ylp_pages_init(&s1.root);
++	if (rc)
++		return rc;
++
++	/* HCI is stopped. Keep the legacy route untouched until the
++	 * unreferenced bank has a synchronized, empty S1 domain. With
++	 * M=0, first retire possible old global entries for VMID 0.
++	 */
++	ylp_stage(28, "Private S1 / sync");
++	writel(VA64, CBA2R(s1.bank));
++	writel(S1_CBAR, CBAR(s1.bank));
++	dsb();
++	if (!s1_format())
++		return -EIO;
++	if (readl(cb) & SCTLR_M) {
++		ylp_s1_issue("SCTLR");
++		return -ESTALE;
++	}
++	rc = sync_s1(true);
++	if (rc)
++		return rc;
++	/* MMU-500 erratum workaround on this bank only. Do not unlock
++	 * global cache controls or touch any other client's ACTLR.
++	 */
++	if (s1.old.actlr & CPRE) {
++		writel(s1.old.actlr & ~CPRE, cb + ACTLR);
++		if (readl(cb + ACTLR) != (s1.old.actlr & ~CPRE)) {
++			ylp_s1_issue("CPRE");
++			return -EACCES;
++		}
++	}
++
++	/* arm_smmu_write_context_bank(): TCR2/TCR select the TTBR format,
++	 * then both roots, both MAIR words and finally SCTLR.M. Check the
++	 * complete configuration once disabled and again before publishing.
++	 */
++	writel(TCR2, cb + 0x10);
++	writel(TCR, cb + 0x30);
++	writeq(s1.root | s1.asid, cb + TTBR0);
++	writeq(s1.asid, cb + TTBR1);
++	writel(MAIR0, cb + 0x38);
++	writel(0, cb + 0x3c);
++	writel(SCTLR & ~SCTLR_M, cb);
++	dsb();
++	if (!context(false))
++		return -EIO;
++	writel(SCTLR, cb);
++	dsb();
++	if (!context(true))
++		return -EIO;
++	rc = sync_s1(false);
++	if (rc)
++		return rc;
++
++	ylp_stage(29, "Publish / check SID");
++	rc = recheck(regs);
++	if (rc)
++		return rc;
++	if (!context(true))
++		return -ESTALE;
++	/* Break before make. Unmatched streams fault under the checked
++	 * global policy. Never change an S2CR with a valid match.
++	 */
++	if (s1.inherited) {
++		writel(0, SMR(s1.group));
++		dsb();
++		if (readl(SMR(s1.group)) || readl(S2CR(s1.group)) != s1.old_route)
++			return -EIO;
++	}
++	writel(s1.bank, S2CR(s1.group));
++	if (readl(S2CR(s1.group)) != s1.bank)
++		return -EIO;
++	writel(UFS_MATCH, SMR(s1.group));
++	dsb();
++	s1.attached = true;
++	rc = ylp_s1_check(l);
++	if (rc)
++		return rc;
++	l->aperture = SZ_2M;
++	l->end = SZ_4M;
++	l->strict = l->exclusive = l->usb_separate = l->translation_active = true;
++	return 0;
++}
++
++int ylp_s1_map(struct ylp_lease *l, size_t bytes, bool data, struct ylp_mapping *m)
++{
++	int rc = ylp_s1_check(l);
++
++	if (!rc)
++		rc = ylp_pages_map(bytes, data, m);
++	if (!rc)
++		rc = sync_s1(false);
++	return rc ? rc : ylp_s1_check(l);
++}
++
++/* ylp_stop_lists has already matched every submitted command to both
++ * completion and return, stopped TR/TM/HCE and handed back the IRQ.
++ * Block new translations before invalidating the whole private ASID.
++ */
++int ylp_s1_drain(struct ylp_lease *l)
++{
++	int rc = ylp_s1_check(l);
++
++	if (rc)
++		return rc;
++	writel(0, SMR(s1.group));
++	dsb();
++	if (readl(SMR(s1.group)))
++		return s1.error = -EIO;
++	writel(s1.old_route, S2CR(s1.group));
++	if (readl(S2CR(s1.group)) != s1.old_route)
++		return s1.error = -EIO;
++	ylp_release_mark(YLP_REL_TLB);
++	rc = sync_s1(false);
++	if (!rc) {
++		s1.drained = true;
++		l->translation_active = false;
++	}
++	return rc;
++}
++
++static int stopped(struct ylp_lease *l)
++{
++	if (!l || l != s1.owner || !s1.attached || !s1.drained || s1.error)
++		return -EPERM;
++	if (geometry(false) || readl(GR0) != s1.cr || !context(true) ||
++	    readl(SMR(s1.group)) || readl(S2CR(s1.group)) != s1.old_route)
++		return s1.error = -ESTALE;
++	return 0;
++}
++
++int ylp_s1_unmap(struct ylp_lease *l, const struct ylp_mapping *m)
++{
++	int rc = stopped(l);
++
++	if (!rc)
++		rc = ylp_pages_remove(m);
++	return rc ? rc : sync_s1(false);
++}
++
++int ylp_s1_detach(struct ylp_lease *l)
++{
++	int rc;
++
++	ylp_release_mark(YLP_REL_PTE);
++	rc = stopped(l);
++	if (!rc)
++		rc = ylp_pages_done();
++	if (!rc)
++		rc = routes(false);
++	if (rc)
++		return rc;
++
++	/* Linux arm_smmu_destroy_domain_context() disables an unassigned
++	 * CB with SCTLR=0. Do not reconstruct an inactive firmware format,
++	 * reinstall opaque TTBRs or turn MMU-500 prefetch back on. All
++	 * leaves are empty, the SID remains unmatched and faults.
++	 */
++	ylp_release_mark(YLP_REL_OFF);
++	writel(0, s1.cb);
++	dsb();
++	if (readl(s1.cb) & SCTLR_M) {
++		ylp_s1_issue("CB ON");
++		return s1.error = -EIO;
++	}
++
++	/* Match free_io_pgtable_ops(): flush our ASID before retiring the
++	 * domain. No new mappings or reuse of the table storage here.
++	 */
++	ylp_release_mark(YLP_REL_SYNC);
++	rc = sync_s1(false);
++	if (rc)
++		return rc;
++	if ((readl(s1.cb) & SCTLR_M) || readl(SMR(s1.group)) ||
++	    readl(S2CR(s1.group)) != s1.old_route || readl(GR0) != s1.cr) {
++		ylp_s1_issue("RELEASE");
++		return s1.error = -ESTALE;
++	}
++	s1.attached = false;
++	s1.owner = NULL;
++	return 0;
++}
+diff --git a/drivers/ufs/ylp_spi.c b/drivers/ufs/ylp_spi.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..c26421f5a838bf13d1d1dc91a0e808c807218070
+--- /dev/null
++++ b/drivers/ufs/ylp_spi.c
+@@ -0,0 +1,385 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Guest GICv3, CPU0, UFS SPI only. The owner must hold the guest GIC
++ * windows and ICC interface, and serialize routing and priority changes
++ * through return. Neither a DT match nor register visibility is a lease.
++ */
++#include <asm/barriers.h>
++#include <asm/gic.h>
++#include <asm/io.h>
++#include <linux/bitops.h>
++#include <linux/errno.h>
++#include <linux/iopoll.h>
++#include <linux/kernel.h>
++#include <linux/libfdt.h>
++#include <linux/stringify.h>
++#include <ylp_platform.h>
++#include "ylp_screen.h"
++
++#define DIST		0x17000000UL
++#define REDIST		0x17080000UL
++#define SPI		265U
++#define INTID		(SPI + 32)
++#define WORD(reg)	(DIST + (reg) + 4 * (INTID / 32))
++#define MASK		BIT(INTID % 32)
++#define ROUTER		(DIST + GICD_IROUTERn + 8 * INTID)
++#define GROUP		WORD(GICD_IGROUPRn)
++#define CONFIG_WORD	(DIST + GICD_ICFGR + 4 * (INTID / 16))
++#define EDGE		BIT(2 * (INTID % 16) + 1)
++#define RWP		BIT(31)
++#define GICD_ISENABLERnE 0x1200
++#define GICD_IPRIORITYRnE 0x2000
++#define SYS(reg) ({ ulong v; asm volatile("mrs %0, " __stringify(reg) : "=r"(v) : : "memory"); v; })
++
++int ylp_spi_prepare(const void *hlos, const void *control);
++int ylp_spi_route(struct ylp_lease *l, u32 intid);
++int ylp_spi_sync(struct ylp_lease *l, u32 intid);
++int ylp_spi_return(struct ylp_lease *l, u32 intid);
++
++static enum { NEW, PREPARED, UNROUTED, HELD, ROUTED, MASKED, RETURNED } phase;
++static struct ylp_lease *owner;
++static u64 saved_route;
++static u32 saved_group, saved_edge;
++
++static bool cells(const void *f, int node, const char *prop, const u32 *expect, int n)
++{
++	int len, i;
++	const fdt32_t *p = fdt_getprop(f, node, prop, &len);
++
++	if (!p || len != n * 4)
++		return false;
++	for (i = 0; i < n; i++)
++		if (fdt32_ld(p + i) != expect[i])
++			return false;
++	return true;
++}
++
++/* Both complete trees have passed fdt_check_full and resource resolution. */
++static bool window(const void *f, const char *path)
++{
++	static const u32 reg[] = { 0, DIST, 0, 0x10000, 0, REDIST, 0, 0x200000 };
++	static const u32 irq[] = { 0, SPI, 4 };
++	const fdt32_t *p;
++	int host, parent, gic, len;
++
++	if (!f)
++		return false;
++	host = fdt_path_offset(f, path);
++	if (host < 0 || !cells(f, host, "interrupts", irq, 3) ||
++	    fdt_getprop(f, host, "interrupts-extended", NULL))
++		return false;
++	for (parent = host; parent >= 0; parent = fdt_parent_offset(f, parent)) {
++		p = fdt_getprop(f, parent, "interrupt-parent", &len);
++		if (p)
++			break;
++	}
++	if (parent < 0 || len != 4)
++		return false;
++	gic = fdt_node_offset_by_phandle(f, fdt32_ld(p));
++	return gic >= 0 && !fdt_node_check_compatible(f, gic, "arm,gic-v3") &&
++	       fdt_getprop(f, gic, "interrupt-controller", NULL) &&
++	       cells(f, gic, "#interrupt-cells", (u32[]){ 3 }, 1) &&
++	       cells(f, gic, "#redistributor-regions", (u32[]){ 1 }, 1) &&
++	       cells(f, gic, "redistributor-stride", (u32[]){ 0, 0x40000 }, 2) &&
++	       cells(f, gic, "reg", reg, ARRAY_SIZE(reg));
++}
++
++int ylp_spi_prepare(const void *hlos, const void *control)
++{
++	if (phase != NEW)
++		return -EALREADY;
++	if (!window(hlos, "/soc/ufshc@1d84000") || !window(control, "/soc@0/ufs@1d84000"))
++		return -EINVAL;
++	phase = PREPARED;
++	return 0;
++}
++
++static bool local(struct ylp_lease *l, u32 intid)
++{
++	return l && l->spi == SPI && intid == INTID && SYS(CurrentEL) == 4 &&
++	       SYS(SPSel) && SYS(daif) == 0x3c0 && !(SYS(sctlr_el1) & 1) &&
++	       !(SYS(mpidr_el1) & 0xff00ffffffUL);
++}
++
++static bool busy(void)
++{
++	return (readl(WORD(GICD_ISPENDRn)) | readl(WORD(GICD_ISACTIVERn))) & MASK;
++}
++
++static int settled(void)
++{
++	u32 val;
++
++	dsb();
++	return readl_poll_sleep_timeout(DIST + GICD_CTLR, val, !(val & RWP), 1, 1000);
++}
++
++/* Refuse competing enabled interrupts that could pass the existing PMR.
++ * No PMR, priority, GICR or global enable changes. Single security
++ * state only, so distributor priorities and ICC_PMR use the same scale.
++ */
++static bool competing(ulong enables, ulong priorities, unsigned int first,
++		      unsigned int limit, ulong pmr)
++{
++	unsigned int i, j;
++
++	for (i = first; i < limit; i += 32) {
++		u32 enabled = readl(enables + i / 8);
++
++		for (j = i; j < i + 32 && j < limit; j++)
++			if ((enabled & BIT(j % 32)) && readb(priorities + j) < pmr)
++				return true;
++	}
++	return false;
++}
++
++static int report(const char *field, u32 value, int rc)
++{
++	ylp_irq_result(field, value, rc);
++	return rc;
++}
++
++/* Match arm64 Linux __raw_read{l,q} for the guest GIC. Use a single
++ * naturally aligned LDR with no base writeback, even when the next
++ * register is nearby. Retain U-Boot's read barrier and LE conversion.
++ */
++static u32 gic_sample(const char *name, unsigned int index, ulong addr)
++{
++	u32 v;
++
++	ylp_irq_read(name);
++	asm volatile("ldr %w0, [%1]" : "=r"(v) : "r"(addr) : "memory");
++	__iormb();
++	v = le32_to_cpu(v);
++	ylp_irq_sample(index, v);
++	return v;
++}
++
++static u64 gic_read64(ulong addr)
++{
++	u64 v;
++
++	asm volatile("ldr %0, [%1]" : "=r"(v) : "r"(addr) : "memory");
++	__iormb();
++	return le64_to_cpu(v);
++}
++
++/* Never change DS, ARE, the global enables or another interrupt.
++ * Check the distributor before accessing the redistributor.
++ */
++static int exclusive(void)
++{
++	u32 ctl = gic_sample("DCTRL", 0, DIST + GICD_CTLR);
++	u32 type = gic_sample("DTYPE", 1, DIST + GICD_TYPER);
++	u64 rd;
++	u32 rctl, wake;
++	unsigned int nr = min(32U * ((type & 31) + 1), 1020U);
++	unsigned int extended = type & BIT(8) ? 32U * ((type >> 27) + 1) : 0;
++	unsigned int ppinum, local_nr = 32;
++	ulong sgi = REDIST + 0x10000;
++	u32 pmr, val;
++	int rc;
++
++	if (ctl == ~0U)
++		return report("DCTRL", ctl, -EIO);
++	if (type == ~0U || nr <= INTID)
++		return report("DTYPE", type, -EOPNOTSUPP);
++	if (ctl & RWP) {
++		rc = settled();
++		ctl = readl(DIST + GICD_CTLR);
++		if (rc || (ctl & RWP))
++			return report("DRWP", ctl, rc ? rc : -EBUSY);
++	}
++	if (!(ctl & BIT(6)))
++		return report("DS", ctl, -EOPNOTSUPP);
++	if (!(ctl & BIT(4)))
++		return report("DARE", ctl, -EOPNOTSUPP);
++	/* D10 inherited DS=1 and ARE=1 with Group 1 disabled. No authority
++	 * over other sources in this group. Select before touching GICR,
++	 * ICC or a single SPI. Never switch modes after submitting anything.
++	 */
++	if (!(ctl & BIT(1))) {
++		ylp_irq_result("POLL", ctl, 0);
++		return YLP_SPI_POLL;
++	}
++	ylp_irq_read("RTYPE");
++	rd = gic_read64(REDIST + GICR_TYPER);
++	ylp_irq_sample(2, (u32)rd);
++	ylp_irq_sample(3, rd >> 32);
++	if (rd >> 32)
++		return report("RAFF", rd >> 32, -EOPNOTSUPP);
++	/* Linux GICR_TYPER_NR_PPIS. Extended PPIs follow the normal
++	 * SGI/PPI bits in the redistributor's SGI frame.
++	 */
++	ppinum = (rd >> 27) & 31;
++	if (ppinum == 1 || ppinum == 2)
++		local_nr += ppinum * 32;
++	rctl = gic_sample("RCTRL", 4, REDIST + GICR_CTLR);
++	if (rctl & BIT(3)) {
++		rc = readl_poll_sleep_timeout(REDIST + GICR_CTLR, rctl, !(rctl & BIT(3)), 1, 1000);
++		if (rc)
++			return report("RRWP", rctl, rc);
++	}
++	if (rctl & BIT(0))
++		return report("RLPI", rctl, -EOPNOTSUPP);
++	wake = gic_sample("WAKER", 5, REDIST + GICR_WAKER);
++	if (wake & BIT(1))
++		return report("RSLEEP", wake, -EOPNOTSUPP);
++	if (wake & BIT(2)) {
++		rc = readl_poll_sleep_timeout(REDIST + GICR_WAKER, wake, !(wake & BIT(2)), 1, 1000);
++		if (rc || (wake & BIT(1)))
++			return report("RWAKE", wake, rc ? rc : -EBUSY);
++	}
++	ylp_irq_read("ICC  ");
++	val = SYS(ICC_SRE_EL1);
++	if (!(val & 1))
++		return report("SRE", val, -EACCES);
++	val = SYS(ICC_IGRPEN1_EL1);
++	if (!(val & 1))
++		return report("CG1", val, -EACCES);
++	pmr = SYS(ICC_PMR_EL1);
++	val = readb(DIST + GICD_IPRIORITYRn + INTID);
++	if (pmr > 255 || val >= pmr)
++		return report("PRI", (val << 16) | pmr, -EBUSY);
++	val = SYS(ICC_RPR_EL1);
++	if (val != 0xff)
++		return report("RPR", val, -EBUSY);
++	val = SYS(ICC_HPPIR1_EL1);
++	if (val != 1023)
++		return report("PEND", val, -EBUSY);
++	ylp_irq_read("CHECK");
++	if (competing(sgi + GICR_ISENABLERn, sgi + GICR_IPRIORITYRn, 0, local_nr, pmr))
++		return report("LOCAL", local_nr, -EBUSY);
++	if (competing(DIST + GICD_ISENABLERn, DIST + GICD_IPRIORITYRn, 32, nr, pmr))
++		return report("SPI", nr, -EBUSY);
++	if (competing(DIST + GICD_ISENABLERnE, DIST + GICD_IPRIORITYRnE, 0, extended, pmr))
++		return report("ESPI", extended, -EBUSY);
++	return 0;
++}
++
++static bool idle(void)
++{
++	return !(readl(WORD(GICD_ISENABLERn)) & MASK) && !busy();
++}
++
++/* The single HLOS distributor owner serializes the two shared words.
++ * Re-read each word, require the expected UFS bit, then verify the entire
++ * result. Never replay an old neighbour's configuration on release.
++ */
++static int configure(ulong addr, u32 mask, u32 before, u32 after)
++{
++	u32 val = readl(addr);
++	int rc;
++
++	if ((val & mask) != before || !idle())
++		return -ESTALE;
++	if (before == after)
++		return 0;
++	val = (val & ~mask) | after;
++	writel(val, addr);
++	rc = settled();
++	if (rc)
++		return rc;
++	return readl(addr) == val && idle() ? 0 : -EIO;
++}
++
++static bool configured(void)
++{
++	return (readl(GROUP) & MASK) && !(readl(CONFIG_WORD) & EDGE);
++}
++
++int ylp_spi_route(struct ylp_lease *l, u32 intid)
++{
++	int rc;
++
++	ylp_irq_read("LOCAL");
++	if (phase != PREPARED || !local(l, intid))
++		return report("LEASE", intid, -EPERM);
++	rc = exclusive();
++	if (rc == YLP_SPI_POLL)
++		phase = UNROUTED;
++	if (rc)
++		return rc;
++	ylp_irq_read("ROUTE");
++	if (!idle())
++		return report("BUSY", intid, -EBUSY);
++	saved_group = readl(GROUP) & MASK;
++	saved_edge = readl(CONFIG_WORD) & EDGE;
++	saved_route = gic_read64(ROUTER);
++	ylp_irq_initial(!!saved_group, !!saved_edge);
++	if (saved_route == ~0ULL)
++		return report("ROUTE", intid, -EIO);
++	owner = l;
++	phase = HELD;
++	/* Both DTs specify level-high SPI 265. Linux programs Group 1
++	 * and level rather than relying on the firmware's initial state.
++	 */
++	rc = configure(GROUP, MASK, saved_group, MASK);
++	if (rc)
++		return report("GROUP", !!(readl(GROUP) & MASK), rc);
++	rc = configure(CONFIG_WORD, EDGE, saved_edge, 0);
++	if (rc)
++		return report("LEVEL", !!(readl(CONFIG_WORD) & EDGE), rc);
++	if (gic_read64(ROUTER) != saved_route || !idle())
++		return report("CHANGED", intid, -ESTALE);
++	if (saved_route)
++		writeq(0, ROUTER);
++	dsb();
++	if (gic_read64(ROUTER) || !configured() || !idle())
++		return report("ROUTE", intid, -EIO);
++	writel(MASK, WORD(GICD_ISENABLERn));
++	rc = settled();
++	if (rc)
++		return report("ENABLE", intid, rc);
++	if (!(readl(WORD(GICD_ISENABLERn)) & MASK) || busy())
++		return report("ENABLE", intid, -EIO);
++	phase = ROUTED;
++	return report("ARMED", intid, 0);
++}
++
++int ylp_spi_sync(struct ylp_lease *l, u32 intid)
++{
++	int rc;
++
++	if (phase != ROUTED || l != owner || !local(l, intid))
++		return -EPERM;
++	if (!configured() || gic_read64(ROUTER) || !(readl(WORD(GICD_ISENABLERn)) & MASK))
++		return -ESTALE;
++	phase = HELD;
++	writel(MASK, WORD(GICD_ICENABLERn));
++	rc = settled();
++	if (rc)
++		return rc;
++	isb();
++	if ((readl(WORD(GICD_ISENABLERn)) & MASK) || busy())
++		return -EBUSY;
++	phase = MASKED;
++	return 0;
++}
++
++int ylp_spi_return(struct ylp_lease *l, u32 intid)
++{
++	int rc;
++
++	if (phase != MASKED || l != owner || !local(l, intid))
++		return -EPERM;
++	if (!configured() || gic_read64(ROUTER) || !idle())
++		return -EBUSY;
++	phase = HELD;
++	if (saved_route)
++		writeq(saved_route, ROUTER);
++	dsb();
++	if (gic_read64(ROUTER) != saved_route || !idle())
++		return -EIO;
++	rc = configure(CONFIG_WORD, EDGE, 0, saved_edge);
++	if (!rc)
++		rc = configure(GROUP, MASK, MASK, saved_group);
++	if (rc)
++		return rc;
++	if (!idle() || (readl(CONFIG_WORD) & EDGE) != saved_edge ||
++	    (readl(GROUP) & MASK) != saved_group)
++		return -ESTALE;
++	phase = RETURNED;
++	owner = NULL;
++	return 0;
++}
+diff --git a/include/ylp_platform.h b/include/ylp_platform.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..c5227cc9567f513a0d9b254af19d5ece8202c51e
+--- /dev/null
++++ b/include/ylp_platform.h
+@@ -0,0 +1,77 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++#ifndef __YLP_PLATFORM_H
++#define __YLP_PLATFORM_H
++
++#include <ylp_boot.h>
++#include <ylp_resources.h>
++
++/* Positive route_spi result, selected before any GIC write. The owner
++ * has not acquired the SPI. Keep UFS IE zero and DAIF masked throughout.
++ */
++#define YLP_SPI_POLL	1
++
++/* Private to the BL, supplied by the owner of this boot's guest resources.
++ * No DT boolean, Linux group ID, or CPU address can serve as an allocation.
++ * All leases and mappings remain held on return, including error exits.
++ */
++struct ylp_lease {
++	struct udevice *rpmh_client, *host;
++	u32 mx_level, mx_active, ref_hz;
++	u32 sid, mask, spi;
++	bool strict, exclusive, usb_separate, translation_active;
++	bool l1d, rails_and_domains, clock_parents, tlmm_output;
++	u64 aperture, end;	/* delegated IOVA bounds, exclusive upper bound */
++};
++
++struct ylp_mapping {
++	void *cpu;
++	u64 iova;
++	size_t bytes;
++};
++
++struct ylp_platform {
++	/* Validate live HLOS authority, resources and range lifetimes, including
++	 * the three output areas. Hold MX/CX, clocks, domains and shared rails.
++	 * TLMM output must already be exclusively owned and configured.
++	 */
++	int (*claim)(const void *hlos, const struct ylp_load_plan *plan,
++		     const struct ylp_resources *request, struct ylp_lease *lease);
++	/* Return the authorized device mapping, never an inferred CPU pointer. */
++	int (*mmio)(struct ylp_lease *lease, u64 phys, size_t bytes, void **virt);
++	/* Check exact route, isolation and absence of conflicting DMA. */
++	int (*check_domain)(struct ylp_lease *lease);
++	/* Fresh, disjoint, coherent BL pages. Complete translation synchronization
++	 * before returning. Data uses DMA_FROM_DEVICE on private zeroed pages.
++	 * S1 permissions allow read/write within those pages (Linux semantics).
++	 */
++	int (*alloc_iova)(struct ylp_lease *lease, size_t bytes, bool data,
++			  struct ylp_mapping *map);
++	/* UFS-DDR and CPU-UFS, average zero. Complete both tagged requests. */
++	int (*icc)(struct ylp_lease *lease, const struct ylp_path *ddr,
++		   const struct ylp_path *cpu);
++#ifdef CONFIG_YLP_ARMD_BOARD
++	/* Authorize this CPU's guest ICC interface and route only this
++	 * exclusive level-high Group 1 interrupt during each wait. No
++	 * competing IRQ may be signalled in the window. Match DT SPI + 32.
++	 * A zero return requires synchronization and return on this CPU.
++	 * YLP_SPI_POLL selects local completion with no IRQ lease.
++	 */
++	int (*route_spi)(struct ylp_lease *lease, u32 intid);
++	/* With IE clear, mask and synchronize this SPI before stopping SDB. */
++	int (*sync_spi)(struct ylp_lease *lease, u32 intid);
++	int (*return_spi)(struct ylp_lease *lease, u32 intid);
++	/* Prove all transactions retired, independent of controller readback.
++	 * Revoke exactly this allocation and wait for translation completion.
++	 * Failed operations retain pages. Do not destroy another stream.
++	 */
++	int (*drain_dma)(struct ylp_lease *lease);
++	int (*unmap_sync)(struct ylp_lease *lease, const struct ylp_mapping *map);
++#else
++	int (*claim_spi)(struct ylp_lease *lease, void (*isr)(void *), void *ctx);
++#endif
++};
++
++/* Return with the verified files resident and resources held. No branch here. */
++int ylp_board_read(const void *hlos, size_t size, const struct ylp_load_plan *plan,
++		   const struct ylp_platform *platform);
++#endif

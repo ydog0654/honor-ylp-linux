@@ -15,6 +15,12 @@ notices, copyright lines and SPDX identifiers with each file.
   checksums describe the build. [CREDITS](kernel/CREDITS) records original
   authors and trailers for third-party contributions. Those reviews and
   sign-offs apply to the original changes only.
+* **u-boot/** — Keep each changed file's original copyright and SPDX
+  terms, including GPL-2.0-only and GPL-2.0-or-later where marked. See the
+  upstream [COPYING](https://github.com/u-boot/u-boot/blob/e82ab63cb18f9abefde245ac9757e112749dcabf/COPYING)
+  and [Licenses](https://github.com/u-boot/u-boot/tree/e82ab63cb18f9abefde245ac9757e112749dcabf/Licenses).
+  The shell scripts and host read test specify GPL-2.0-only. The U-Boot
+  shell expression, configuration and manifests describe the build.
 * **pogo/** — GPL-2.0-only as marked in the Python sources.
 * **tools/** — The preparation, build, DT check and test scripts specify
   GPL-2.0-only. The diagnostic helper has no separate license declaration.

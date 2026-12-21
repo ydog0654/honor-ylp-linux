@@ -1,0 +1,2061 @@
+diff --git a/drivers/clk/Makefile b/drivers/clk/Makefile
+index 4b241a9240ac71b2f5c4b9fec5a779eab32fcbed..70208dad60250d96b629c866d3d899f6a4086038 100644
+--- a/drivers/clk/Makefile
++++ b/drivers/clk/Makefile
+@@ -44,6 +44,8 @@ obj-$(CONFIG_CLK_MVEBU) += mvebu/
+ obj-$(CONFIG_CLK_OCTEON) += clk_octeon.o
+ obj-$(CONFIG_CLK_OWL) += owl/
+ obj-$(CONFIG_CLK_QCOM) += qcom/
++obj-$(CONFIG_YLP_ARMD_BOARD) += clk-ylp-rpmh.o
++obj-$(CONFIG_YLP_ARMD_BOARD) += clk-ylp-gcc.o
+ obj-$(CONFIG_CLK_RENESAS) += renesas/
+ obj-$(CONFIG_$(PHASE_)CLK_RS9_PCIE) += clk-renesas-pcie.o
+ obj-$(CONFIG_$(PHASE_)CLK_SCMI) += clk_scmi.o
+diff --git a/drivers/clk/clk-ylp-gcc.c b/drivers/clk/clk-ylp-gcc.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..fa1c11829b7068aecd3fa6383c6fef5b915cb95c
+--- /dev/null
++++ b/drivers/clk/clk-ylp-gcc.c
+@@ -0,0 +1,329 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Kaanapali, YLP-W00 ARMd. Based on Linux af583e3b drivers/clk/qcom/
++ * gcc-kaanapali.c, gdsc.c and clk-alpha-pll.c. One AP CPU, one owner.
++ * ylp_suppliers holds CX/MX NOM and L1D before requesting power. The
++ * two domains and GPLL4 stay pinned through stopped-v1. Local UFS
++ * branches, RCGs, BCR and TCSR are exclusively ylp_clocks.c's job.
++ */
++#include <asm/io.h>
++#include <clk-uclass.h>
++#include <dm.h>
++#include <dm/device-internal.h>
++#include <dt-bindings/clock/qcom,kaanapali-gcc.h>
++#include <dt-bindings/clock/qcom,rpmh.h>
++#include <dt-bindings/power/qcom,rpmhpd.h>
++#include <linux/bitops.h>
++#include <linux/delay.h>
++#include <linux/err.h>
++#include <linux/errno.h>
++#include <mapmem.h>
++#include <power-domain-uclass.h>
++#include <ylp_rpmh.h>
++
++#define PLL4_MODE	0x4000
++#define PLL4_L		0x4010
++#define PLL4_ALPHA	0x4014
++#define PLL4_USER	0x4018
++#define PLL4_FSM	BIT(25)
++#define PLL4_RUNNING	(BIT(31) | BIT(0)) /* LOCK_DET and OUTCTRL */
++#define PLL4_VOTES	0x52020
++#define PLL4_AP		BIT(4)
++#define PLL4_HZ		805999804UL
++
++#define GDSC_WAITS	GENMASK(23, 12)
++#define GDSC_OVERRIDE	(BIT(2) | BIT(1)) /* SW_OVERRIDE or HW_CONTROL */
++#define GDSC_COLLAPSE	BIT(0)
++#define GDSC_RETAIN	BIT(11)
++#define GDSC_UP		BIT(16)
++#define GDSC_DOWN	BIT(15)
++#define UFS_DOMAINS	(BIT(GCC_UFS_PHY_GDSC) | BIT(GCC_UFS_MEM_PHY_GDSC))
++
++struct ylp_gcc {
++	void __iomem *base;
++	struct clk div, cxo;
++	u32 domains;
++	bool voted;
++	int error;
++};
++
++/* Both GDSCs are software controlled, non-votable and POLL_CFG_GDSCR.
++ * EN_REST_WAIT, EN_FEW_WAIT, CLK_DIS_WAIT are 2/2/f and 2/2/2.
++ */
++static const struct {
++	u32 offset, waits;
++} gdsc[] = {
++	[GCC_UFS_PHY_GDSC] = { 0x77004, 0x22f000 },
++	[GCC_UFS_MEM_PHY_GDSC] = { 0x9e000, 0x222000 },
++};
++
++static int domain_request(struct power_domain *pd)
++{
++	return pd->id == GCC_UFS_PHY_GDSC || pd->id == GCC_UFS_MEM_PHY_GDSC ?
++	       0 : -ENOENT;
++}
++
++static int domain_check(struct ylp_gcc *gcc, unsigned int id)
++{
++	void __iomem *reg = gcc->base + gdsc[id].offset;
++	u32 mask = GDSC_WAITS | GDSC_OVERRIDE | GDSC_COLLAPSE | GDSC_RETAIN;
++
++	if ((readl(reg) & mask) != (gdsc[id].waits | GDSC_RETAIN) ||
++	    (readl(reg + 4) & (GDSC_UP | GDSC_DOWN)) != GDSC_UP)
++		return -EHOSTDOWN;
++	return 0;
++}
++
++static int domain_on(struct power_domain *pd)
++{
++	struct ylp_gcc *gcc = dev_get_priv(pd->dev->parent);
++	void __iomem *reg;
++	u32 ctrl, state, next;
++	unsigned int left, id = pd->id;
++	int rc = domain_request(pd);
++
++	if (rc || gcc->error)
++		return rc ? rc : gcc->error;
++	if (gcc->domains & BIT(id))
++		return gcc->error = domain_check(gcc, id);
++	reg = gcc->base + gdsc[id].offset;
++	ctrl = readl(reg);
++	state = readl(reg + 4) & (GDSC_UP | GDSC_DOWN);
++	/* Do not take over hardware control or a transition in flight. */
++	if ((ctrl & GDSC_OVERRIDE) ||
++	    state != (ctrl & GDSC_COLLAPSE ? GDSC_DOWN : GDSC_UP))
++		return gcc->error = -ESTALE;
++
++	next = (ctrl & ~GDSC_WAITS) | gdsc[id].waits;
++	if (next != ctrl) {
++		writel(next, reg);
++		ctrl = readl(reg);
++		if ((ctrl ^ next) & (GDSC_WAITS | GDSC_OVERRIDE | GDSC_COLLAPSE))
++			return gcc->error = -EIO;
++	}
++	/* Never pulse collapse on an already running domain. */
++	if (ctrl & GDSC_COLLAPSE) {
++		writel(ctrl & ~GDSC_COLLAPSE, reg);
++		for (left = 2000; left; left--) {
++			if ((readl(reg + 4) & (GDSC_UP | GDSC_DOWN)) == GDSC_UP)
++				break;
++			udelay(1);
++		}
++		if (!left)
++			return gcc->error = -ETIMEDOUT;
++		udelay(1);
++	}
++	ctrl = readl(reg);
++	if ((ctrl & (GDSC_WAITS | GDSC_OVERRIDE | GDSC_COLLAPSE)) != gdsc[id].waits)
++		return gcc->error = -EIO;
++	if (!(ctrl & GDSC_RETAIN))
++		writel(ctrl | GDSC_RETAIN, reg);
++	rc = domain_check(gcc, id);
++	if (rc)
++		return gcc->error = rc;
++	gcc->domains |= BIT(id);
++	return 0;
++}
++
++static int domain_off(struct power_domain *pd)
++{
++	/* power_domain_off() translates -EBUSY into success. */
++	return domain_request(pd) ? -ENOENT : -EPERM;
++}
++
++static const struct power_domain_ops ylp_power_ops = {
++	.request = domain_request,
++	.on = domain_on,
++	.off = domain_off,
++};
++
++U_BOOT_DRIVER(ylp_gcc_power) = {
++	.name = "ylp_gcc_power",
++	.id = UCLASS_POWER_DOMAIN,
++	.ops = &ylp_power_ops,
++	.flags = DM_FLAG_DEFAULT_PD_CTRL_OFF,
++};
++
++static int pll_probe(struct udevice *dev)
++{
++	struct ylp_gcc *gcc = dev_get_priv(dev->parent);
++	int rc = clk_get_by_index(dev, 0, &gcc->div);
++
++	if (rc)
++		return rc;
++	if (!ofnode_equal(dev_ofnode(gcc->div.dev), ofnode_path("/clocks/bi-tcxo-div2")))
++		return -ENODEV;
++	rc = clk_get_by_index(gcc->div.dev, 0, &gcc->cxo);
++	if (rc)
++		return rc;
++	return clk_get_id(&gcc->cxo) == RPMH_CXO_CLK ? 0 : -EINVAL;
++}
++
++static int pll_request(struct clk *clk)
++{
++	return clk_get_id(clk) == GCC_GPLL4 ? 0 : -ENOENT;
++}
++
++static int pll_check(struct ylp_gcc *gcc)
++{
++	void __iomem *base = gcc->base;
++	int rc;
++
++	if (gcc->domains != UFS_DOMAINS)
++		return -EACCES;
++	rc = domain_check(gcc, GCC_UFS_PHY_GDSC);
++	if (!rc)
++		rc = domain_check(gcc, GCC_UFS_MEM_PHY_GDSC);
++	if (!rc)
++		rc = ylp_rpmh_clock_held(&gcc->cxo);
++	if (rc)
++		return rc;
++	if (!(readl(base + PLL4_USER) & PLL4_FSM))
++		return -EOPNOTSUPP;
++	if (gcc->voted && (!(readl(base + PLL4_VOTES) & PLL4_AP) ||
++	    (readl(base + PLL4_MODE) & PLL4_RUNNING) != PLL4_RUNNING))
++		return -EHOSTDOWN;
++	return 0;
++}
++
++static ulong pll_rate(struct clk *clk)
++{
++	struct ylp_gcc *gcc = dev_get_priv(clk->dev->parent);
++	u32 l, alpha;
++	ulong parent;
++	int rc = pll_request(clk);
++
++	if (rc || gcc->error)
++		return rc ? rc : gcc->error;
++	if (gcc->voted) {
++		rc = pll_check(gcc);
++		if (rc)
++			return rc;
++	}
++	parent = clk_get_rate(&gcc->div);
++	if (IS_ERR_VALUE(parent))
++		return parent;
++	if (parent != 19200000)
++		return -ERANGE;
++	/* Taycan EKO T uses Lucid EVO's low 16-bit L and Q16 alpha.
++	 * entry181ad saw L=0x00480029, alpha=0xfaaa. Never retune the PLL.
++	 */
++	l = readl(gcc->base + PLL4_L) & 0xffff;
++	alpha = readl(gcc->base + PLL4_ALPHA);
++	return (u64)parent * l + (((u64)parent * alpha) >> 16);
++}
++
++static int pll_enable(struct clk *clk)
++{
++	struct ylp_gcc *gcc = dev_get_priv(clk->dev->parent);
++	void __iomem *base = gcc->base;
++	unsigned int left;
++	u32 vote;
++	ulong hz;
++	int rc = pll_request(clk);
++
++	if (rc || gcc->error)
++		return rc ? rc : gcc->error;
++	rc = pll_check(gcc);
++	if (rc)
++		return gcc->error = rc;
++	hz = pll_rate(clk);
++	if (IS_ERR_VALUE(hz) || hz != PLL4_HZ)
++		return gcc->error = IS_ERR_VALUE(hz) ? (long)hz : -ERANGE;
++	if (gcc->voted)
++		return 0;
++
++	/* Other masters can keep LOCK asserted without the AP vote.
++	 * Read back our own vote even if it was inherited. OPMODE.RUN
++	 * can read zero on this board in FSM mode.
++	 */
++	vote = readl(base + PLL4_VOTES);
++	if (!(vote & PLL4_AP))
++		writel(vote | PLL4_AP, base + PLL4_VOTES);
++	if (!(readl(base + PLL4_VOTES) & PLL4_AP))
++		return gcc->error = -EIO;
++	for (left = 1500; left; left--) {
++		if ((readl(base + PLL4_MODE) & PLL4_RUNNING) == PLL4_RUNNING)
++			break;
++		udelay(1);
++	}
++	if (!left)
++		return gcc->error = -ETIMEDOUT;
++	gcc->voted = true;
++	return gcc->error = pll_check(gcc);
++}
++
++static int pll_disable(struct clk *clk)
++{
++	return pll_request(clk) ? -ENOENT : -EPERM;
++}
++
++static const struct clk_ops ylp_pll_ops = {
++	.request = pll_request,
++	.enable = pll_enable,
++	.disable = pll_disable,
++	.get_rate = pll_rate,
++};
++
++U_BOOT_DRIVER(ylp_gcc_clk) = {
++	.name = "ylp_gcc_clk",
++	.id = UCLASS_CLK,
++	.probe = pll_probe,
++	.ops = &ylp_pll_ops,
++	.flags = DM_FLAG_DEFAULT_PD_CTRL_OFF,
++};
++
++static int gcc_probe(struct udevice *dev)
++{
++	struct ylp_gcc *gcc = dev_get_priv(dev);
++	struct ofnode_phandle_args pd;
++	fdt_size_t size;
++	fdt_addr_t addr = dev_read_addr_size_index(dev, 0, &size);
++	int rc;
++
++	if (addr != 0x100000 || size != 0x1f4200 ||
++	    dev_read_u32_default(dev, "#clock-cells", 0) != 1 ||
++	    dev_read_u32_default(dev, "#power-domain-cells", 0) != 1)
++		return -EINVAL;
++	rc = dev_read_phandle_with_args(dev, "power-domains", "#power-domain-cells",
++					0, 0, &pd);
++	if (rc)
++		return rc;
++	if (pd.args_count != 1 || pd.args[0] != RPMHPD_CX ||
++	    !ofnode_is_enabled(pd.node) ||
++	    !ofnode_device_is_compatible(pd.node, "qcom,kaanapali-rpmhpd"))
++		return -ENODEV;
++	gcc->base = map_sysmem(addr, size);
++	return IS_ERR_OR_NULL(gcc->base) ? -EFAULT : 0;
++}
++
++static int gcc_bind(struct udevice *dev)
++{
++	struct udevice *clk;
++	int rc;
++
++	rc = device_bind(dev, DM_DRIVER_GET(ylp_gcc_clk), "ylp_gcc_clk",
++			 NULL, dev_ofnode(dev), &clk);
++	if (rc)
++		return rc;
++	rc = device_bind(dev, DM_DRIVER_GET(ylp_gcc_power), "ylp_gcc_power",
++			 NULL, dev_ofnode(dev), NULL);
++	if (rc)
++		device_unbind(clk);
++	return rc;
++}
++
++static const struct udevice_id gcc_ids[] = {
++	{ .compatible = "qcom,kaanapali-gcc" },
++	{}
++};
++
++U_BOOT_DRIVER(ylp_gcc) = {
++	.name = "ylp_gcc",
++	.id = UCLASS_NOP,
++	.of_match = gcc_ids,
++	.bind = gcc_bind,
++	.probe = gcc_probe,
++	.priv_auto = sizeof(struct ylp_gcc),
++	.flags = DM_FLAG_DEFAULT_PD_CTRL_OFF,
++};
+diff --git a/drivers/clk/clk-ylp-rpmh.c b/drivers/clk/clk-ylp-rpmh.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..955011ed6c15c253a6e2c691ec38febae21f120f
+--- /dev/null
++++ b/drivers/clk/clk-ylp-rpmh.c
+@@ -0,0 +1,199 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Kaanapali RPMh UFS references, single-CPU ARMd through stopped-v1.
++ * Only the normal (non-AO) CXO and LN_BB_CLK3 consumers are supported.
++ * Keep their aggregate on until Linux takes over. No sleep entry in BL.
++ */
++#include <clk-uclass.h>
++#include <dm.h>
++#include <dm/device-internal.h>
++#include <dt-bindings/clock/qcom,rpmh.h>
++#include <linux/err.h>
++#include <linux/kernel.h>
++#include <soc/qcom/cmd-db.h>
++#include <soc/qcom/rpmh.h>
++#include <ylp_rpmh.h>
++
++extern U_BOOT_DRIVER(qcom_rpmh_rsc);
++extern U_BOOT_DRIVER(ylp_rpmh_clk);
++
++/* Kaanapali clk-rpmh.c: a 76.8 MHz board XO and two /2 outputs.
++ * Command DB offsets are resource-relative. They are not MMIO offsets.
++ */
++static const struct {
++	const char *key;
++	u32 id, slave, offset, on;
++} ylp_rpmh_refs[] = {
++	{ "xo.lvl", RPMH_CXO_CLK, CMD_DB_HW_ARC, 0, 3 },
++	{ "C8A_E0", RPMH_LN_BB_CLK3, CMD_DB_HW_VRM, 4, 1 },
++};
++
++struct ylp_vote {
++	struct tcs_cmd active;
++	u32 sleep, wake, users;
++};
++
++struct ylp_clocks_priv {
++	struct clk xo;
++	struct ylp_vote vote[ARRAY_SIZE(ylp_rpmh_refs)];
++	int error;
++};
++
++static int ref_index(ulong id)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(ylp_rpmh_refs); i++)
++		if (ylp_rpmh_refs[i].id == id)
++			return i;
++	return -ENOENT;
++}
++
++static int ylp_ref_request(struct clk *clk)
++{
++	int i = ref_index(clk->id);
++
++	return i < 0 ? i : 0;
++}
++
++static ulong ylp_ref_rate(struct clk *clk)
++{
++	struct ylp_clocks_priv *p = dev_get_priv(clk->dev);
++	ulong hz;
++	int rc = ylp_ref_request(clk);
++
++	if (rc)
++		return rc;
++	hz = clk_get_rate(&p->xo);
++	if (IS_ERR_VALUE(hz))
++		return hz;
++	if (hz != 76800000)
++		return -ERANGE;
++	return hz / 2;
++}
++
++static int ylp_ref_probe(struct udevice *dev)
++{
++	struct ylp_clocks_priv *p = dev_get_priv(dev);
++	struct udevice *rsc = dev->parent;
++	int rc, i;
++
++	if (!rsc || rsc->driver != DM_DRIVER_GET(qcom_rpmh_rsc) ||
++	    !device_active(rsc) || !dev_get_priv(rsc) ||
++	    dev_read_u32_default(rsc, "qcom,drv-id", ~0U) != 2 ||
++	    dev_read_u32_default(dev, "#clock-cells", 0) != 1)
++		return -ENODEV;
++	rc = clk_get_by_name(dev, "xo", &p->xo);
++	if (rc)
++		return rc;
++	if (!p->xo.dev || !ofnode_equal(dev_ofnode(p->xo.dev), ofnode_path("/clocks/xo-board")))
++		return -ENODEV;
++	for (i = 0; i < ARRAY_SIZE(ylp_rpmh_refs); i++) {
++		const typeof(*ylp_rpmh_refs) *r = &ylp_rpmh_refs[i];
++		u32 base = cmd_db_read_addr(r->key);
++		struct ylp_vote *v = &p->vote[i];
++
++		if (!base || (base & 3) || base > ~0U - r->offset ||
++		    cmd_db_read_slave_id(r->key) != r->slave)
++			return -ENODEV;
++		v->active.addr = base + r->offset;
++		v->active.data = r->on;
++		v->active.wait = 1;
++	}
++	return 0;
++}
++
++int ylp_rpmh_clock_held(const struct clk *clk)
++{
++	struct ylp_clocks_priv *p;
++	const struct ylp_vote *v;
++	int i;
++
++	if (!clk || !clk->dev || clk->dev->driver != DM_DRIVER_GET(ylp_rpmh_clk) ||
++	    !device_active(clk->dev) || !device_active(clk->dev->parent))
++		return -ENODEV;
++	p = dev_get_priv(clk->dev);
++	if (p->error)
++		return p->error;
++	i = ref_index(clk->id);
++	if (i < 0)
++		return i;
++	v = &p->vote[i];
++	return v->users && v->sleep == v->wake && v->wake == ylp_rpmh_refs[i].on ?
++	       0 : -ENODATA;
++}
++
++static int ylp_ref_enable(struct clk *clk)
++{
++	struct ylp_clocks_priv *p = dev_get_priv(clk->dev);
++	struct ylp_vote *v;
++	ulong hz;
++	int rc, i = ref_index(clk->id);
++
++	if (i < 0)
++		return i;
++	if (p->error)
++		return p->error;
++	v = &p->vote[i];
++	if (v->users) {
++		rc = ylp_rpmh_clock_held(clk);
++		if (rc)
++			return rc;
++		if (v->users == ~0U)
++			return -EOVERFLOW;
++		v->users++;
++		return 0;
++	}
++	hz = ylp_ref_rate(clk);
++	if (IS_ERR_VALUE(hz))
++		return p->error = (long)hz;
++	/* For the normal, continuously enabled clocks sleep == wake == on.
++	 * Linux caches both low-power values and is_req_valid() skips equal
++	 * pairs at flush. The only hardware request here is synchronous AMC.
++	 * Never report low-power TCS submission or publish users on failure.
++	 */
++	v->sleep = v->active.data;
++	v->wake = v->active.data;
++	rc = rpmh_write(clk->dev, RPMH_ACTIVE_ONLY_STATE, &v->active, 1);
++	if (rc)
++		return p->error = rc;
++	v->users = 1;
++	return 0;
++}
++
++static int ylp_ref_disable(struct clk *clk)
++{
++	struct ylp_clocks_priv *p = dev_get_priv(clk->dev);
++	struct ylp_vote *v;
++	int rc = ylp_rpmh_clock_held(clk);
++
++	if (rc)
++		return rc;
++	v = &p->vote[ref_index(clk->id)];
++	if (v->users == 1)
++		return -EBUSY; /* Last vote is pinned across the handoff. */
++	v->users--;
++	return 0;
++}
++
++static const struct clk_ops ylp_ref_ops = {
++	.request = ylp_ref_request,
++	.get_rate = ylp_ref_rate,
++	.enable = ylp_ref_enable,
++	.disable = ylp_ref_disable,
++};
++
++static const struct udevice_id ylp_ref_ids[] = {
++	{ .compatible = "qcom,kaanapali-rpmh-clk" },
++	{}
++};
++
++U_BOOT_DRIVER(ylp_rpmh_clk) = {
++	.name = "ylp_rpmh_clk",
++	.id = UCLASS_CLK,
++	.of_match = ylp_ref_ids,
++	.ops = &ylp_ref_ops,
++	.probe = ylp_ref_probe,
++	.priv_auto = sizeof(struct ylp_clocks_priv),
++	.flags = DM_FLAG_DEFAULT_PD_CTRL_OFF,
++};
+diff --git a/drivers/gpio/Makefile b/drivers/gpio/Makefile
+index 020e23c7252556c8869418ea7a2c2d62ca7ba32d..c716646fafd4d27d3cffd73bc0fe83f362a6af61 100644
+--- a/drivers/gpio/Makefile
++++ b/drivers/gpio/Makefile
+@@ -64,6 +64,7 @@ obj-$(CONFIG_PIC32_GPIO)	+= pic32_gpio.o
+ obj-$(CONFIG_OCTEON_GPIO)	+= octeon_gpio.o
+ obj-$(CONFIG_MVEBU_GPIO)	+= mvebu_gpio.o
+ obj-$(CONFIG_MSM_GPIO)		+= msm_gpio.o
++obj-$(CONFIG_YLP_ARMD_BOARD) += ylp-ufs-reset.o
+ obj-$(CONFIG_$(PHASE_)PCF8575_GPIO)	+= pcf8575_gpio.o
+ obj-$(CONFIG_$(PHASE_)QCOM_PMIC_GPIO)	+= qcom_pmic_gpio.o qcom_spmi_gpio.o
+ obj-$(CONFIG_$(PHASE_)SPACEMIT_GPIO)	+= spacemit_gpio.o
+diff --git a/drivers/gpio/ylp-ufs-reset.c b/drivers/gpio/ylp-ufs-reset.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..aadb822fd7ee6c5b56e783a6a94200e4dfad8ebf
+--- /dev/null
++++ b/drivers/gpio/ylp-ufs-reset.c
+@@ -0,0 +1,101 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Kaanapali has a dedicated UFS_RESET output at TLMM + 0xe9000.
++ * No pin mux, input or OE in this group. Reserve it in DM before
++ * ylp_board.c performs the existing timed, read-back checked edges.
++ */
++#include <asm/gpio.h>
++#include <asm/io.h>
++#include <dm.h>
++#include <dt-bindings/gpio/gpio.h>
++#include <linux/err.h>
++#include <mapmem.h>
++
++#define UFS_LINE 217
++
++struct ufs_reset {
++	void __iomem *io;
++};
++
++static int reset_probe(struct udevice *dev)
++{
++	struct gpio_dev_priv *bank = dev_get_uclass_priv(dev);
++	struct ufs_reset *r = dev_get_priv(dev);
++	fdt_size_t len;
++	fdt_addr_t addr = dev_read_addr_size_index(dev, 0, &len);
++
++	if (addr != 0xf100000 || len != 0x300000 ||
++	    !dev_read_bool(dev, "gpio-controller") ||
++	    dev_read_u32_default(dev, "#gpio-cells", 0) != 2)
++		return -ENODEV;
++	r->io = map_sysmem(addr + 0xe9000, sizeof(u32));
++	if (IS_ERR_OR_NULL(r->io))
++		return -EFAULT;
++	bank->gpio_count = UFS_LINE + 1;
++	bank->bank_name = "ylp_ufs";
++	return 0;
++}
++
++static int reset_xlate(struct udevice *dev, struct gpio_desc *desc,
++		       struct ofnode_phandle_args *args)
++{
++	if (args->args_count != 2 || args->args[0] != UFS_LINE ||
++	    args->args[1] != GPIO_ACTIVE_LOW)
++		return -EINVAL;
++	return gpio_xlate_offs_flags(dev, desc, args);
++}
++
++static int reset_read(struct udevice *dev, unsigned int offset)
++{
++	struct ufs_reset *r = dev_get_priv(dev);
++	u32 word;
++
++	if (offset != UFS_LINE)
++		return -ENOENT;
++	word = readl(r->io);
++	if (word == ~0U)
++		return -EIO;
++	return word & 1;
++}
++
++static int reset_request(struct udevice *dev, unsigned int offset, const char *label)
++{
++	int raw = reset_read(dev, offset);
++
++	return raw < 0 ? raw : raw == 1 ? 0 : -ESTALE;
++}
++
++static int reset_function(struct udevice *dev, unsigned int offset)
++{
++	return offset == UFS_LINE ? GPIOF_OUTPUT : -ENOENT;
++}
++
++static int reset_flags(struct udevice *dev, unsigned int offset, ulong flags)
++{
++	/* Ownership only. No pin or polarity changes. */
++	if (flags != GPIOD_ACTIVE_LOW || offset != UFS_LINE)
++		return -EOPNOTSUPP;
++	return reset_request(dev, offset, NULL);
++}
++
++static const struct dm_gpio_ops reset_ops = {
++	.request = reset_request,
++	.xlate = reset_xlate,
++	.get_value = reset_read,
++	.get_function = reset_function,
++	.set_flags = reset_flags,
++};
++
++static const struct udevice_id reset_ids[] = {
++	{ .compatible = "qcom,kaanapali-tlmm" },
++	{}
++};
++
++U_BOOT_DRIVER(ylp_tlmm) = {
++	.name = "ylp_tlmm",
++	.id = UCLASS_GPIO,
++	.of_match = reset_ids,
++	.ops = &reset_ops,
++	.probe = reset_probe,
++	.priv_auto = sizeof(struct ufs_reset),
++	.flags = DM_FLAG_DEFAULT_PD_CTRL_OFF,
++};
+diff --git a/drivers/interconnect/Makefile b/drivers/interconnect/Makefile
+index c9e8077b0f12da5225d4efa1ad371958ceeaf570..70fb0bc4fac850def446117b8b155e98da6c73a4 100644
+--- a/drivers/interconnect/Makefile
++++ b/drivers/interconnect/Makefile
+@@ -6,3 +6,4 @@
+ obj-$(CONFIG_$(PHASE_)INTERCONNECT) += interconnect-uclass.o
+ obj-$(CONFIG_$(PHASE_)INTERCONNECT_SANDBOX) += sandbox-interconnect.o sandbox-interconnect-test.o
+ obj-y += qcom/
++obj-$(CONFIG_YLP_ARMD_BOARD) += ylp-icc.o
+diff --git a/drivers/interconnect/ylp-icc.c b/drivers/interconnect/ylp-icc.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..3175c694b8a7a3593bdc0f0c22b4a7357730f62c
+--- /dev/null
++++ b/drivers/interconnect/ylp-icc.c
+@@ -0,0 +1,337 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * YLP-W00 VB, fixed Kaanapali UFS paths during boot, before icc_sync_state().
++ * Based on Linux 959ea4d7 drivers/interconnect/qcom/{kaanapali,icc-rpmh,
++ * bcm-voter}.c. This voter has no other BL consumers and does not set QoS.
++ */
++#ifdef YLP_HOST
++#include <stdbool.h>
++#include <stdint.h>
++#include <limits.h>
++typedef uint8_t u8;
++typedef uint16_t u16;
++typedef uint32_t u32;
++typedef uint64_t u64;
++#define BIT(n) (1UL << (n))
++#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
++#define min_t(t, x, y) ((t)(x) < (t)(y) ? (t)(x) : (t)(y))
++#define max_t(t, x, y) ((t)(x) > (t)(y) ? (t)(x) : (t)(y))
++#define max(x, y) max_t(u32, x, y)
++#define cpu_to_le32(x) ((u32)(x))
++_Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "BCM commands are LE");
++#include <soc/qcom/tcs.h>
++#else
++#include <dm.h>
++#include <asm/unaligned.h>
++#include <linux/bitops.h>
++#include <linux/err.h>
++#include <linux/errno.h>
++#include <linux/kernel.h>
++#include <dt-bindings/interconnect/qcom,kaanapali-rpmh.h>
++#include <soc/qcom/cmd-db.h>
++#include <soc/qcom/rpmh.h>
++#include <ylp_icc.h>
++#include <ylp_rpmh.h>
++#endif
++#include <dt-bindings/interconnect/qcom,icc.h>
++#include <ylp_resources.h>
++
++#define VOTER_PATH	"/soc@0/rsc@18900000/bcm-voter"
++#define HOST_PATH	"/soc@0/ufs@1d84000"
++#define VOTE_SCALE	1000
++
++/* First-use order matters inside each VCD. Numeric BCMs each cover a
++ * single node. Mask BCMs need only the union of contributing paths.
++ */
++enum bcm_id { SN2, SN0, SH1, SH0, ACV, MC0, CN0, BCM_COUNT };
++
++static const struct {
++	const char *name;
++	u8 width, channels, enable;
++	bool keepalive;
++} spec[BCM_COUNT] = {
++	[SN2] = { "SN2", 16, 1 },		/* qnm_aggre1_noc */
++	[SN0] = { "SN0", 16, 1, 0, true },	/* qns_gemnoc_sf */
++	[SH1] = { "SH1", 0, 0, BIT(0) },	/* qnm_snoc_sf, apps, gem-cnoc */
++	[SH0] = { "SH0", 16, 4, 0, true },	/* qns_llcc */
++	[ACV] = { "ACV", 0, 0, BIT(3) },	/* ebi */
++	[MC0] = { "MC0", 4, 4, 0, true },	/* ebi */
++	[CN0] = { "CN0", 0, 0, BIT(0), true },	/* main and cfg */
++};
++
++struct fabric {
++	const char *path, *compat;
++	u8 members;
++};
++
++/* Each row represents one local master/slave pair in path order. */
++static const struct fabric mem[] = {
++	/* UFS_MEM -> A1NOC_SNOC -> SNOC_GEM_NOC_SF */
++	{ "/soc@0/interconnect@16e0000", "qcom,kaanapali-aggre-noc", 0 },
++	{ "/soc@0/interconnect@1680000", "qcom,kaanapali-system-noc", BIT(SN2) | BIT(SN0) },
++	/* SNOC_SF_MEM_NOC -> LLCC -> EBI1 */
++	{ "/soc@0/interconnect@31100000", "qcom,kaanapali-gem-noc", BIT(SH1) | BIT(SH0) },
++	{ "/interconnect-1", "qcom,kaanapali-mc-virt", BIT(ACV) | BIT(MC0) },
++};
++
++static const struct fabric cfg[] = {
++	/* APPSS_PROC -> GEM_NOC_CNOC -> CNOC_CFG -> UFS_MEM_CFG */
++	{ "/soc@0/interconnect@31100000", "qcom,kaanapali-gem-noc", BIT(SH1) },
++	{ "/soc@0/interconnect@1500000", "qcom,kaanapali-cnoc-main", BIT(CN0) },
++	{ "/soc@0/interconnect@1600000", "qcom,kaanapali-cnoc-cfg", BIT(CN0) },
++};
++
++#ifndef YLP_HOST
++static int check_path(ofnode host, ofnode voter, const char *name,
++		      const struct ylp_path *path, const struct fabric *route, unsigned int n)
++{
++	struct ofnode_phandle_args a;
++	int idx = ofnode_stringlist_search(host, "interconnect-names", name);
++	unsigned int i;
++	int rc;
++
++	if (idx < 0 || idx > 1)
++		return -EINVAL;
++	for (i = 0; i < n; i++) {
++		ofnode node = ofnode_path(route[i].path);
++		const struct ylp_endpoint *ep = i ? &path->dst : &path->src;
++
++		if (!ofnode_valid(node) || !ofnode_is_enabled(node) ||
++		    !ofnode_device_is_compatible(node, route[i].compat) ||
++		    ofnode_read_u32_default(node, "#interconnect-cells", 0) != 2 ||
++		    ofnode_read_size(node, "qcom,bcm-voters") != 4 ||
++		    !ofnode_equal(ofnode_parse_phandle(node, "qcom,bcm-voters", 0), voter))
++			return -ENODEV;
++		if (i && i != n - 1)
++			continue;
++		rc = ofnode_parse_phandle_with_args(host, "interconnects",
++						    "#interconnect-cells", 0, idx * 2 + !!i, &a);
++		if (rc)
++			return rc;
++		if (!ep->phandle || !ofnode_equal(ofnode_get_by_phandle(ep->phandle), node) ||
++		    !ofnode_equal(a.node, node) || a.args_count != 2 ||
++		    a.args[0] != ep->id || a.args[1] != path->tag)
++			return -EINVAL;
++	}
++	return 0;
++}
++
++int ylp_icc_prepare(const struct ylp_path *ddr, const struct ylp_path *cpu)
++{
++	ofnode voter = ofnode_path(VOTER_PATH), host = ofnode_path(HOST_PATH);
++	int rc;
++
++	if (!ddr || !cpu || ddr->src.id != MASTER_UFS_MEM || ddr->dst.id != SLAVE_EBI1 ||
++	    ddr->tag != QCOM_ICC_TAG_ALWAYS || ddr->peak_kbps != 7643136 ||
++	    cpu->src.id != MASTER_APPSS_PROC || cpu->dst.id != SLAVE_UFS_MEM_CFG ||
++	    cpu->tag != QCOM_ICC_TAG_ACTIVE_ONLY || cpu->peak_kbps != 819200)
++		return -EINVAL;
++	if (!ofnode_valid(host) || !ofnode_is_enabled(host) ||
++	    !ofnode_device_is_compatible(host, "qcom,kaanapali-ufshc") ||
++	    !ofnode_valid(voter) || !ofnode_is_enabled(voter) ||
++	    !ofnode_device_is_compatible(voter, "qcom,bcm-voter"))
++		return -ENODEV;
++	rc = check_path(host, voter, "ufs-ddr", ddr, mem, ARRAY_SIZE(mem));
++	if (rc)
++		return rc;
++	return check_path(host, voter, "cpu-ufs", cpu, cfg, ARRAY_SIZE(cfg));
++}
++
++#endif
++
++struct bcm {
++	u32 addr, unit;
++	u16 width;
++	u8 vcd;
++	u64 x[QCOM_ICC_NUM_BUCKETS], y[QCOM_ICC_NUM_BUCKETS];
++};
++
++#ifndef YLP_HOST
++static int load_db(struct bcm *b)
++{
++	const u8 *aux;
++	size_t len;
++	unsigned int i, j;
++
++	for (i = 0; i < BCM_COUNT; i++) {
++		const char *name = spec[i].name;
++
++		b[i].addr = cmd_db_read_addr(name);
++		if (!b[i].addr || cmd_db_read_slave_id(name) != CMD_DB_HW_BCM)
++			return -ENODEV;
++		for (j = 0; j < i; j++)
++			if (b[j].addr == b[i].addr)
++				return -EINVAL;
++		aux = cmd_db_read_aux_data(name, &len);
++		if (IS_ERR(aux))
++			return PTR_ERR(aux);
++		if (!aux || len != 8)
++			return -EMSGSIZE;
++		b[i].unit = get_unaligned_le32(aux);
++		b[i].width = get_unaligned_le16(aux + 4);
++		b[i].vcd = aux[6];
++		/* ACV is a mask, with a legitimate zero width and VCD 13. */
++		if (!spec[i].enable && (!b[i].unit || !b[i].width))
++			return -EINVAL;
++	}
++	return 0;
++}
++
++int ylp_icc_check_db(void)
++{
++	struct bcm b[BCM_COUNT];
++
++	return load_db(b);
++}
++
++#endif
++
++/* Only mc-virt has get_bw on these paths. Like Linux, apply the active
++ * read to all initial buckets. Response bits outside X/Y are unspecified.
++ */
++static void ebi_floor(const struct bcm *m, u32 acv, u32 mc, u64 *avg, u64 *peak)
++{
++	u64 x = (mc >> BCM_TCS_CMD_VOTE_X_SHFT) & BCM_TCS_CMD_VOTE_MASK;
++	u64 y = mc & BCM_TCS_CMD_VOTE_MASK;
++
++	*avg = (x * m->unit / VOTE_SCALE) * spec[MC0].width * spec[MC0].channels / m->width;
++	*peak = (y * m->unit / VOTE_SCALE) * spec[MC0].width / m->width;
++	if ((acv >> BCM_TCS_CMD_VOTE_X_SHFT) & spec[ACV].enable)
++		*avg = max_t(u64, *avg, INT_MAX);
++	if (acv & spec[ACV].enable)
++		*peak = max_t(u64, *peak, INT_MAX);
++}
++
++static u64 bw_div(u64 n, u32 base)
++{
++	return n && n < base ? 1 : n / base;
++}
++
++static u32 demand(const struct fabric *route, unsigned int n,
++		  const struct ylp_path *path, unsigned int id, unsigned int bucket)
++{
++	unsigned int i;
++
++	if (path->tag & BIT(bucket))
++		for (i = 0; i < n; i++)
++			if (route[i].members & BIT(id))
++				return path->peak_kbps;
++	return 0;
++}
++
++static void aggregate(struct bcm *b, unsigned int id, const struct ylp_path *ddr,
++		      const struct ylp_path *cpu, u64 avg, u64 peak)
++{
++	u32 mask = spec[id].enable;
++	unsigned int k;
++
++	for (k = 0; k < QCOM_ICC_NUM_BUCKETS; k++) {
++		u32 a = demand(mem, ARRAY_SIZE(mem), ddr, id, k);
++		u32 c = demand(cfg, ARRAY_SIZE(cfg), cpu, id, k);
++		u64 p = max_t(u64, peak, max(a, c));
++		u32 width = spec[id].width;
++
++		/* Both requests have average zero. SH1 and CN0 are shared. */
++		if (mask) {
++			b->x[k] = 0;
++			b->y[k] = (avg || p) ? mask : 0;
++			continue;
++		}
++		b->x[k] = bw_div(bw_div(avg * b->width, width * spec[id].channels) *
++				 VOTE_SCALE, b->unit);
++		b->y[k] = bw_div(bw_div(p * b->width, width) * VOTE_SCALE, b->unit);
++	}
++	if (spec[id].keepalive &&
++	    (mask || (!b->x[QCOM_ICC_BUCKET_AMC] && !b->y[QCOM_ICC_BUCKET_AMC]))) {
++		b->x[QCOM_ICC_BUCKET_AMC] = b->y[QCOM_ICC_BUCKET_AMC] = mask ?: 1;
++		b->x[QCOM_ICC_BUCKET_WAKE] = b->y[QCOM_ICC_BUCKET_WAKE] = mask ?: 1;
++	}
++}
++
++/* Stable VCD order, commit only the last member of each domain. Both
++ * deferred batches use the same subset and never invalidate another TCS.
++ */
++static unsigned int encode(const struct bcm *b, unsigned int k, u32 wait,
++			   struct tcs_cmd *cmds)
++{
++	const struct bcm *order[BCM_COUNT];
++	unsigned int i, j, n = 0;
++
++	for (i = 0; i < BCM_COUNT; i++) {
++		if (k != QCOM_ICC_BUCKET_AMC &&
++		    b[i].x[QCOM_ICC_BUCKET_WAKE] == b[i].x[QCOM_ICC_BUCKET_SLEEP] &&
++		    b[i].y[QCOM_ICC_BUCKET_WAKE] == b[i].y[QCOM_ICC_BUCKET_SLEEP])
++			continue;
++		for (j = n; j && order[j - 1]->vcd > b[i].vcd; j--)
++			order[j] = order[j - 1];
++		order[j] = &b[i];
++		n++;
++	}
++	for (i = 0; i < n; i++) {
++		const struct bcm *cur = order[i];
++		bool commit = i + 1 == n || order[i + 1]->vcd != cur->vcd;
++		u32 x = min_t(u64, cur->x[k], BCM_TCS_CMD_VOTE_MASK);
++		u32 y = min_t(u64, cur->y[k], BCM_TCS_CMD_VOTE_MASK);
++
++		cmds[i].addr = cur->addr;
++		cmds[i].data = BCM_TCS_CMD(commit, !!(x || y), x, y);
++		cmds[i].wait = commit && (wait & BIT(k));
++	}
++	return n;
++}
++
++#ifndef YLP_HOST
++int ylp_icc_vote(struct udevice *voter, const struct ylp_path *ddr,
++		 const struct ylp_path *cpu)
++{
++	static const enum rpmh_state state[] = {
++		[QCOM_ICC_BUCKET_AMC] = RPMH_ACTIVE_ONLY_STATE,
++		[QCOM_ICC_BUCKET_WAKE] = RPMH_WAKE_ONLY_STATE,
++		[QCOM_ICC_BUCKET_SLEEP] = RPMH_SLEEP_STATE,
++	};
++	struct bcm b[BCM_COUNT];
++	struct tcs_cmd acv = {}, mc = {}, cmds[BCM_COUNT];
++	unsigned int i, n;
++	u64 avg, peak;
++	u32 wait;
++	int rc;
++
++	rc = ylp_icc_prepare(ddr, cpu);
++	if (rc)
++		return rc;
++	if (!voter || !device_active(voter) ||
++	    !ofnode_equal(dev_ofnode(voter), ofnode_path(VOTER_PATH)))
++		return -ENODEV;
++	wait = dev_read_u32_default(voter, "qcom,tcs-wait", QCOM_ICC_TAG_ACTIVE_ONLY);
++	if (wait != QCOM_ICC_TAG_ACTIVE_ONLY)
++		return -EOPNOTSUPP;
++	rc = load_db(b);
++	if (rc)
++		return rc;
++	acv.addr = b[ACV].addr;
++	mc.addr = b[MC0].addr;
++	rc = rpmh_read(voter, RPMH_ACTIVE_ONLY_STATE, &acv);
++	if (!rc)
++		rc = rpmh_read(voter, RPMH_ACTIVE_ONLY_STATE, &mc);
++	if (rc)
++		return rc;
++	ebi_floor(&b[MC0], acv.data, mc.data, &avg, &peak);
++	for (i = 0; i < BCM_COUNT; i++) {
++		/* Other fabrics have QoS config and no get_bw. Linux boots
++		 * those nodes at INT_MAX for both average and peak.
++		 */
++		bool ebi = i == MC0 || i == ACV;
++
++		aggregate(&b[i], i, ddr, cpu, ebi ? avg : INT_MAX, ebi ? peak : INT_MAX);
++	}
++	for (i = 0; i < QCOM_ICC_NUM_BUCKETS; i++) {
++		n = encode(b, i, wait, cmds);
++		if (!n)
++			continue;
++		rc = ylp_rpmh_batch(voter, state[i], cmds, n);
++		if (rc)
++			return rc;
++	}
++	return 0;
++}
++#endif
+diff --git a/drivers/power/domain/Makefile b/drivers/power/domain/Makefile
+index 3b816ed3bed777ba98ea6513ce7dbe4b8c174980..8e09ad3c25c416d061071e22e9ac885b8086cd90 100644
+--- a/drivers/power/domain/Makefile
++++ b/drivers/power/domain/Makefile
+@@ -25,6 +25,7 @@ obj-$(CONFIG_TARGET_MT8365) += mt8365-power-domain.o
+ obj-$(CONFIG_TARGET_MT8366) += mt8366-power-domain.o
+ endif
+ obj-$(CONFIG_QCOM_RPMH_POWER_DOMAIN) += qcom-rpmhpd.o
++obj-$(CONFIG_YLP_ARMD_BOARD) += ylp-rpmhpd.o
+ obj-$(CONFIG_RENESAS_R8A78000_POWER_DOMAIN) += renesas-r8a78000-power-domain.o
+ obj-$(CONFIG_SANDBOX_POWER_DOMAIN) += sandbox-power-domain.o
+ obj-$(CONFIG_SANDBOX_POWER_DOMAIN) += sandbox-power-domain-test.o
+diff --git a/drivers/power/domain/ylp-rpmhpd.c b/drivers/power/domain/ylp-rpmhpd.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..30d1a4d731464c1268d6028ce0f52ba7cf2f0813
+--- /dev/null
++++ b/drivers/power/domain/ylp-rpmhpd.c
+@@ -0,0 +1,182 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* YLP-W00 early HLOS, two normal genpd clients, no AO peers or sleep.
++ * Linux drivers/pmdomain/qcom/rpmhpd.c clamps CX before sync_state.
++ * This board alone allows the independent UFS MX client to vote NOM early.
++ */
++#include <dm.h>
++#include <dm/device-internal.h>
++#include <dt-bindings/power/qcom,rpmhpd.h>
++#include <linux/err.h>
++#include <linux/kernel.h>
++#include <power-domain-uclass.h>
++#include <soc/qcom/cmd-db.h>
++#include <soc/qcom/rpmh.h>
++#include <ylp_rpmhpd.h>
++
++extern U_BOOT_DRIVER(qcom_rpmh_rsc);
++extern U_BOOT_DRIVER(ylp_rpmhpd);
++
++struct arc_vote {
++	struct tcs_cmd cmd;
++	u16 requested, effective;
++	bool done;
++};
++
++struct arc_provider {
++	struct arc_vote cx, mx;
++	int error;
++};
++
++static int arc_levels(struct arc_vote *vote, const char *name, bool early_mx)
++{
++	u32 top = 0, nom = 0, last = 0, i;
++	const u8 *levels;
++	size_t len;
++
++	vote->cmd.addr = cmd_db_read_addr(name);
++	if (!vote->cmd.addr || cmd_db_read_slave_id(name) != CMD_DB_HW_ARC)
++		return -ENODEV;
++	levels = cmd_db_read_aux_data(name, &len);
++	if (IS_ERR_OR_NULL(levels))
++		return levels ? PTR_ERR(levels) : -ENODATA;
++	/* 181cf allows 32 u16 entries. The board supplies 40 bytes. */
++	if (!len || len > 32 * sizeof(u16) || len % 2 || levels[0] || levels[1])
++		return -EINVAL;
++	for (i = 1; i < len / 2; i++) {
++		u16 level = levels[2 * i] | (levels[2 * i + 1] << 8);
++
++		if (!level)
++			break; /* End padding. Keep the original indices. */
++		if (level == RPMH_REGULATOR_LEVEL_RETENTION)
++			continue;
++		if (level <= last)
++			return -EINVAL;
++		if (level == RPMH_REGULATOR_LEVEL_NOM)
++			nom = i;
++		top = i;
++		last = level;
++	}
++	/* The two NOM indices are both 6. The *active* CX index is 12.
++	 * Do not turn a changed table into a new voltage selection.
++	 */
++	if (nom != 6 || (!early_mx && (top != 12 || last != 480)))
++		return -ESTALE;
++	vote->requested = RPMH_REGULATOR_LEVEL_NOM;
++	vote->effective = early_mx ? vote->requested : last;
++	vote->cmd.data = early_mx ? nom : top;
++	vote->cmd.wait = true;
++	return 0;
++}
++
++static int arc_probe(struct udevice *dev)
++{
++	struct arc_provider *p = dev_get_priv(dev);
++	struct udevice *rsc = dev->parent;
++	int rc;
++
++	if (!rsc || rsc->driver != DM_DRIVER_GET(qcom_rpmh_rsc) ||
++	    !device_active(rsc) || dev_read_u32_default(rsc, "qcom,drv-id", ~0U) != 2 ||
++	    !ofnode_device_is_compatible(ofnode_root(), "honor,ylp-w00") ||
++	    dev_read_u32_default(dev, "#power-domain-cells", 0) != 1)
++		return -ENODEV;
++	rc = arc_levels(&p->cx, "cx.lvl", false);
++	if (!rc)
++		rc = arc_levels(&p->mx, "mx.lvl", true);
++	if (!rc && p->cx.cmd.addr == p->mx.cmd.addr)
++		rc = -EINVAL;
++	return rc;
++}
++
++static int arc_request(struct power_domain *pd)
++{
++	return pd->id == RPMHPD_CX || pd->id == RPMHPD_MX ? 0 : -ENOENT;
++}
++
++static int arc_on(struct power_domain *pd)
++{
++	struct arc_provider *p = dev_get_priv(pd->dev);
++	struct arc_vote *v;
++	int rc = arc_request(pd);
++
++	if (rc || p->error)
++		return rc ? rc : p->error;
++	v = pd->id == RPMHPD_CX ? &p->cx : &p->mx;
++	if (v->done)
++		return -EALREADY;
++	/* WAKE and SLEEP are identical for both normal votes. Keep the
++	 * corner pinned. The single synchronous AMC must retire first.
++	 */
++	rc = rpmh_write(pd->dev, RPMH_ACTIVE_ONLY_STATE, &v->cmd, 1);
++	if (rc)
++		return p->error = rc;
++	v->done = true;
++	return 0;
++}
++
++static int arc_off(struct power_domain *pd)
++{
++	return arc_request(pd) ?: -EPERM;
++}
++
++static const struct power_domain_ops arc_ops = {
++	.request = arc_request,
++	.on = arc_on,
++	.off = arc_off,
++};
++
++static const struct udevice_id arc_ids[] = {
++	{ .compatible = "qcom,kaanapali-rpmhpd" },
++	{}
++};
++
++U_BOOT_DRIVER(ylp_rpmhpd) = {
++	.name = "ylp_rpmhpd",
++	.id = UCLASS_POWER_DOMAIN,
++	.of_match = arc_ids,
++	.probe = arc_probe,
++	.priv_auto = sizeof(struct arc_provider),
++	.flags = DM_FLAG_DEFAULT_PD_CTRL_OFF,
++	.ops = &arc_ops,
++};
++
++int ylp_rpmhpd_get(struct ylp_domains *d, struct udevice *gcc)
++{
++	int rc = power_domain_get(gcc, &d->cx);
++
++	if (rc)
++		return rc;
++	if (d->cx.id != RPMHPD_CX || !d->cx.dev ||
++	    d->cx.dev->driver != DM_DRIVER_GET(ylp_rpmhpd) ||
++	    !ofnode_equal(dev_ofnode(d->cx.dev),
++			  ofnode_path("/soc@0/rsc@18900000/power-controller")))
++		return -ENODEV;
++	/* Match 181cf ufs_qcom_ylp_mx(): an independent handle on this
++	 * provider, not a fictitious second GCC or Host DT specifier.
++	 */
++	d->mx.dev = d->cx.dev;
++	d->mx.id = RPMHPD_MX;
++	return arc_request(&d->mx);
++}
++
++int ylp_rpmhpd_held(const struct ylp_domains *d, unsigned int *mx_level,
++		    unsigned int *mx_active)
++{
++	struct arc_provider *p;
++
++	if (!d->cx.dev || d->cx.dev != d->mx.dev || !device_active(d->cx.dev) ||
++	    d->cx.dev->driver != DM_DRIVER_GET(ylp_rpmhpd) ||
++	    d->cx.id != RPMHPD_CX || d->mx.id != RPMHPD_MX ||
++	    !device_active(d->cx.dev->parent))
++		return -ENODEV;
++	p = dev_get_priv(d->cx.dev);
++	if (p->error)
++		return p->error;
++	if (!p->cx.done || !p->mx.done || p->cx.requested != RPMH_REGULATOR_LEVEL_NOM ||
++	    p->cx.effective != 480 || p->mx.effective != RPMH_REGULATOR_LEVEL_NOM)
++		return -ENODATA;
++	if (mx_level)
++		*mx_level = p->mx.effective;
++	if (mx_active)
++		*mx_active = p->mx.cmd.data;
++	return 0;
++}
+diff --git a/drivers/power/regulator/Makefile b/drivers/power/regulator/Makefile
+index bfe3349e3e5d106025c7a084eac79c9c7cb3c974..6e2f63776bb345b6e1f4b68e1cf109c8151702cc 100644
+--- a/drivers/power/regulator/Makefile
++++ b/drivers/power/regulator/Makefile
+@@ -26,6 +26,7 @@ obj-$(CONFIG_$(PHASE_)DM_REGULATOR_COMMON) += regulator_common.o
+ obj-$(CONFIG_$(PHASE_)DM_REGULATOR_FIXED) += fixed.o
+ obj-$(CONFIG_$(PHASE_)DM_REGULATOR_GPIO) += gpio-regulator.o
+ obj-$(CONFIG_DM_REGULATOR_QCOM_RPMH) += qcom-rpmh-regulator.o
++obj-$(CONFIG_YLP_ARMD_BOARD) += ylp-pmh0110.o
+ obj-$(CONFIG_DM_REGULATOR_QCOM_USB_VBUS) += qcom_usb_vbus_regulator.o
+ obj-$(CONFIG_$(PHASE_)REGULATOR_RK8XX) += rk8xx.o
+ obj-$(CONFIG_DM_REGULATOR_S2MPS11) += s2mps11_regulator.o
+diff --git a/drivers/power/regulator/ylp-pmh0110.c b/drivers/power/regulator/ylp-pmh0110.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..36e532e8e5c2410ec2f83e0264d983579274567d
+--- /dev/null
++++ b/drivers/power/regulator/ylp-pmh0110.c
+@@ -0,0 +1,215 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * YLP-W00 VB: QMP vdda-pll shares PMH0110 D_E0 LDO1 with M31.
++ * Only maintain the already enabled rail. L4D and L4G have separate
++ * sequencing and SPMI checks in drivers/ufs/ylp_power.c.
++ */
++#include <dm.h>
++#include <dm/device-internal.h>
++#include <linux/errno.h>
++#include <linux/string.h>
++#include <power/regulator.h>
++#include <soc/qcom/cmd-db.h>
++#include <soc/qcom/rpmh.h>
++#include <ylp_pmh0110.h>
++
++extern U_BOOT_DRIVER(qcom_rpmh_rsc);
++extern U_BOOT_DRIVER(ylp_pmh0110);
++extern U_BOOT_DRIVER(ylp_pmh0110_l1d);
++
++#define RSC_PATH	"/soc@0/rsc@18900000"
++#define BANK_PATH	RSC_PATH "/regulators-1"
++#define L1D_KEY		"L1D_E0"
++#define L1D_MV		1200
++#define L1D_UV		(L1D_MV * 1000)
++#define VRM_VOLT	0
++#define VRM_ENABLE	4
++
++struct l1d_priv {
++	u32 base;
++	int error;
++	bool voltage_sent, enable_sent;
++};
++
++static bool supplied_by(ofnode consumer, const char *name, ofnode regulator)
++{
++	return ofnode_valid(consumer) && ofnode_read_size(consumer, name) == sizeof(u32) &&
++	       ofnode_equal(ofnode_parse_phandle(consumer, name, 0), regulator);
++}
++
++static int pmh0110_bind(struct udevice *dev)
++{
++	ofnode bank = dev_ofnode(dev), ldo;
++	const char *id = dev_read_string(dev, "qcom,pmic-id");
++
++	if (!id || strcmp(id, "D_E0") || !ofnode_equal(bank, ofnode_path(BANK_PATH)) ||
++	    !ofnode_is_enabled(bank) || !dev->parent ||
++	    dev->parent->driver != DM_DRIVER_GET(qcom_rpmh_rsc) ||
++	    !ofnode_equal(dev_ofnode(dev->parent), ofnode_path(RSC_PATH)))
++		return -ENODEV;
++	ldo = ofnode_find_subnode(bank, "ldo1");
++	if (!ofnode_valid(ldo) || !ofnode_is_enabled(ldo) ||
++	    !supplied_by(ofnode_path("/soc@0/phy@1d80000"), "vdda-pll-supply", ldo) ||
++	    !supplied_by(ofnode_path("/soc@0/phy@88e3000"), "vdda12-supply", ldo))
++		return -ENODEV;
++
++	/* Linux pmh0110_vreg_data calls the input vdd-l1. The board has no
++	 * upstream phandle for it. Do not infer a parent or ignore a new one.
++	 * Regulator autoset must never issue votes while probing this rail.
++	 */
++	if (ofnode_read_bool(bank, "vdd-l1-supply") || ofnode_read_bool(ldo, "vin-supply") ||
++	    ofnode_read_bool(ldo, "regulator-always-on") ||
++	    ofnode_read_bool(ldo, "regulator-boot-on") ||
++	    ofnode_read_bool(ldo, "regulator-force-boot-off"))
++		return -EOPNOTSUPP;
++	return device_bind(dev, DM_DRIVER_GET(ylp_pmh0110_l1d), L1D_KEY, NULL, ldo, NULL);
++}
++
++static int l1d_probe(struct udevice *dev)
++{
++	struct dm_regulator_uclass_plat *plat = dev_get_uclass_plat(dev);
++	struct l1d_priv *p = dev_get_priv(dev);
++	struct udevice *bank = dev->parent, *rsc;
++
++	if (!bank || bank->driver != DM_DRIVER_GET(ylp_pmh0110) || !device_active(bank))
++		return -ENODEV;
++	rsc = bank->parent;
++	if (!rsc || rsc->driver != DM_DRIVER_GET(qcom_rpmh_rsc) ||
++	    !device_active(rsc) || !dev_get_priv(rsc) ||
++	    dev_read_u32_default(rsc, "qcom,drv-id", ~0U) != 2 ||
++	    dev_read_u32_default(rsc, "qcom,tcs-offset", 0) != 0xd00 ||
++	    !ofnode_equal(dev_ofnode(dev), ofnode_path(BANK_PATH "/ldo1")))
++		return -ENODEV;
++	if (!plat || !plat->name || strcmp(plat->name, "pmh0110_d_l1") ||
++	    plat->min_uV != L1D_UV || plat->max_uV != 1256000 ||
++	    plat->init_uV != -ENODATA || plat->ramp_delay)
++		return -EINVAL;
++	p->base = cmd_db_read_addr(L1D_KEY);
++	if (p->base != 0x42700 || cmd_db_read_slave_id(L1D_KEY) != CMD_DB_HW_VRM)
++		return -ENODEV;
++	plat->type = REGULATOR_TYPE_LDO;
++	return 0;
++}
++
++/* Preserve the observed raw bit 31 pattern without interpreting it as an
++ * ownership or validity flag. Only the low VRM fields define EN and mV.
++ */
++static int l1d_read(struct udevice *dev, u32 offset, u32 mask)
++{
++	struct l1d_priv *p = dev_get_priv(dev);
++	struct tcs_cmd cmd = { .addr = p->base + offset, .wait = 1 };
++	int rc;
++
++	if (p->error)
++		return p->error;
++	rc = rpmh_read(dev->parent, RPMH_ACTIVE_ONLY_STATE, &cmd);
++	if (rc)
++		return p->error = rc;
++	if ((cmd.data & ~mask) != 0x80000000U)
++		return p->error = -EPROTO;
++	return cmd.data & mask;
++}
++
++static int l1d_get_enable(struct udevice *dev)
++{
++	return l1d_read(dev, VRM_ENABLE, 1);
++}
++
++static int l1d_get_value(struct udevice *dev)
++{
++	int mv = l1d_read(dev, VRM_VOLT, 0x1fff);
++
++	return mv < 0 ? mv : mv * 1000;
++}
++
++static int l1d_check(struct udevice *dev)
++{
++	int rc = l1d_get_enable(dev);
++
++	if (rc != 1)
++		return rc < 0 ? rc : -ESTALE;
++	rc = l1d_get_value(dev);
++	if (rc != L1D_UV)
++		return rc < 0 ? rc : -ESTALE;
++	rc = l1d_get_enable(dev);
++	return rc == 1 ? 0 : (rc < 0 ? rc : -ESTALE);
++}
++
++static int l1d_set_enable(struct udevice *dev, bool enable)
++{
++	struct l1d_priv *p = dev_get_priv(dev);
++	struct tcs_cmd cmd = { .addr = p->base + VRM_VOLT, .data = L1D_MV, .wait = 1 };
++	int rc;
++
++	if (p->error)
++		return p->error;
++	if (!enable)
++		return -EBUSY;
++	if (p->voltage_sent || p->enable_sent)
++		return -EALREADY;
++	rc = l1d_check(dev);
++	if (rc)
++		return p->error = rc;
++
++	/* Match Linux's first enable with a selected voltage. Use the bank,
++	 * the direct RSC child, for both synchronous requests. No MODE change,
++	 * retry or disable on a partial failure. The caller checks readback
++	 * with ylp_pmh0110_held() before it publishes the shared reference.
++	 */
++	rc = rpmh_write(dev->parent, RPMH_ACTIVE_ONLY_STATE, &cmd, 1);
++	if (rc)
++		return p->error = rc;
++	p->voltage_sent = true;
++	cmd.addr = p->base + VRM_ENABLE;
++	cmd.data = 1;
++	rc = rpmh_write(dev->parent, RPMH_ACTIVE_ONLY_STATE, &cmd, 1);
++	if (rc)
++		return p->error = rc;
++	p->enable_sent = true;
++	return 0;
++}
++
++int ylp_pmh0110_held(struct udevice *dev)
++{
++	struct l1d_priv *p;
++
++	if (!dev || dev->driver != DM_DRIVER_GET(ylp_pmh0110_l1d) ||
++	    !device_active(dev) || !device_active(dev->parent) ||
++	    !device_active(dev->parent->parent))
++		return -ENODEV;
++	p = dev_get_priv(dev);
++	if (p->error)
++		return p->error;
++	if (!p->voltage_sent || !p->enable_sent)
++		return -ENODATA;
++	p->error = l1d_check(dev);
++	return p->error;
++}
++
++static const struct dm_regulator_ops l1d_ops = {
++	.get_value = l1d_get_value,
++	.get_enable = l1d_get_enable,
++	.set_enable = l1d_set_enable,
++};
++
++U_BOOT_DRIVER(ylp_pmh0110_l1d) = {
++	.name = "ylp_pmh0110_l1d",
++	.id = UCLASS_REGULATOR,
++	.probe = l1d_probe,
++	.priv_auto = sizeof(struct l1d_priv),
++	.ops = &l1d_ops,
++	.flags = DM_FLAG_DEFAULT_PD_CTRL_OFF,
++};
++
++static const struct udevice_id pmh0110_ids[] = {
++	{ .compatible = "qcom,pmh0110-rpmh-regulators" },
++	{}
++};
++
++U_BOOT_DRIVER(ylp_pmh0110) = {
++	.name = "ylp_pmh0110",
++	.id = UCLASS_MISC,
++	.bind = pmh0110_bind,
++	.of_match = pmh0110_ids,
++	.flags = DM_FLAG_DEFAULT_PD_CTRL_OFF,
++};
+diff --git a/drivers/soc/qcom/cmd-db.c b/drivers/soc/qcom/cmd-db.c
+index d0a6047b8a657a7b0a8a7fb42c4130592f2d7da2..ef89647fb1e2b3b104e0d8ce723e6c9f14ec2149 100644
+--- a/drivers/soc/qcom/cmd-db.c
++++ b/drivers/soc/qcom/cmd-db.c
+@@ -248,7 +248,16 @@ static int cmd_db_bind(struct udevice *dev)
+ 	}
+ 
+ 	/* On SM8550/SM8650 and newer SoCs cmd-db might not be mapped */
++#ifdef CONFIG_YLP_ARMD_BOARD
++	/* This EL1 entry has no normal or emergency CPU translation tables.
++	 * Access only the board's reserved, HLOS-visible command DB window.
++	 */
++	if (current_el() != 1 || (get_sctlr() & (CR_M | CR_C)) ||
++	    (ulong)base != 0x81c60000UL || size != 0x20000)
++		return -EACCES;
++#else
+ 	mmu_map_region((phys_addr_t)base, (phys_size_t)size, false);
++#endif
+ 
+ 	cmd_db_header = base;
+ 	if (!cmd_db_magic_matches(cmd_db_header)) {
+diff --git a/drivers/soc/qcom/rpmh-rsc.c b/drivers/soc/qcom/rpmh-rsc.c
+index 5bf54429e79392e6dfc9d125deeedcc0edaf4d0e..3201f94344ac0c44febf2744122efe6d25e5bde5 100644
+--- a/drivers/soc/qcom/rpmh-rsc.c
++++ b/drivers/soc/qcom/rpmh-rsc.c
+@@ -223,7 +223,7 @@ static void write_tcs_reg(const struct rsc_drv *drv, int reg, int tcs_id,
+ 	writel_relaxed(data, tcs_reg_addr(drv, reg, tcs_id));
+ }
+ 
+-static void write_tcs_reg_sync(const struct rsc_drv *drv, int reg, int tcs_id,
++static int write_tcs_reg_sync(const struct rsc_drv *drv, int reg, int tcs_id,
+ 			       u32 data)
+ {
+ 	int i;
+@@ -236,11 +236,12 @@ static void write_tcs_reg_sync(const struct rsc_drv *drv, int reg, int tcs_id,
+ 	 */
+ 	for (i = 0; i < USEC_PER_SEC; i++) {
+ 		if (readl(tcs_reg_addr(drv, reg, tcs_id)) == data)
+-			return;
++			return 0;
+ 		udelay(1);
+ 	}
+ 	pr_err("%s: error writing %#x to %d:%#x\n", drv->name,
+ 	       data, tcs_id, reg);
++	return -ETIMEDOUT;
+ }
+ 
+ /**
+@@ -302,6 +303,8 @@ static void __tcs_buffer_write(struct rsc_drv *drv, int tcs_id, int cmd_id,
+ 		/* U-Boot: always wait for completion */
+ 		cmd_complete |= (!!msg->wait_for_compl) << j;
+ 		msgid = cmd_msgid;
++		if (IS_ENABLED(CONFIG_YLP_ARMD_BOARD) && cmd->wait)
++			msgid |= CMD_MSGID_RESP_REQ;
+ 
+ 		write_tcs_cmd(drv, drv->regs[RSC_DRV_CMD_MSGID], tcs_id, j, msgid);
+ 		write_tcs_cmd(drv, drv->regs[RSC_DRV_CMD_ADDR], tcs_id, j, cmd->addr);
+@@ -313,6 +316,11 @@ static void __tcs_buffer_write(struct rsc_drv *drv, int tcs_id, int cmd_id,
+ 	}
+ 
+ 	write_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], tcs_id, cmd_enable);
++	/* For YLP, as in Linux, request a response in the individual
++	 * MSGID and leave inter-command ordering untouched.
++	 */
++	if (IS_ENABLED(CONFIG_YLP_ARMD_BOARD))
++		return;
+ 	/* U-Boot: Tell the DRV to wait for completion (?) so we can poll on DRV_STATUS */
+ 	/* This register applies to the entire TCS group not per command */
+ 	/*
+@@ -339,8 +347,9 @@ static void __tcs_buffer_write(struct rsc_drv *drv, int tcs_id, int cmd_id,
+  * Note that the AP is only in charge of triggering active-only transfers.
+  * The AP never triggers sleep/wake values using this function.
+  */
+-static void __tcs_set_trigger(struct rsc_drv *drv, int tcs_id, bool trigger)
++static int __tcs_set_trigger(struct rsc_drv *drv, int tcs_id, bool trigger)
+ {
++	int ret;
+ 	u32 enable;
+ 	u32 reg = drv->regs[RSC_DRV_CONTROL];
+ 
+@@ -352,17 +361,187 @@ static void __tcs_set_trigger(struct rsc_drv *drv, int tcs_id, bool trigger)
+ 	 */
+ 	enable = read_tcs_reg(drv, reg, tcs_id);
+ 	enable &= ~TCS_AMC_MODE_TRIGGER;
+-	write_tcs_reg_sync(drv, reg, tcs_id, enable);
++	ret = write_tcs_reg_sync(drv, reg, tcs_id, enable);
++	if (ret && IS_ENABLED(CONFIG_YLP_SM8850_BACKEND))
++		return ret;
+ 
++#ifdef CONFIG_YLP_ARMD_BOARD
++	/* Follow the native clear-trigger, clear-enable ordering. */
++	enable &= ~TCS_AMC_MODE_ENABLE;
++	ret = write_tcs_reg_sync(drv, reg, tcs_id, enable);
++	if (ret)
++		return ret;
++#endif
+ 	if (trigger) {
+ 		/* Enable the AMC mode on the TCS and then trigger the TCS */
+ 		enable = TCS_AMC_MODE_ENABLE;
+-		write_tcs_reg_sync(drv, reg, tcs_id, enable);
++		ret = write_tcs_reg_sync(drv, reg, tcs_id, enable);
++		if (ret && IS_ENABLED(CONFIG_YLP_SM8850_BACKEND))
++			return ret;
++		if (IS_ENABLED(CONFIG_YLP_ARMD_BOARD) &&
++		    (read_tcs_reg(drv, drv->regs[RSC_DRV_IRQ_STATUS], 0) & BIT(0)))
++			return -EBUSY;
+ 		enable |= TCS_AMC_MODE_TRIGGER;
+ 		write_tcs_reg(drv, reg, tcs_id, enable);
+ 	}
++	return 0;
++}
++
++#ifdef CONFIG_YLP_ARMD_BOARD
++/* The YLP path owns only DRV2 active slot 0. No IRQ handler is installed
++ * for the RSC. Poll this slot's completion latch with CPU IRQs masked.
++ */
++static int ylp_amc_idle(struct rsc_drv *drv)
++{
++	const u32 *reg = drv->regs;
++	u32 status;
++	int i;
++
++	if (read_tcs_reg(drv, reg[RSC_DRV_IRQ_STATUS], 0) & BIT(0))
++		return -EBUSY;
++	for (i = 0; i < drv->tcs[ACTIVE_TCS].num_tcs; i++) {
++		if (read_tcs_reg(drv, reg[RSC_DRV_CMD_ENABLE], i) ||
++		    read_tcs_reg(drv, reg[RSC_DRV_CONTROL], i))
++			return -EBUSY;
++	}
++	status = read_tcs_reg(drv, reg[RSC_DRV_STATUS], 0);
++	return status && status != ~0U ? 0 : -EBUSY;
++}
++
++static int ylp_amc_match(struct rsc_drv *drv, const struct tcs_request *msg)
++{
++	const u32 *r = drv->regs;
++	u32 i;
++
++	if (read_tcs_reg(drv, r[RSC_DRV_CMD_ENABLE], 0) != BIT(msg->num_cmds) - 1)
++		return -EIO;
++	for (i = 0; i < msg->num_cmds; i++) {
++		const struct tcs_cmd *cmd = &msg->cmds[i];
++		u32 id = CMD_MSGID_LEN;
++
++		if (msg->wait_for_compl || cmd->wait)
++			id |= CMD_MSGID_RESP_REQ;
++		if (!msg->is_read)
++			id |= CMD_MSGID_WRITE;
++		if (read_tcs_cmd(drv, r[RSC_DRV_CMD_MSGID], 0, i) != id ||
++		    read_tcs_cmd(drv, r[RSC_DRV_CMD_ADDR], 0, i) != cmd->addr ||
++		    (!msg->is_read && read_tcs_cmd(drv, r[RSC_DRV_CMD_DATA], 0, i) != cmd->data))
++			return -EIO;
++	}
++	return 0;
++}
++
++static int ylp_amc_wait(struct rsc_drv *drv, const struct tcs_request *msg)
++{
++	const u32 *r = drv->regs;
++	u32 irq, status, slot = 0;
++	int i;
++
++	for (i = 0; i < USEC_PER_SEC; i++) {
++		irq = readl(tcs_reg_addr(drv, r[RSC_DRV_IRQ_STATUS], 0));
++		if (irq == ~0U)
++			return -EIO;
++		if (irq & BIT(0))
++			break;
++		udelay(1);
++	}
++	if (i == USEC_PER_SEC)
++		return -ETIMEDOUT;
++	/* One deadline for the entire batch. For BCM commands the last
++	 * member of each VCD commits and requests a response. Other
++	 * members must be issued but do not request their own response.
++	 */
++	for (i = 0; i < USEC_PER_SEC; i++) {
++		u32 required = CMD_STATUS_ISSUED;
++
++		if (msg->wait_for_compl || msg->cmds[slot].wait)
++			required |= CMD_STATUS_COMPL;
++		status = read_tcs_cmd(drv, r[RSC_DRV_CMD_STATUS], 0, slot);
++		if (status == ~0U)
++			return -EIO;
++		if ((status & required) == required) {
++			if (++slot == msg->num_cmds)
++				return 0;
++		} else {
++			udelay(1);
++		}
++	}
++	return -ETIMEDOUT;
+ }
+ 
++static int ylp_amc_finish(struct rsc_drv *drv, u32 old_enable)
++{
++	const u32 *r = drv->regs;
++	int i, rc;
++
++	rc = __tcs_set_trigger(drv, 0, false);
++	if (!rc)
++		rc = write_tcs_reg_sync(drv, r[RSC_DRV_CMD_ENABLE], 0, 0);
++	if (rc)
++		return rc;
++	writel(BIT(0), tcs_reg_addr(drv, r[RSC_DRV_IRQ_CLEAR], 0));
++	for (i = 0; i < USEC_PER_SEC; i++) {
++		if (!ylp_amc_idle(drv))
++			break;
++		udelay(1);
++	}
++	if (i == USEC_PER_SEC)
++		return -ETIMEDOUT;
++	if (read_tcs_reg(drv, r[RSC_DRV_IRQ_ENABLE], 0) != (old_enable | BIT(0)))
++		return -ESTALE;
++	if (!(old_enable & BIT(0)))
++		return write_tcs_reg_sync(drv, r[RSC_DRV_IRQ_ENABLE], 0, old_enable);
++	return 0;
++}
++
++static int ylp_amc_send(struct rsc_drv *drv, const struct tcs_request *msg)
++{
++	u32 irq_enable;
++	int rc;
++
++	if (!msg || msg->state != RPMH_ACTIVE_ONLY_STATE || !msg->num_cmds ||
++	    !msg->cmds || msg->num_cmds > drv->tcs[ACTIVE_TCS].ncpt ||
++	    (msg->is_read && msg->num_cmds != 1) ||
++	    (!msg->wait_for_compl && !msg->cmds[msg->num_cmds - 1].wait))
++		return -EINVAL;
++	if (drv->tcs_in_use[0])
++		return -EBUSY;
++	rc = ylp_amc_idle(drv);
++	if (rc)
++		return rc;
++	/* Single-threaded. Keep the slot unavailable on any partial error.
++	 * Do not retain a pointer to a request on the caller's stack.
++	 */
++	drv->tcs_in_use[0] = BIT(0);
++	irq_enable = read_tcs_reg(drv, drv->regs[RSC_DRV_IRQ_ENABLE], 0);
++	if (irq_enable == ~0U)
++		return -EIO;
++	if (!(irq_enable & BIT(0))) {
++		rc = write_tcs_reg_sync(drv, drv->regs[RSC_DRV_IRQ_ENABLE], 0,
++					irq_enable | BIT(0));
++		if (rc)
++			return rc;
++	}
++	__tcs_buffer_write(drv, 0, 0, msg);
++	rc = ylp_amc_match(drv, msg);
++	if (rc)
++		return rc;
++	rc = __tcs_set_trigger(drv, 0, true);
++	if (!rc)
++		rc = ylp_amc_wait(drv, msg);
++	if (!rc)
++		rc = ylp_amc_match(drv, msg);
++	if (rc)
++		return rc;
++	if (msg->is_read)
++		msg->cmds[0].data = read_tcs_cmd(drv, drv->regs[RSC_DRV_CMD_RESP_DATA], 0, 0);
++	rc = ylp_amc_finish(drv, irq_enable);
++	if (!rc)
++		drv->tcs_in_use[0] = 0;
++	return rc;
++}
++#endif
++
+ /**
+  * rpmh_rsc_send_data() - Write / trigger active-only message.
+  * @drv: The controller.
+@@ -392,6 +571,9 @@ int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg)
+ 	u32 val;
+ 	u32 addr;
+ 
++#ifdef CONFIG_YLP_ARMD_BOARD
++	return ylp_amc_send(drv, msg);
++#endif
+ 	tcs = get_tcs_for_msg(drv, msg);
+ 	if (IS_ERR(tcs))
+ 		return PTR_ERR(tcs);
+@@ -403,6 +585,9 @@ int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg)
+ 		return -EBUSY;
+ 	}
+ 
++	if (IS_ENABLED(CONFIG_YLP_SM8850_BACKEND) &&
++	    (readl_relaxed(drv->tcs_base + drv->regs[RSC_DRV_IRQ_STATUS]) & BIT(tcs_id)))
++		return -EBUSY;
+ 	tcs->req[tcs_id - tcs->offset] = msg;
+ 
+ 	/*
+@@ -414,7 +599,8 @@ int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg)
+ 	 *   of __tcs_set_trigger() below.
+ 	 */
+ 	__tcs_buffer_write(drv, tcs_id, 0, msg);
+-	__tcs_set_trigger(drv, tcs_id, true);
++	if (__tcs_set_trigger(drv, tcs_id, true))
++		return -ETIMEDOUT;
+ 
+ 	/*
+ 	 * U-Boot: Now wait for the status done flag and for the TCS to be cleared.
+@@ -428,6 +614,8 @@ int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg)
+ 		udelay(1);
+ 	}
+ 
++	if (IS_ENABLED(CONFIG_YLP_SM8850_BACKEND) && i == USEC_PER_SEC)
++		return -ETIMEDOUT;
+ 	for (i = 0; i < USEC_PER_SEC; i++) {
+ 		val = read_tcs_cmd(drv, drv->regs[RSC_DRV_CMD_STATUS], tcs_id, 0);
+ 		if (val & CMD_STATUS_COMPL)
+@@ -435,13 +623,17 @@ int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg)
+ 		udelay(1);
+ 	}
+ 
++	if (IS_ENABLED(CONFIG_YLP_SM8850_BACKEND) && i == USEC_PER_SEC)
++		return -ETIMEDOUT;
++
+ 	/* U-Boot: read the response when it becomes available */
+ 	if (msg->is_read) {
+ 		msg->cmds[0].data = read_tcs_cmd(drv, drv->regs[RSC_DRV_CMD_RESP_DATA], tcs_id, 0);
+ 		log_debug("data response: %#x\n", msg->cmds[0].data);
+ 	}
+ 
+-	__tcs_set_trigger(drv, tcs_id, false);
++	if (__tcs_set_trigger(drv, tcs_id, false))
++		return -ETIMEDOUT;
+ 	writel_relaxed(BIT(tcs_id), drv->tcs_base + drv->regs[RSC_DRV_IRQ_CLEAR]);
+ 
+ 	if (i == USEC_PER_SEC) {
+@@ -485,7 +677,8 @@ static int rpmh_probe_tcs_config(struct udevice *dev, struct rsc_drv *drv)
+ 	}
+ 
+ 	for (i = 0; i < TCS_TYPE_NR; i++) {
+-		if (tcs_cfg[i].n > MAX_TCS_PER_TYPE)
++		if (tcs_cfg[i].n > MAX_TCS_PER_TYPE ||
++		    (IS_ENABLED(CONFIG_YLP_ARMD_BOARD) && tcs_cfg[i].type >= TCS_TYPE_NR))
+ 			return -EINVAL;
+ 	}
+ 
+@@ -529,6 +722,9 @@ static int rpmh_rsc_probe(struct udevice *dev)
+ 	if (ret)
+ 		return ret;
+ 
++	if (IS_ENABLED(CONFIG_YLP_ARMD_BOARD) && drv->id != 2)
++		return -ENODEV;
++
+ 	drv->name = ofnode_get_property(dn, "label", NULL);
+ 	if (!drv->name)
+ 		drv->name = dev->name;
+@@ -538,13 +734,25 @@ static int rpmh_rsc_probe(struct udevice *dev)
+ 	if (IS_ERR(drv->base))
+ 		return PTR_ERR(drv->base);
+ 
++#ifdef CONFIG_YLP_ARMD_BOARD
++	if ((ulong)drv->base != 0x18920000UL ||
++	    ofnode_read_u32_default(dn, "qcom,tcs-offset", 0) != 0xd00)
++		return -ENODEV;
++#endif
+ 	rsc_id = readl_relaxed(drv->base + RSC_DRV_ID);
+ 	drv->ver.major = rsc_id & (MAJOR_VER_MASK << MAJOR_VER_SHIFT);
+ 	drv->ver.major >>= MAJOR_VER_SHIFT;
+ 	drv->ver.minor = rsc_id & (MINOR_VER_MASK << MINOR_VER_SHIFT);
+ 	drv->ver.minor >>= MINOR_VER_SHIFT;
+ 
+-	if (drv->ver.major == 3)
++	/* DRV2 v4.3 uses the >= 3 layout, including STATUS at +0x28
++	 * and command 0 completion at +0x40. Keep other targets unchanged.
++	 */
++	if (IS_ENABLED(CONFIG_YLP_ARMD_BOARD) &&
++	    (drv->ver.major != 4 || drv->ver.minor != 3))
++		return -EOPNOTSUPP;
++	if (drv->ver.major == 3 ||
++	    (IS_ENABLED(CONFIG_YLP_ARMD_BOARD) && drv->ver.major >= 3))
+ 		drv->regs = rpmh_rsc_reg_offset_ver_3_0;
+ 	else
+ 		drv->regs = rpmh_rsc_reg_offset_ver_2_7;
+@@ -557,9 +765,16 @@ static int rpmh_rsc_probe(struct udevice *dev)
+ 	init_waitqueue_head(&drv->tcs_wait);
+ 	bitmap_zero(drv->tcs_in_use, MAX_TCS_NR);
+ 
++#ifdef CONFIG_YLP_ARMD_BOARD
++	if (drv->tcs[ACTIVE_TCS].offset || drv->tcs[ACTIVE_TCS].num_tcs != 3 ||
++	    drv->tcs[ACTIVE_TCS].ncpt != 16)
++		return -EOPNOTSUPP;
++	/* Only enable the owned slot while a synchronous request is live. */
++#else
+ 	/* Enable the active TCS to send requests immediately */
+ 	writel_relaxed(drv->tcs[ACTIVE_TCS].mask,
+ 		       drv->tcs_base + drv->regs[RSC_DRV_IRQ_ENABLE]);
++#endif
+ 
+ 	spin_lock_init(&drv->client.cache_lock);
+ 	INIT_LIST_HEAD(&drv->client.cache);
+@@ -579,6 +794,10 @@ static int rpmh_rsc_remove(struct udevice *dev)
+ 	struct tcs_group *tcs = &drv->tcs[ACTIVE_TCS];
+ 	u32 tcs_id = tcs->offset;
+ 
++#ifdef CONFIG_YLP_ARMD_BOARD
++	/* The synchronous path retires its own AMC. Never clear a group. */
++	return drv->tcs_in_use[0] ? -EBUSY : ylp_amc_idle(drv);
++#endif
+ 	for (int i = 0; i < 10 && !read_tcs_reg(drv, drv->regs[RSC_DRV_STATUS], tcs_id); i++) {
+ 		if (i == 0)
+ 			printf("Waiting for TCS %d to be free...\n", tcs_id);
+diff --git a/drivers/soc/qcom/rpmh.c b/drivers/soc/qcom/rpmh.c
+index 685ac5d27cef8c36be9d14abc8c5cd77753c9977..cbcd13da8fd3c7c1b2391cf7a215aa790e435bc8 100644
+--- a/drivers/soc/qcom/rpmh.c
++++ b/drivers/soc/qcom/rpmh.c
+@@ -12,6 +12,12 @@
+ 
+ #include <soc/qcom/rpmh.h>
+ 
++#ifdef CONFIG_YLP_ARMD_BOARD
++#include <ylp_rpmh.h>
++#include <dm.h>
++#include <soc/qcom/cmd-db.h>
++#endif
++
+ #include "rpmh-internal.h"
+ 
+ #define RPMH_TIMEOUT_MS			msecs_to_jiffies(10000)
+@@ -60,6 +66,8 @@ static int __rpmh_write(const struct udevice *dev, enum rpmh_state state,
+ 	struct rpmh_ctrlr *ctrlr = get_rpmh_ctrlr(dev);
+ 
+ 	if (state != RPMH_ACTIVE_ONLY_STATE) {
++		if (IS_ENABLED(CONFIG_YLP_ARMD_BOARD))
++			return -EOPNOTSUPP;
+ 		log_debug("WARN: Only ACTIVE_ONLY state supported\n");
+ 		return 0;
+ 	}
+@@ -148,3 +156,86 @@ int rpmh_write(const struct udevice *dev, enum rpmh_state state,
+ 	return ret;
+ }
+ EXPORT_SYMBOL_GPL(rpmh_write);
++
++#ifdef CONFIG_YLP_ARMD_BOARD
++extern U_BOOT_DRIVER(qcom_icc_bcm_voter);
++extern U_BOOT_DRIVER(qcom_rpmh_rsc);
++
++/* One HLOS voter and one MODE_MAX transition. Like Linux rpmh_write_batch,
++ * only AMC issues hardware requests here. No low-power entry in ARMd:
++ * keep the two deferred lists local, never flush or replace DRV sleep TCS.
++ */
++static struct {
++	const struct udevice *owner;
++	struct tcs_cmd cmd[3][MAX_RPMH_PAYLOAD];
++	u32 count[3];
++	int error;
++} bcm;
++
++int ylp_rpmh_batch(const struct udevice *dev, enum rpmh_state state,
++		   const struct tcs_cmd *cmd, u32 n)
++{
++	DEFINE_RPMH_MSG_ONSTACK(dev, state, req);
++	u32 i;
++	int rc;
++
++	if (bcm.error)
++		return bcm.error;
++	if (!dev || dev->driver != DM_DRIVER_GET(qcom_icc_bcm_voter) ||
++	    !device_active(dev) || !dev->parent || !device_active(dev->parent) ||
++	    dev->parent->driver != DM_DRIVER_GET(qcom_rpmh_rsc))
++		return -ENODEV;
++	if (!cmd || !n || n > MAX_RPMH_PAYLOAD || (u32)state > RPMH_ACTIVE_ONLY_STATE)
++		return -EINVAL;
++	if (bcm.count[state] || (bcm.owner && bcm.owner != dev))
++		return -EALREADY;
++	for (i = 0; i < n; i++) {
++		bool commit = cmd[i].data & BCM_TCS_CMD_COMMIT_MASK;
++
++		if (((cmd[i].addr >> 16) & 7) != CMD_DB_HW_BCM ||
++		    (cmd[i].addr & 3) || (i == n - 1 && !commit) ||
++		    (state == RPMH_ACTIVE_ONLY_STATE && !!cmd[i].wait != commit))
++			return -EINVAL;
++	}
++	if (state == RPMH_ACTIVE_ONLY_STATE) {
++		bcm.owner = dev;
++		rc = __fill_rpmh_msg(&req, state, cmd, n, false);
++		if (rc)
++			return bcm.error = rc;
++		/* Use each VCD's explicit wait bit and wait for TCS0 as a unit. */
++		req.msg.wait_for_compl = false;
++		rc = __rpmh_write(dev, state, &req);
++		if (rc)
++			return bcm.error = rc;
++	} else if (bcm.owner != dev || !bcm.count[RPMH_ACTIVE_ONLY_STATE]) {
++		return -EPERM;
++	}
++	memcpy(bcm.cmd[state], cmd, n * sizeof(*cmd));
++	bcm.count[state] = n;
++	return 0;
++}
++
++int ylp_rpmh_batch_held(const struct udevice *dev)
++{
++	const struct tcs_cmd *wake = bcm.cmd[RPMH_WAKE_ONLY_STATE];
++	const struct tcs_cmd *sleep = bcm.cmd[RPMH_SLEEP_STATE];
++	u32 i, j;
++
++	if (bcm.error)
++		return bcm.error;
++	if (!dev || bcm.owner != dev || !device_active(dev) ||
++	    !device_active(dev->parent) || !bcm.count[RPMH_ACTIVE_ONLY_STATE] ||
++	    bcm.count[RPMH_WAKE_ONLY_STATE] != bcm.count[RPMH_SLEEP_STATE])
++		return -ENODATA;
++	for (i = 0; i < bcm.count[RPMH_WAKE_ONLY_STATE]; i++) {
++		if (wake[i].addr != sleep[i].addr)
++			return -EPROTO;
++		for (j = 0; j < bcm.count[RPMH_ACTIVE_ONLY_STATE]; j++)
++			if (bcm.cmd[RPMH_ACTIVE_ONLY_STATE][j].addr == wake[i].addr)
++				break;
++		if (j == bcm.count[RPMH_ACTIVE_ONLY_STATE])
++			return -ENOENT;
++	}
++	return 0;
++}
++#endif
+diff --git a/include/ylp_icc.h b/include/ylp_icc.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..953a55f340b232be0e490be003b5b9e3857923cc
+--- /dev/null
++++ b/include/ylp_icc.h
+@@ -0,0 +1,24 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __YLP_ICC_H
++#define __YLP_ICC_H
++
++struct udevice;
++struct ylp_path;
++
++/* Before claiming suppliers, check the control tree's two MODE_MAX paths.
++ * Both inputs are from ylp_resolve_resources(), in kB/s with average zero.
++ * No device binding, probing, or RPMh commands at this stage.
++ */
++int ylp_icc_prepare(const struct ylp_path *ddr, const struct ylp_path *cpu);
++
++/* After cmd-db bind and before changing supplies, check BCM metadata only. */
++int ylp_icc_check_db(void);
++
++/* At YLP_SM_ICC_G5B, once, with the APSS bcm-voter active and exclusive
++ * access to the HLOS voter. Read the EBI boot floor, commit both paths in
++ * one active batch and cache wake/sleep differences. No collapse or vote
++ * removal before Linux takes over. Retain state on the first error.
++ */
++int ylp_icc_vote(struct udevice *voter, const struct ylp_path *ddr,
++		 const struct ylp_path *cpu);
++#endif
+diff --git a/include/ylp_pmh0110.h b/include/ylp_pmh0110.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..09275e0e32cf60476162b68af908cfb7d7476f52
+--- /dev/null
++++ b/include/ylp_pmh0110.h
+@@ -0,0 +1,10 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __YLP_PMH0110_H
++#define __YLP_PMH0110_H
++
++struct udevice;
++
++/* Check this BL's completed requests and re-read the shared DRV2 vote. */
++int ylp_pmh0110_held(struct udevice *dev);
++
++#endif
+diff --git a/include/ylp_rpmh.h b/include/ylp_rpmh.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..5fa4ee03add48fbae14b3ffd869eb97209069144
+--- /dev/null
++++ b/include/ylp_rpmh.h
+@@ -0,0 +1,16 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __YLP_RPMH_H
++#define __YLP_RPMH_H
++
++#include <soc/qcom/tcs.h>
++
++struct clk;
++struct udevice;
++
++int ylp_rpmh_batch(const struct udevice *dev, enum rpmh_state state,
++		   const struct tcs_cmd *cmd, u32 n);
++int ylp_rpmh_batch_held(const struct udevice *dev);
++
++/* A successful clock-rate lookup alone does not imply a completed vote. */
++int ylp_rpmh_clock_held(const struct clk *clk);
++#endif
+diff --git a/include/ylp_rpmhpd.h b/include/ylp_rpmhpd.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..5ed11790746420655c62d7c743613e1b31a3fad0
+--- /dev/null
++++ b/include/ylp_rpmhpd.h
+@@ -0,0 +1,14 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __YLP_RPMHPD_H
++#define __YLP_RPMHPD_H
++
++#include <power-domain.h>
++
++struct ylp_domains {
++	struct power_domain cx, mx;
++};
++
++int ylp_rpmhpd_get(struct ylp_domains *domains, struct udevice *gcc);
++int ylp_rpmhpd_held(const struct ylp_domains *domains, unsigned int *mx_level,
++		    unsigned int *mx_active);
++#endif
