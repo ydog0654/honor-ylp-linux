@@ -1,0 +1,39 @@
+# 荣耀 MagicPad 3 Pro 主线 Linux 适配
+
+[English](../README.md) · [构建步骤](build.md) · [实机回执](hardware.md) · [板级接线与服务](integration.md) · [补丁与版本](sources.md)
+
+本项目面向 YLP-W00 VB（SM8850P），基于 Linux v7.4-rc6，提供 ARM64 内核补丁、设备树、Pogo 键盘与触板支持，以及最小 NixOS 第二阶段示例。项目由社区独立维护。
+
+**当前交付的是源码预览版。** 公开基础设备树保留启动时的帧缓冲，默认关闭原生显示、PCIe0 和 ADSP。平板实测另外使用了组合设备树、早期用户空间、固件、校准、保护组件及桌面配置。仓库没有可刷镜像，请勿用基础 DTB 替换平板现有配置。
+
+## 离线复核
+
+在安装 Git 和 Nix 的 x86-64 Linux 主机上，从仓库根目录运行。把 `/path/to/linux-git` 换成包含[指定提交](../kernel/upstream)的 Linux 仓库。没有本地仓库时可按[构建说明](build.md)获取上游源码。
+
+```sh
+nix-shell --pure
+work=$(mktemp -d)
+tools/prepare.sh /path/to/linux-git "$work/linux"
+tools/test.sh
+tools/build.sh "$work/linux" "$work/obj" check
+tools/build.sh "$work/linux" "$work/obj" full
+```
+
+- `prepare.sh` 按[清单](../kernel/series)重放 28 个补丁，复制板级 DTS，并核对 [445 个文件的摘要](../kernel/files.sha256)。
+- `test.sh` 在主机上用临时文件、模拟事件和本地套接字运行 6 个脚本，不连接平板。
+- `check` 编译 40 个内核对象和基础 DTB，另用临时双无线组合检查供电接线。`full` 继续链接内核、34 个树内模块和 2 个外部 Pogo 模块。
+- 离开内核构建环境后可用 `nix-instantiate nixos -A rootfs` 求值最小 NixOS。该示例不启动桌面、远程登录或平板专属服务。
+
+## 第五轮联合验收
+
+机主于 2026-12-21 确认本批通过。以下结果来自同一台平板的集成系统。公开预览版本身只做了离线验证。
+
+| 项目 | 同轮证据与边界 |
+| --- | --- |
+| 插线挂起 | Pogo 保持开盖。CPU4 对 `0x0200c354` 返回 0，APSS 驻留 52.247725 秒。静态锁屏自行亮起，触控和 Pogo 首次操作正常。 |
+| 存储与无线 | 实际根盘文件 4 次直接读取一致。Wi-Fi 双向各 48 MiB 内容校验一致。PCIe L2 等待仍有超时，恢复后链路为 Gen3 ×2。L1.2 仅确认配置。 |
+| 音视频 | 硬解 336 帧与参考一致，H.264 和 HEVC 各编码 24 帧后回读。原 Firefox 播放、拖动和醒后续播正常。录音可听见人声，音量偏小或不清楚。 |
+| 后期优化 | 静置、调音量和锁屏转黑前各出现一次单帧花屏。与麦克风音量一起留作后续优化。 |
+| 003 拔线唤醒 | 此前有拔线未唤醒记录。第五轮包含[四项相关修复](sources.md#suspend-changes)，没有做拔线挂起。问题仍开放，不能从插线结果推断拔线可靠性。 |
+
+更多限制见[实机回执](hardware.md)。分发和第三方贡献见[许可说明](../LICENSE.md)与[来源记录](../kernel/CREDITS)。

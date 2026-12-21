@@ -1,0 +1,98 @@
+# Board and service integration
+
+[Overview](../README.md) · [Offline build](build.md) · [Tablet results](hardware.md) · [Patch guide](sources.md)
+
+## Device trees and firmware
+
+The [base DTS](../board/kaanapali-honor-ylp-w00.dts) includes the reserved
+memory, core board, reference supply, interconnect and PMIC fragments. It
+describes an inherited 3200 × 2136 framebuffer. The base tree leaves native
+display, PCIe0 and ADSP disabled. It expects the early SoCCP to be running.
+The Iris node names its firmware. This repository distributes no firmware,
+calibration data, early userspace, protected speaker payload or boot image.
+
+| Supply | M31 eUSB2 PHY | UFS PHY | PCIe0 PHY in the radio composition |
+| --- | --- | --- | --- |
+| L3I | `vdd-refgen-supply` | `vdda-refgen-supply` | `vdda-phy-supply` |
+| L1D | `vdda12-supply` | `vdda-pll-supply` | `vdda-pll-supply` |
+| L4F | `vdd-supply` | — | — |
+
+[The shared L3I regulator](../board/honor-ylp-w00-refgen.dtsi) is declared
+once. USB and UFS can vote for the reference supply even when PCIe0 is off.
+The [dual-radio fragment](../board/honor-ylp-w00-dual-radio.dtsi) adds
+the PCIe PHY consumer through the [Peach fragment](../board/honor-ylp-w00-peach.dtsi).
+Each PHY manages its own use. A startup voltage alone cannot show which
+consumer holds a vote during suspend. The [PMIC fragment](../board/honor-ylp-w00-pm.dtsi)
+routes ADC channel `0x2703` to the temperature alarm.
+
+The optional audio fragments describe only part of the tablet audio stack.
+Speaker setup depends on additional board-specific components and their
+protection checks. The public example does not arm speakers. On capture
+shutdown the kernel keeps DMA mappings while the DSP may still own them.
+After confirmed shutdown it can release the retained resources.
+
+## NixOS boundaries
+
+[The stage 2 example](../nixos/default.nix) has no implicit dependency on
+a particular desktop. The [readiness helpers](../nixos/readiness/) are
+standalone sources. They are neither imported nor enabled automatically.
+Their intended callers provide the matching device nodes and services.
+
+| Helper | Caller and completion condition |
+| --- | --- |
+| [Touch](../nixos/readiness/touch-ready.py) | After a T174 bind, wait for the expected input device and a live stream on the same SPI instance. Report stopped or faulted state. |
+| [Refresh](../nixos/readiness/ylp-refresh.py) | A separate optional task can offer 165 Hz to the compositor on a ready 120 Hz panel. An absent or busy mode gate does not change the touch result. |
+| [Sensors](../nixos/readiness/sensor-ready.py) | The integrator supplies event, module setup and readiness callbacks. Check the running ADSP, RPMSG channel identity and a matching compute bank bind before proceeding. |
+| [Capture](../nixos/readiness/mic-ready.sh) | Trigger on the capture PCM device, including coldplug. Wait for the corresponding ALSA status file. Missing capture hardware fails the check. Speaker preflight is a separate step. |
+| [USB](../nixos/readiness/usb-ready.sh) | Run after NCM reconciliation. Use telemetry and UDC state to decide whether to publish a one-time handoff marker. A configured host does not require extra cable property queries. |
+
+The host tests substitute disposable files and callbacks. Use
+[the test runner](../tools/test.sh) for offline checks. The helpers
+themselves expect a specific system and some write runtime state.
+
+## Pogo keyboard, touchpad and cover
+
+[The client](../pogo/auto.py) uses a serial relay, UHID, display state,
+accelerometer and Hall observations. The integrated UART uses a board-specific
+pin group and endpoint absent from the base DTB. The public tree omits
+proprietary accessory software and any fallback profile.
+
+- A detached keyboard waits for relay events. A closed cover can defer an
+  already pending startup request. Reopening repeats the stability check.
+  A missing accelerometer sample can be retried later.
+- The [session](../pogo/session.py) keeps in-flight transactions ordered
+  and sends pending acknowledgements before new commands. A verified link
+  can retry display and sleep messages twice with the same sequence. Only
+  the sleep transaction requests removal monitoring.
+- The [event loop](../pogo/endpoint.py) consumes readable frames before
+  sampling the heartbeat. Delayed dispatch counts one interval. Three
+  consecutive missed samples still end a normal session.
+- [Cover locking](../pogo/cover.py) requires an explicit numeric
+  `YLP_SEAT_UID` for the local Wayland user. It rechecks the active seat
+  before requesting a lock. Cover closure does not establish system sleep.
+- After an abnormal close the relay requires at least 100 ms of observed
+  idle high and a new falling edge. A restarted listener reuses resident
+  modules. Exit status 78 means it could not confirm a safe idle state.
+
+## Power policy and observability
+
+The configuration enables the Energy Model, tickless idle, TEO, the
+interconnect bandwidth monitor and the power-saving ASPM policy. Earlier
+integrated tests observed EAS on both CPU domains with scheduler capacities
+of 799 and 1024. Boost stayed off. Earlier runtime measurements saw UFS
+and PCIe suspend time advance. These observations do not quantify energy
+savings or individual link-state residency.
+
+On this board the GLINK battery service announces AP availability (`0x4e`),
+synchronizes 14 default settings with acknowledgements, then reports module
+readiness (`0x4f`). It stops at the first failed transfer. Firmware manages
+charging policy. The `soccp_events` snapshot includes link and transaction
+status and up to 32 event IDs. Event payloads are omitted. During system
+sleep the driver gates local queries and sends neither edge of `0x0f`.
+The [previous integration notes](https://github.com/ydog0654/honor-ylp-linux/blob/4c5e8daf145bb95cf51e7c39ba7df6243b5cfd88/README.md)
+retain the original charge sync table and historical CPU measurements.
+
+[The optional diagnostic helper](../tools/diagnostics.sh) is not installed
+automatically. Its modes are `status` for system state, `log` and `follow`
+for kernel messages, and `fdt` for the binary device tree. Keep raw output
+private. Separate the diagnostic build from timing measurements.
