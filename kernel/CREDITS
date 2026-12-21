@@ -136,3 +136,30 @@ Xilin Wu <sophon@radxa.com>
 media: iris: Recycle decoder buffers for non-display pictures
 Source: radxa-pkg/qcom-va-driver patches/0005-media-iris-Recycle-decoder-buffers-for-non-display-p.patch (841f40bbd2c8aedb2d7fb003ba67ce78b5d04209)
 Signed-off-by: Xilin Wu <sophon@radxa.com>
+
+Qiang Yu <qiang.yu@oss.qualcomm.com>
+clk: qcom: gcc: PCIe0 PIPE memory controls (Kaanapali changes only)
+Source: fbfe0c4beecfbd0e2958d91e5c95ff189bc489a0
+Link: https://patchew.org/linux/20260714-mem._5Fon-v1-1-f5bfb6def0a1%40oss.qualcomm.com/
+
+Akhil P Oommen <akhilpo@oss.qualcomm.com>
+drm/msm/adreno: Fix invalid drvdata typecast in adreno_remove()
+Source: qualcomm-linux/kernel qcom-next 354317002359199a4a1bfbaf8078e2063aa7f093
+Signed-off-by: Akhil P Oommen <akhilpo@oss.qualcomm.com>
+Reviewed-by: Dmitry Baryshkov <dmitry.baryshkov@oss.qualcomm.com>
+Reviewed-by: Konrad Dybcio <konrad.dybcio@oss.qualcomm.com>
+Signed-off-by: Harsh Dhoke <hdhoke@qti.qualcomm.com>
+Link: https://lore.kernel.org/lkml/20261030-gmu-sync-state-fix-v2-1-89d3082d97af@oss.qualcomm.com/
+
+Vishnu Reddy <busanna.reddy@oss.qualcomm.com>
+media: iris: Fix out-of-bounds read in timestamp metadata fallback
+Source: qualcomm-linux/kernel qcom-next 0079d4fd276ea4d775a9efd177a1190f64378921
+Link: https://lore.kernel.org/all/20261017-fix-oob-tss-v1-1-fb86f4cabf65@oss.qualcomm.com/
+Signed-off-by: Vishnu Reddy <busanna.reddy@oss.qualcomm.com>
+
+Vishnu Reddy <busanna.reddy@oss.qualcomm.com>
+media: iris: Use firmware reported count for output buffers
+Source: qualcomm-linux/kernel qcom-next db8f3745df9d012473d16a2628a1431a68a134f4
+Link: https://lore.kernel.org/all/20261031-fix_dec_seek-v1-3-cfedf0c267ee@oss.qualcomm.com/
+Signed-off-by: Vishnu Reddy <busanna.reddy@oss.qualcomm.com>
+Signed-off-by: Nagesh Jamakhandi <njamakha@qti.qualcomm.com>

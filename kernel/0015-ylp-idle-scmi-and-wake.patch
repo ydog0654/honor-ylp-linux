@@ -1,0 +1,1932 @@
+diff --git a/drivers/cpufreq/scmi-cpufreq.c b/drivers/cpufreq/scmi-cpufreq.c
+index ba09150ee25fed2670d8ae490f29bcf658fc9b21..203819b451314ff39dfa7838139c29e67b80383a 100644
+--- a/drivers/cpufreq/scmi-cpufreq.c
++++ b/drivers/cpufreq/scmi-cpufreq.c
+@@ -35,7 +35,11 @@ struct scmi_data {
+ 	struct delayed_work ylp_work;
+ 	struct delayed_work ylp_idle_work;
+ 	struct mutex ylp_lock;
++	struct mutex ylp_notify_lock;
++	unsigned int ylp_notify_seq;
++	bool ylp_limit_pending;
+ 	struct cpufreq_policy *ylp_policy;
++	const struct scmi_perf_domain_info *ylp_info;
+ 	atomic_t ylp_retry;
+ 	struct freq_qos_request ylp_req;
+ 	unsigned int floor_khz;
+@@ -57,7 +61,8 @@ static struct cpufreq_driver scmi_cpufreq_driver;
+ 
+ static unsigned int ylp_ceiling(struct scmi_data *priv)
+ {
+-	if (!ylp_tsens_ready(priv->domain_id))
++	/* Observe both ceilings before using a released fallback. */
++	if (smp_load_acquire(&priv->ylp_limit_pending) || !ylp_tsens_ready(priv->domain_id))
+ 		return priv->floor_khz;
+ 
+ 	return min(READ_ONCE(priv->cap_khz), READ_ONCE(priv->notified_khz));
+@@ -96,25 +101,60 @@ static int scmi_cpufreq_resume(struct cpufreq_policy *policy)
+ 	return 0;
+ }
+ 
+-static void ylp_refresh_domain(struct scmi_data *priv)
++static void ylp_refresh_domain(struct scmi_data *priv, bool idle)
+ {
+ 	unsigned long hz = 0;
+ 	unsigned int cap = priv->floor_khz;
++	unsigned int seq;
+ 	bool ready, urgent;
+ 	int ret;
+ 
+ 	guard(mutex)(&priv->ylp_lock);
+-	ret = perf_ops->max_freq_get(ph, priv->domain_id, &hz);
+-	ready = !ret && hz >= priv->floor_khz * 1000UL && ylp_tsens_ready(priv->domain_id);
++	seq = READ_ONCE(priv->ylp_notify_seq);
++	/*
++	 * A healthy deferrable tick only needs to check local TSENS freshness.
++	 * A registered notifier can still be pending. Require the platform's
++	 * enable acknowledgment for this domain before relying on events.
++	 * Never reuse this ceiling for resume, a notification or recovery.
++	 */
++	if (idle && READ_ONCE(priv->ylp_info->limits_notify_enabled) &&
++	    !READ_ONCE(priv->ylp_limit_pending) &&
++	    READ_ONCE(priv->cap_khz) == priv->normal_max_khz &&
++	    READ_ONCE(priv->notified_khz) >= priv->normal_max_khz &&
++	    !atomic_read(&priv->ylp_retry)) {
++		ready = ylp_tsens_ready(priv->domain_id);
++		hz = priv->normal_max_khz * 1000UL;
++	} else {
++		ret = perf_ops->max_freq_get(ph, priv->domain_id, &hz);
++		ready = !ret && hz >= priv->floor_khz * 1000UL &&
++			ylp_tsens_ready(priv->domain_id);
++	}
++
++	/* Let a new event tighten the limit while the mailbox is busy. */
++	guard(mutex)(&priv->ylp_notify_lock);
++	if (ready && seq != priv->ylp_notify_seq) {
++		mod_delayed_work(system_freezable_wq, &priv->ylp_work, 0);
++		return;
++	}
+ 	if (ready)
+ 		cap = min_t(unsigned long, priv->normal_max_khz, hz / 1000);
+ 	WRITE_ONCE(priv->cap_khz, cap);
+ 	ret = freq_qos_update_request(&priv->ylp_req, cap);
++	if (ret >= 0 && ready && priv->ylp_limit_pending) {
++		/* The fresh GET is enforced by ylp_req. Keep the last valid
++		 * event limit even if the temporary fallback can be lifted.
++		 */
++		ret = freq_qos_update_request(&priv->limits_freq_req, priv->notified_khz);
++		if (ret >= 0) {
++			/* Publish the sampled cap to ylp_ceiling(). */
++			smp_store_release(&priv->ylp_limit_pending, false);
++		}
++	}
+ 	if (ret < 0) {
+ 		WRITE_ONCE(priv->cap_khz, priv->floor_khz);
+ 		pr_err_ratelimited("YLP domain %d guard QoS: %d\n", priv->domain_id, ret);
+ 		atomic_set(&priv->ylp_retry, 1);
+-	} else if (ready && atomic_xchg(&priv->ylp_retry, 0)) {
++	} else if (ready && !idle && atomic_xchg(&priv->ylp_retry, 0)) {
+ 		/* Unchanged QoS does not notify. Recompute under today's limits
+ 		 * instead of replaying a stale target or taking the policy lock
+ 		 * here (exit cancels this worker synchronously).
+@@ -144,7 +184,7 @@ static void ylp_refresh(struct work_struct *work)
+ 	struct scmi_data *priv = container_of(to_delayed_work(work),
+ 					     struct scmi_data, ylp_work);
+ 
+-	ylp_refresh_domain(priv);
++	ylp_refresh_domain(priv, false);
+ }
+ 
+ static void ylp_idle_refresh(struct work_struct *work)
+@@ -152,7 +192,7 @@ static void ylp_idle_refresh(struct work_struct *work)
+ 	struct scmi_data *priv = container_of(to_delayed_work(work),
+ 					     struct scmi_data, ylp_idle_work);
+ 
+-	ylp_refresh_domain(priv);
++	ylp_refresh_domain(priv, true);
+ }
+ 
+ static unsigned int scmi_cpufreq_get_rate(unsigned int cpu)
+@@ -332,12 +372,21 @@ static int scmi_limit_notify_cb(struct notifier_block *nb, unsigned long event,
+ 	limit_freq_khz = limit_notify->range_max_freq / HZ_PER_KHZ;
+ 
+ 	if (priv->guarded) {
+-		if (!limit_freq_khz)
+-			limit_freq_khz = priv->floor_khz;
+-		WRITE_ONCE(priv->notified_khz, limit_freq_khz);
++		guard(mutex)(&priv->ylp_notify_lock);
++
++		if (limit_freq_khz)
++			WRITE_ONCE(priv->notified_khz, limit_freq_khz);
++		else
++			WRITE_ONCE(priv->ylp_limit_pending, true);
++		ret = freq_qos_update_request(&priv->limits_freq_req,
++					      limit_freq_khz ?: priv->floor_khz);
++		/* Publish the event limit before ylp_ceiling() can use it. */
++		smp_store_release(&priv->ylp_limit_pending, !limit_freq_khz || ret < 0);
++		WRITE_ONCE(priv->ylp_notify_seq, priv->ylp_notify_seq + 1);
+ 		mod_delayed_work(system_freezable_wq, &priv->ylp_work, 0);
++	} else {
++		ret = freq_qos_update_request(&priv->limits_freq_req, limit_freq_khz);
+ 	}
+-	ret = freq_qos_update_request(&priv->limits_freq_req, limit_freq_khz);
+ 	if (ret < 0)
+ 		pr_warn("failed to update freq constraint: %d\n", ret);
+ 
+@@ -471,12 +520,18 @@ static int scmi_cpufreq_init(struct cpufreq_policy *policy)
+ 		/* Stay at the floor until a valid limit and fresh TSENS samples.
+ 		 * An instantaneous handoff rate is not a firmware constraint.
+ 		 */
++		priv->ylp_info = perf_ops->info_get(ph, domain);
++		if (IS_ERR(priv->ylp_info)) {
++			ret = PTR_ERR(priv->ylp_info);
++			goto out_free_table;
++		}
+ 		priv->ylp_policy = policy;
+ 		atomic_set(&priv->ylp_retry, 0);
+ 		priv->floor_khz = priv->cap_khz = floor;
+ 		priv->normal_max_khz = ceiling;
+ 		priv->notified_khz = ceiling;
+ 		policy->fast_switch_possible = false;
++		mutex_init(&priv->ylp_notify_lock);
+ 		mutex_init(&priv->ylp_lock);
+ 		INIT_DELAYED_WORK(&priv->ylp_work, ylp_refresh);
+ 		INIT_DEFERRABLE_WORK(&priv->ylp_idle_work, ylp_idle_refresh);
+diff --git a/drivers/cpuidle/cpuidle-psci-domain.c b/drivers/cpuidle/cpuidle-psci-domain.c
+index d85aef9965547ca84d82eaf7bf556e6dd8e3a4c2..131dac36283fc9c4731b1716d87ce10925f9379b 100644
+--- a/drivers/cpuidle/cpuidle-psci-domain.c
++++ b/drivers/cpuidle/cpuidle-psci-domain.c
+@@ -114,7 +114,7 @@ static void psci_pd_remove(void)
+ 
+ 		genpd = of_genpd_remove_last(pd_provider->node);
+ 		if (!IS_ERR(genpd))
+-			kfree(genpd);
++			dt_idle_pd_free(genpd);
+ 
+ 		of_node_put(pd_provider->node);
+ 		list_del(&pd_provider->link);
+@@ -146,7 +146,7 @@ static int psci_cpuidle_domain_probe(struct platform_device *pdev)
+ 
+ 		ret = psci_pd_init(node, use_osi);
+ 		if (ret)
+-			goto exit;
++			goto remove_providers;
+ 
+ 		pd_count++;
+ 	}
+@@ -174,8 +174,8 @@ static int psci_cpuidle_domain_probe(struct platform_device *pdev)
+ 
+ remove_pd:
+ 	dt_idle_pd_remove_topology(np);
++remove_providers:
+ 	psci_pd_remove();
+-exit:
+ 	pr_err("failed to create CPU PM domains ret=%d\n", ret);
+ 	return ret;
+ }
+diff --git a/drivers/cpuidle/cpuidle-psci.c b/drivers/cpuidle/cpuidle-psci.c
+index 639b98f8a3645d3cf254077ad93988a7330f3d66..167fbe92450bdaeb48de7f5277be1644f4ce6e79 100644
+--- a/drivers/cpuidle/cpuidle-psci.c
++++ b/drivers/cpuidle/cpuidle-psci.c
+@@ -8,6 +8,9 @@
+ 
+ #define pr_fmt(fmt) "CPUidle PSCI: " fmt
+ 
++#ifdef CONFIG_YLP_SOC_SLEEP
++#include <clocksource/arm_arch_timer.h>
++#endif
+ #include <linux/ylp_sleep.h>
+ #include <linux/suspend.h>
+ #include <linux/cpuhotplug.h>
+@@ -47,12 +50,19 @@ struct psci_cpuidle_domain_state {
+ #ifdef CONFIG_YLP_SOC_SLEEP
+ struct ylp_psci_sample {
+ 	u64 in, out;
+-	u32 state, count;
+-	int rc;
++	u32 state, count, first_failed_state;
++	int rc, first_error;
++	bool rd_failed;
+ };
+ 
+ static DEFINE_PER_CPU(struct ylp_psci_sample, ylp_psci);
+ 
++/* CPU_PM_EXIT cannot stop the notifier chain to report a local failure. */
++void ylp_psci_rd_failed(void)
++{
++	__this_cpu_write(ylp_psci.rd_failed, true);
++}
++
+ void ylp_psci_report(void)
+ {
+ 	int cpu;
+@@ -61,8 +71,13 @@ void ylp_psci_report(void)
+ 		struct ylp_psci_sample *s = per_cpu_ptr(&ylp_psci, cpu);
+ 
+ 		if (s->count)
+-			pr_info("YLP PSCI cpu=%d count=%u last=%#x in_ns=%llu out_ns=%llu rc=%d\n",
+-				cpu, s->count, s->state, s->in, s->out, s->rc);
++			pr_info("YLP PSCI cpu=%d count=%u last=%#x in_tick=%llu out_tick=%llu rate=%u rc=%d\n",
++				cpu, s->count, s->state, s->in, s->out,
++				arch_timer_get_rate(), s->rc);
++		if (s->first_error)
++			pr_info("YLP PSCI failure cpu=%d first=%#x rc=%d\n",
++				cpu, s->first_failed_state, s->first_error);
++		s->first_error = 0;
+ 		s->count = 0;
+ 	}
+ }
+@@ -94,9 +109,9 @@ static __cpuidle int __psci_enter_domain_idle_state(struct cpuidle_device *dev,
+ 	struct psci_cpuidle_data *data = this_cpu_ptr(&psci_cpuidle_data);
+ 	u32 *states = data->psci_states;
+ 	struct device *pd_dev = data->dev;
+-	struct psci_cpuidle_domain_state *ds;
++	struct psci_cpuidle_domain_state ds;
+ 	u32 state = states[idx];
+-	bool direct;
++	bool direct, rejected;
+ 	int ret, domain_rc = 0, cpu_rc;
+ 
+ 	/* Cover forced idle and a selection racing the prepare boundary. */
+@@ -123,9 +138,9 @@ static __cpuidle int __psci_enter_domain_idle_state(struct cpuidle_device *dev,
+ 	else
+ 		pm_runtime_put_sync_suspend(pd_dev);
+ 
+-	ds = this_cpu_ptr(&psci_domain_state);
+-	if (ds->state)
+-		state = ds->state;
++	ds = *this_cpu_ptr(&psci_domain_state);
++	if (ds.state)
++		state = ds.state;
+ 
+ 	ylp_sleep_request(state, s2idle);
+ 	trace_psci_domain_idle_enter(dev->cpu, state, s2idle);
+@@ -135,14 +150,20 @@ static __cpuidle int __psci_enter_domain_idle_state(struct cpuidle_device *dev,
+ 	if (s2idle && ylp_sleep_active()) {
+ 		this_cpu_inc(ylp_psci.count);
+ 		this_cpu_write(ylp_psci.state, state);
+-		this_cpu_write(ylp_psci.in, ktime_get_boot_fast_ns());
++		/* The boot clock stays frozen until the first tick_unfreeze(). */
++		this_cpu_write(ylp_psci.in, arch_timer_read_counter());
+ 	}
+ #endif
+ 	ret = psci_cpu_suspend_enter(state);
++	rejected = ret != 0;
+ #ifdef CONFIG_YLP_SOC_SLEEP
+ 	if (s2idle && ylp_sleep_active()) {
+-		this_cpu_write(ylp_psci.out, ktime_get_boot_fast_ns());
++		this_cpu_write(ylp_psci.out, arch_timer_read_counter());
+ 		this_cpu_write(ylp_psci.rc, ret);
++		if (ret && !this_cpu_read(ylp_psci.first_error)) {
++			this_cpu_write(ylp_psci.first_failed_state, state);
++			this_cpu_write(ylp_psci.first_error, ret);
++		}
+ 	}
+ #endif
+ 	if (s2idle)
+@@ -166,7 +187,14 @@ static __cpuidle int __psci_enter_domain_idle_state(struct cpuidle_device *dev,
+ 	if (s2idle && !domain_rc)
+ 		ylp_mark(YLP_DOMAIN_UP, state);
+ 	ylp_sleep_count(YLP_DOMAIN_RETURN);
++#ifdef CONFIG_YLP_SOC_SLEEP
++	__this_cpu_write(ylp_psci.rd_failed, false);
++#endif
+ 	cpu_rc = cpu_pm_exit();
++#ifdef CONFIG_YLP_SOC_SLEEP
++	if (!cpu_rc && __this_cpu_read(ylp_psci.rd_failed))
++		cpu_rc = -ETIMEDOUT;
++#endif
+ 	if (domain_rc || cpu_rc || (s2idle && ylp_resume_status())) {
+ 		ret = -1;
+ 		if (s2idle) {
+@@ -178,9 +206,13 @@ static __cpuidle int __psci_enter_domain_idle_state(struct cpuidle_device *dev,
+ 	}
+ 	ylp_sleep_count(YLP_PM_RETURN);
+ 
+-	/* Correct domain-idlestate statistics if we failed to enter. */
+-	if (ret == -1 && ds->state)
+-		pm_genpd_inc_rejected(ds->pd, ds->state_idx);
++	/* A later restore error does not mean PSCI rejected entry. */
++	if (rejected && ds.state) {
++		if (direct)
++			pm_genpd_reject_s2idle(ds.pd, ds.state_idx);
++		else
++			pm_genpd_inc_rejected(ds.pd, ds.state_idx);
++	}
+ 
+ 	/* Clear the domain state to start fresh when back from idle. */
+ 	psci_clear_domain_state();
+@@ -287,16 +319,12 @@ static void psci_idle_init_syscore(void)
+ 		register_syscore(&psci_idle_syscore);
+ }
+ 
+-static void psci_idle_init_cpuhp(void)
++static int psci_idle_init_cpuhp(void)
+ {
+-	int err;
+-
+-	err = cpuhp_setup_state_nocalls(CPUHP_AP_CPU_PM_STARTING,
++	return cpuhp_setup_state_nocalls(CPUHP_AP_CPU_PM_STARTING,
+ 					"cpuidle/psci:online",
+ 					psci_idle_cpuhp_up,
+ 					psci_idle_cpuhp_down);
+-	if (err)
+-		pr_warn("Failed %d while setup cpuhp state\n", err);
+ }
+ 
+ static __cpuidle int psci_enter_idle_state(struct cpuidle_device *dev,
+@@ -427,6 +455,8 @@ static void psci_cpu_deinit_idle(int cpu)
+ 	struct psci_cpuidle_data *data = per_cpu_ptr(&psci_cpuidle_data, cpu);
+ 
+ 	dt_idle_detach_cpu(data->dev);
++	data->dev = NULL;
++	data->psci_states = NULL;
+ 	psci_cpuidle_use_syscore = false;
+ }
+ 
+@@ -496,8 +526,6 @@ static int psci_idle_init_cpu(struct device *dev, int cpu)
+ 	if (ret)
+ 		goto deinit;
+ 
+-	cpuidle_cooling_register(drv);
+-
+ 	return 0;
+ deinit:
+ 	psci_cpu_deinit_idle(cpu);
+@@ -523,12 +551,21 @@ static int psci_cpuidle_probe(struct platform_device *pdev)
+ 			goto out_fail;
+ 	}
+ 
++	ret = psci_idle_init_cpuhp();
++	if (ret)
++		goto out_fail;
++
+ 	psci_idle_init_syscore();
+-	psci_idle_init_cpuhp();
++	for_each_present_cpu(cpu) {
++		dev = per_cpu(cpuidle_devices, cpu);
++		cpuidle_cooling_register(cpuidle_get_cpu_driver(dev));
++	}
+ 	return 0;
+ 
+ out_fail:
+ 	while (--cpu >= 0) {
++		if (!cpu_present(cpu))
++			continue;
+ 		dev = per_cpu(cpuidle_devices, cpu);
+ 		drv = cpuidle_get_cpu_driver(dev);
+ 		cpuidle_unregister(drv);
+diff --git a/drivers/cpuidle/cpuidle.c b/drivers/cpuidle/cpuidle.c
+index 3692ffb0cbe3d17a08d0fbcbedca1533f23cfe38..5848764f664586211b5c9facac98fb66aed19c00 100644
+--- a/drivers/cpuidle/cpuidle.c
++++ b/drivers/cpuidle/cpuidle.c
+@@ -147,6 +147,7 @@ static noinstr void enter_s2idle_proper(struct cpuidle_driver *drv,
+ {
+ 	struct cpuidle_state *target_state = &drv->states[index];
+ 	ktime_t time_start, time_end;
++	int ret;
+ 
+ 	instrumentation_begin();
+ 
+@@ -164,7 +165,7 @@ static noinstr void enter_s2idle_proper(struct cpuidle_driver *drv,
+ 		/* Annotate away the indirect call */
+ 		instrumentation_begin();
+ 	}
+-	target_state->enter_s2idle(dev, drv, index);
++	ret = target_state->enter_s2idle(dev, drv, index);
+ 	if (WARN_ON_ONCE(!irqs_disabled()))
+ 		raw_local_irq_disable();
+ 	if (!(target_state->flags & CPUIDLE_FLAG_RCU_IDLE)) {
+@@ -176,8 +177,11 @@ static noinstr void enter_s2idle_proper(struct cpuidle_driver *drv,
+ 
+ 	time_end = ns_to_ktime(local_clock_noinstr());
+ 
+-	dev->states_usage[index].s2idle_time += ktime_us_delta(time_end, time_start);
+-	dev->states_usage[index].s2idle_usage++;
++	/* Some callbacks return zero on success, others return the index. */
++	if (ret >= 0) {
++		dev->states_usage[index].s2idle_time += ktime_us_delta(time_end, time_start);
++		dev->states_usage[index].s2idle_usage++;
++	}
+ 	instrumentation_end();
+ }
+ 
+diff --git a/drivers/cpuidle/dt_idle_genpd.c b/drivers/cpuidle/dt_idle_genpd.c
+index 7e5533fe38f2c201dafe132764c01c3524d17b00..01f7dbcf1f709e78d5be69de9c51568b316a75a9 100644
+--- a/drivers/cpuidle/dt_idle_genpd.c
++++ b/drivers/cpuidle/dt_idle_genpd.c
+@@ -172,14 +172,20 @@ int dt_idle_pd_remove_topology(struct device_node *np)
+ struct device *dt_idle_attach_cpu(int cpu, const char *name)
+ {
+ 	struct device *dev;
++	int ret;
+ 
+ 	dev = dev_pm_domain_attach_by_name(get_cpu_device(cpu), name);
+ 	if (IS_ERR_OR_NULL(dev))
+ 		return dev;
+ 
+ 	pm_runtime_irq_safe(dev);
+-	if (cpu_online(cpu))
+-		pm_runtime_get_sync(dev);
++	if (cpu_online(cpu)) {
++		ret = pm_runtime_resume_and_get(dev);
++		if (ret < 0) {
++			dev_pm_domain_detach(dev, false);
++			return ERR_PTR(ret);
++		}
++	}
+ 
+ 	dev_pm_syscore_device(dev, true);
+ 
+diff --git a/drivers/cpuidle/ylp-sleep.c b/drivers/cpuidle/ylp-sleep.c
+index 075fd8daa932d17704e4b1d99e4cda551e62c2b2..5870a35d9f7b6f9cca046333d813835eb112253a 100644
+--- a/drivers/cpuidle/ylp-sleep.c
++++ b/drivers/cpuidle/ylp-sleep.c
+@@ -257,7 +257,7 @@ void ylp_sleep_count(enum ylp_sleep_event event)
+ }
+ 
+ EXPORT_SYMBOL_GPL(ylp_sleep_count);
+-#ifdef CONFIG_YLP_SLEEP_TRACE
++
+ void ylp_sleep_request(u32 state, bool s2idle)
+ {
+ 	if (!ylp_sleep_active())
+@@ -280,7 +280,6 @@ void ylp_sleep_request(u32 state, bool s2idle)
+ 	}
+ }
+ 
+-#endif
+ static void ylp_report(int error)
+ {
+ 	static const char * const names[] = {
+@@ -297,6 +296,8 @@ static void ylp_report(int error)
+ 		for (phase = YLP_PREPARE; phase < YLP_PHASES; phase++) {
+ 			unsigned long *e = per_cpu_ptr(&ylp_counts, cpu)->event[phase];
+ 
++			if (!IS_ENABLED(CONFIG_YLP_SLEEP_TRACE) && !error && phase != YLP_LOOP)
++				continue;
+ 			if (!memchr_inv(e, 0, sizeof(*e) * YLP_EVENTS))
+ 				continue;
+ 			pr_info("YLP sleep cpu=%d phase=%s wfi=%lu fallback=%lu ordinary=%lu core=%lu cluster=%lu system=%lu other=%lu ok=%lu fail=%lu busy=%lu flush=%lu flush_err=%lu timer=%lu rd_sleep_err=%lu rd_wake_err=%lu exit=%lu abort=%lu domain_return=%lu pm_return=%lu pm_reject=%lu\n",
+@@ -309,7 +310,8 @@ static void ylp_report(int error)
+ 				e[YLP_DOMAIN_RETURN], e[YLP_PM_RETURN], e[YLP_PM_REJECT]);
+ 		}
+ 	}
+-	pr_info("YLP sleep ordinary WFI guard released rc=%d\n", error);
++	if (IS_ENABLED(CONFIG_YLP_SLEEP_TRACE))
++		pr_info("YLP sleep ordinary WFI guard released rc=%d\n", error);
+ }
+ 
+ int ylp_sleep_end(int error)
+diff --git a/drivers/firmware/arm_scmi/common.h b/drivers/firmware/arm_scmi/common.h
+index af5b025ee0723aafe0ac6809e00b9e42e854d8b4..b85996dc145f3ca89fc7f88bc419dbabb3f3cacb 100644
+--- a/drivers/firmware/arm_scmi/common.h
++++ b/drivers/firmware/arm_scmi/common.h
+@@ -402,6 +402,8 @@ struct scmi_shmem_io_ops {
+ };
+ 
+ /* shmem related declarations */
++#define SCMI_SHMEM_CHAN_STAT_CHANNEL_FREE	BIT(0)
++#define SCMI_SHMEM_CHAN_STAT_CHANNEL_ERROR	BIT(1)
+ struct scmi_shared_mem;
+ 
+ /**
+@@ -414,6 +416,7 @@ struct scmi_shared_mem;
+  * @fetch_notification: Copy the message notification from @shmem into @xfer
+  * @clear_channel: Clear the @shmem channel busy flag
+  * @poll_done: Check if poll has completed for @xfer on @shmem
++ * @read_status: Read the complete channel status word
+  * @channel_free: Check if @shmem channel is marked as free
+  * @channel_intr_enabled: Check is @shmem channel has requested a completion irq
+  * @setup_iomap: Setup IO shared memory for channel @cinfo
+@@ -434,6 +437,7 @@ struct scmi_shared_mem_operations {
+ 	void (*clear_channel)(struct scmi_shared_mem __iomem *shmem);
+ 	bool (*poll_done)(struct scmi_shared_mem __iomem *shmem,
+ 			  struct scmi_xfer *xfer);
++	u32 (*read_status)(struct scmi_shared_mem __iomem *shmem);
+ 	bool (*channel_free)(struct scmi_shared_mem __iomem *shmem);
+ 	bool (*channel_intr_enabled)(struct scmi_shared_mem __iomem *shmem);
+ 	void __iomem *(*setup_iomap)(struct scmi_chan_info *cinfo,
+diff --git a/drivers/firmware/arm_scmi/perf.c b/drivers/firmware/arm_scmi/perf.c
+index e830d3a99a5694789c443b5f6fa2920503286db4..b19430cb5fd0778ae194beb427c9a6768f046bc3 100644
+--- a/drivers/firmware/arm_scmi/perf.c
++++ b/drivers/firmware/arm_scmi/perf.c
+@@ -147,6 +147,7 @@ struct scmi_msg_resp_perf_describe_levels_v4 {
+ 
+ struct perf_dom_info {
+ 	u32 id;
++	int init_error;
+ 	bool set_limits;
+ 	bool perf_limit_notify;
+ 	bool perf_level_notify;
+@@ -207,6 +208,8 @@ static int scmi_perf_attributes_get(const struct scmi_protocol_handle *ph,
+ 	attr = t->rx.buf;
+ 
+ 	ret = ph->xops->do_xfer(ph, t);
++	if (!ret && t->rx.len < sizeof(*attr))
++		ret = -EPROTO;
+ 	if (!ret) {
+ 		u16 flags = le16_to_cpu(attr->flags);
+ 
+@@ -266,6 +269,8 @@ scmi_perf_domain_attributes_get(const struct scmi_protocol_handle *ph,
+ 	attr = t->rx.buf;
+ 
+ 	ret = ph->xops->do_xfer(ph, t);
++	if (!ret && t->rx.len < sizeof(*attr))
++		ret = -EPROTO;
+ 	if (!ret) {
+ 		flags = le32_to_cpu(attr->flags);
+ 
+@@ -327,12 +332,6 @@ scmi_perf_domain_attributes_get(const struct scmi_protocol_handle *ph,
+ 					    dom_info->id, NULL, dom_info->info.name,
+ 					    SCMI_MAX_STR_SIZE);
+ 
+-	xa_init(&dom_info->opps_by_lvl);
+-	if (dom_info->level_indexing_mode) {
+-		xa_init(&dom_info->opps_by_idx);
+-		hash_init(dom_info->opps_by_freq);
+-	}
+-
+ 	return ret;
+ }
+ 
+@@ -360,8 +359,13 @@ static int iter_perf_levels_update_state(struct scmi_iterator_state *st,
+ {
+ 	const struct scmi_msg_resp_perf_describe_levels *r = response;
+ 
++	if (st->rx_len < sizeof(*r))
++		return -EPROTO;
++
+ 	st->num_returned = le16_to_cpu(r->num_returned);
+ 	st->num_remaining = le16_to_cpu(r->num_remaining);
++	if (st->num_remaining && !st->num_returned)
++		return -EPROTO;
+ 
+ 	return 0;
+ }
+@@ -440,6 +444,19 @@ iter_perf_levels_process_response(const struct scmi_protocol_handle *ph,
+ 	struct scmi_opp *opp;
+ 	struct perf_dom_info *perf_dom = priv;
+ 
++	if (!st->loop_idx) {
++		size_t len;
++
++		if (PROTOCOL_REV_MAJOR(ph->version) <= 0x3)
++			len = struct_size_t(struct scmi_msg_resp_perf_describe_levels,
++					    opp, st->num_returned);
++		else
++			len = struct_size_t(struct scmi_msg_resp_perf_describe_levels_v4,
++					    opp, st->num_returned);
++		if (st->rx_len < len)
++			return -EPROTO;
++	}
++
+ 	opp = &perf_dom->opp[perf_dom->opp_count];
+ 	if (PROTOCOL_REV_MAJOR(ph->version) <= 0x3)
+ 		ret = process_response_opp(ph->dev, perf_dom, opp,
+@@ -505,6 +522,8 @@ scmi_perf_domain_lookup(const struct scmi_protocol_handle *ph, u32 domain)
+ 
+ 	if (domain >= pi->num_domains)
+ 		return ERR_PTR(-EINVAL);
++	if (pi->dom_info[domain].init_error)
++		return ERR_PTR(pi->dom_info[domain].init_error);
+ 
+ 	return pi->dom_info + domain;
+ }
+@@ -516,7 +535,7 @@ scmi_perf_info_get(const struct scmi_protocol_handle *ph, u32 domain)
+ 
+ 	dom = scmi_perf_domain_lookup(ph, domain);
+ 	if (IS_ERR(dom))
+-		return ERR_PTR(-EINVAL);
++		return ERR_CAST(dom);
+ 
+ 	return &dom->info;
+ }
+@@ -615,6 +634,8 @@ static int scmi_perf_msg_limits_get(const struct scmi_protocol_handle *ph,
+ 	put_unaligned_le32(domain, t->tx.buf);
+ 
+ 	ret = ph->xops->do_xfer(ph, t);
++	if (!ret && t->rx.len < sizeof(*limits))
++		ret = -EPROTO;
+ 	if (!ret) {
+ 		limits = t->rx.buf;
+ 
+@@ -755,6 +776,8 @@ static int scmi_perf_msg_level_get(const struct scmi_protocol_handle *ph,
+ 	put_unaligned_le32(domain, t->tx.buf);
+ 
+ 	ret = ph->xops->do_xfer(ph, t);
++	if (!ret && t->rx.len < sizeof(*level))
++		ret = -EPROTO;
+ 	if (!ret)
+ 		*level = get_unaligned_le32(t->rx.buf);
+ 
+@@ -909,6 +932,9 @@ scmi_dvfs_transition_latency_get(const struct scmi_protocol_handle *ph,
+ 	if (IS_ERR(dom))
+ 		return PTR_ERR(dom);
+ 
++	if (!dom->opp_count)
++		return -ENODATA;
++
+ 	/* uS to nS */
+ 	return dom->opp[dom->opp_count - 1].trans_latency_us * 1000;
+ }
+@@ -1120,16 +1146,23 @@ static bool scmi_perf_notify_supported(const struct scmi_protocol_handle *ph,
+ static int scmi_perf_set_notify_enabled(const struct scmi_protocol_handle *ph,
+ 					u8 evt_id, u32 src_id, bool enable)
+ {
++	struct perf_dom_info *dom;
+ 	int ret, cmd_id;
+ 
+ 	if (evt_id >= ARRAY_SIZE(evt_2_cmd))
+ 		return -EINVAL;
+ 
++	dom = scmi_perf_domain_lookup(ph, src_id);
++	if (IS_ERR(dom))
++		return PTR_ERR(dom);
++
+ 	cmd_id = evt_2_cmd[evt_id];
+ 	ret = scmi_perf_level_limits_notify(ph, src_id, cmd_id, enable);
+ 	if (ret)
+ 		pr_debug("FAIL_ENABLED - evt[%X] dom[%d] - ret:%d\n",
+ 			 evt_id, src_id, ret);
++	else if (evt_id == SCMI_EVENT_PERFORMANCE_LIMITS_CHANGED)
++		WRITE_ONCE(dom->info.limits_notify_enabled, enable);
+ 
+ 	return ret;
+ }
+@@ -1184,6 +1217,9 @@ static void *scmi_perf_fill_custom_report(const struct scmi_protocol_handle *ph,
+ 		r->domain_id = le32_to_cpu(p->domain_id);
+ 		r->range_max = le32_to_cpu(p->range_max);
+ 		r->range_min = le32_to_cpu(p->range_min);
++		/* The report buffer is shared across events and domains. */
++		r->range_max_freq = 0;
++		r->range_min_freq = 0;
+ 		/* Check if the reported domain exist at all */
+ 		dom = scmi_perf_domain_lookup(ph, r->domain_id);
+ 		if (IS_ERR(dom))
+@@ -1223,6 +1259,7 @@ static void *scmi_perf_fill_custom_report(const struct scmi_protocol_handle *ph,
+ 		r->domain_id = le32_to_cpu(p->domain_id);
+ 		/* Report translated freqs ONLY if available */
+ 		r->performance_level = le32_to_cpu(p->performance_level);
++		r->performance_level_freq = 0;
+ 		/* Check if the reported domain exist at all */
+ 		dom = scmi_perf_domain_lookup(ph, r->domain_id);
+ 		if (IS_ERR(dom))
+@@ -1290,7 +1327,7 @@ static const struct scmi_protocol_events perf_protocol_events = {
+ 
+ static int scmi_perf_protocol_init(const struct scmi_protocol_handle *ph)
+ {
+-	int domain, ret;
++	int domain, ret, ready = 0;
+ 	struct scmi_perf_info *pinfo;
+ 
+ 	dev_dbg(ph->dev, "Performance Version %d.%d\n",
+@@ -1313,14 +1350,36 @@ static int scmi_perf_protocol_init(const struct scmi_protocol_handle *ph)
+ 		struct perf_dom_info *dom = pinfo->dom_info + domain;
+ 
+ 		dom->id = domain;
+-		scmi_perf_domain_attributes_get(ph, dom, pinfo->notify_lim_cmd,
+-						pinfo->notify_lvl_cmd);
+-		scmi_perf_describe_levels_get(ph, dom);
++		xa_init(&dom->opps_by_lvl);
++		xa_init(&dom->opps_by_idx);
++		hash_init(dom->opps_by_freq);
++
++		ret = scmi_perf_domain_attributes_get(ph, dom, pinfo->notify_lim_cmd,
++						      pinfo->notify_lvl_cmd);
++		if (!ret) {
++			ret = scmi_perf_describe_levels_get(ph, dom);
++			/* Keep domains without level discovery usable. */
++			if (ret == -EOPNOTSUPP && !dom->opp_count)
++				ret = 0;
++		}
++		if (ret) {
++			/* A later page can fail after earlier OPPs were recorded. */
++			dom->init_error = ret;
++			dev_warn(ph->dev, "Failed to discover performance domain %d: %d\n",
++				 domain, ret);
++			continue;
++		}
+ 
++		ready++;
+ 		if (dom->perf_fastchannels)
+ 			scmi_perf_domain_init_fc(ph, dom);
+ 	}
+ 
++	if (!ready && pinfo->num_domains) {
++		scmi_perf_xa_destroy(pinfo);
++		return pinfo->dom_info[0].init_error;
++	}
++
+ 	ret = devm_add_action_or_reset(ph->dev, scmi_perf_xa_destroy, pinfo);
+ 	if (ret)
+ 		return ret;
+diff --git a/drivers/firmware/arm_scmi/shmem.c b/drivers/firmware/arm_scmi/shmem.c
+index dadb37557f8aee25465e1a423dfcb4a889852434..785c0ae5935cde048e29cbb487ba22987464549f 100644
+--- a/drivers/firmware/arm_scmi/shmem.c
++++ b/drivers/firmware/arm_scmi/shmem.c
+@@ -26,8 +26,6 @@
+ struct scmi_shared_mem {
+ 	__le32 reserved;
+ 	__le32 channel_status;
+-#define SCMI_SHMEM_CHAN_STAT_CHANNEL_ERROR	BIT(1)
+-#define SCMI_SHMEM_CHAN_STAT_CHANNEL_FREE	BIT(0)
+ 	__le32 reserved1[2];
+ 	__le32 flags;
+ #define SCMI_SHMEM_FLAG_INTR_ENABLED	BIT(0)
+@@ -139,9 +137,16 @@ static void shmem_fetch_response(struct scmi_shared_mem __iomem *shmem,
+ {
+ 	size_t len = ioread32(&shmem->length);
+ 
++	/* Both the message header and status must be present. */
++	if (len < 8) {
++		xfer->hdr.status = SCMI_ERR_PROTOCOL;
++		xfer->rx.len = 0;
++		return;
++	}
++
+ 	xfer->hdr.status = ioread32(shmem->msg_payload);
+ 	/* Skip the length of header and status in shmem area i.e 8 bytes */
+-	xfer->rx.len = min_t(size_t, xfer->rx.len, len > 8 ? len - 8 : 0);
++	xfer->rx.len = min_t(size_t, xfer->rx.len, len - 8);
+ 
+ 	/* Take a copy to the rx buffer.. */
+ 	copy_fromio(xfer->rx.buf, shmem->msg_payload + 4, xfer->rx.len);
+@@ -180,10 +185,14 @@ static bool shmem_poll_done(struct scmi_shared_mem __iomem *shmem,
+ 		 SCMI_SHMEM_CHAN_STAT_CHANNEL_FREE);
+ }
+ 
++static u32 shmem_read_status(struct scmi_shared_mem __iomem *shmem)
++{
++	return ioread32(&shmem->channel_status);
++}
++
+ static bool shmem_channel_free(struct scmi_shared_mem __iomem *shmem)
+ {
+-	return (ioread32(&shmem->channel_status) &
+-			SCMI_SHMEM_CHAN_STAT_CHANNEL_FREE);
++	return shmem_read_status(shmem) & SCMI_SHMEM_CHAN_STAT_CHANNEL_FREE;
+ }
+ 
+ static bool shmem_channel_intr_enabled(struct scmi_shared_mem __iomem *shmem)
+@@ -255,6 +264,7 @@ static const struct scmi_shared_mem_operations scmi_shmem_ops = {
+ 	.fetch_notification = shmem_fetch_notification,
+ 	.clear_channel = shmem_clear_channel,
+ 	.poll_done = shmem_poll_done,
++	.read_status = shmem_read_status,
+ 	.channel_free = shmem_channel_free,
+ 	.channel_intr_enabled = shmem_channel_intr_enabled,
+ 	.setup_iomap = shmem_setup_iomap,
+diff --git a/drivers/firmware/arm_scmi/transports/mailbox.c b/drivers/firmware/arm_scmi/transports/mailbox.c
+index b12bd07c2867c618dbc49f40baaccde3dcb726ed..2526ff3f12a1e2db1e02b14fbc20b66a0b1803e1 100644
+--- a/drivers/firmware/arm_scmi/transports/mailbox.c
++++ b/drivers/firmware/arm_scmi/transports/mailbox.c
+@@ -8,6 +8,7 @@
+ 
+ #include <linux/err.h>
+ #include <linux/device.h>
++#include <linux/ktime.h>
+ #include <linux/mailbox_client.h>
+ #include <linux/of.h>
+ #include <linux/of_address.h>
+@@ -27,6 +28,12 @@
+  * @shmem: Transmit/Receive shared memory area
+  * @chan_lock: Lock that prevents multiple xfers from being queued
+  * @io_ops: Transport specific I/O operations
++ * @ylp_tx: Serialize YLP CPUCP channel ownership checks before submission
++ * @ylp_start: Request time before serialization
++ * @ylp_submit: Mailbox submission time, zero if rejected before queueing
++ * @ylp_rx: Matching A2P callback time, zero if not observed
++ * @ylp_domain: PERF domain captured before the response reuses the TX buffer
++ * @ylp_header: Packed command header or U32_MAX when no command is pending
+  */
+ struct scmi_mailbox {
+ 	struct mbox_client cl;
+@@ -37,6 +44,12 @@ struct scmi_mailbox {
+ 	struct scmi_shared_mem __iomem *shmem;
+ 	struct mutex chan_lock;
+ 	struct scmi_shmem_io_ops *io_ops;
++	bool ylp_tx;
++	u64 ylp_start;
++	u64 ylp_submit;
++	u64 ylp_rx;
++	u32 ylp_header;
++	int ylp_domain;
+ };
+ 
+ #define client_to_scmi_mailbox(c) container_of(c, struct scmi_mailbox, cl)
+@@ -46,14 +59,20 @@ static struct scmi_transport_core_operations *core;
+ static void tx_prepare(struct mbox_client *cl, void *m)
+ {
+ 	struct scmi_mailbox *smbox = client_to_scmi_mailbox(cl);
++	struct scmi_xfer *xfer = m;
+ 
+ 	core->shmem->tx_prepare(smbox->shmem, m, smbox->cinfo,
+ 				smbox->io_ops->toio);
++	if (smbox->ylp_tx)
++		WRITE_ONCE(smbox->ylp_header, pack_scmi_header(&xfer->hdr));
+ }
+ 
+ static void rx_callback(struct mbox_client *cl, void *m)
+ {
+ 	struct scmi_mailbox *smbox = client_to_scmi_mailbox(cl);
++	u32 expected = READ_ONCE(smbox->ylp_header);
++	u64 rx = smbox->ylp_tx ? ktime_get_ns() : 0;
++	u32 header;
+ 
+ 	/*
+ 	 * An A2P IRQ is NOT valid when received while the platform still has
+@@ -73,8 +92,15 @@ static void rx_callback(struct mbox_client *cl, void *m)
+ 		return;
+ 	}
+ 
+-	core->rx_callback(smbox->cinfo,
+-		      core->shmem->read_header(smbox->shmem), NULL);
++	header = core->shmem->read_header(smbox->shmem);
++	if (smbox->ylp_tx) {
++		if (header != expected || expected == U32_MAX) {
++			core->bad_message_trace(smbox->cinfo, header, MSG_MBOX_SPURIOUS);
++			return;
++		}
++		WRITE_ONCE(smbox->ylp_rx, rx);
++	}
++	core->rx_callback(smbox->cinfo, header, NULL);
+ }
+ 
+ static bool
+@@ -218,6 +244,8 @@ static int mailbox_chan_setup(struct scmi_chan_info *cinfo, struct device *dev,
+ 	cl->rx_callback = rx_callback;
+ 	cl->tx_block = false;
+ 	cl->knows_txdone = tx;
++	smbox->ylp_header = U32_MAX;
++	smbox->ylp_tx = tx && of_machine_is_compatible("honor,ylp-w00");
+ 
+ 	cinfo->transport_info = smbox;
+ 	smbox->cinfo = cinfo;
+@@ -287,10 +315,34 @@ static int mailbox_chan_free(int id, void *p, void *data)
+ 	return 0;
+ }
+ 
++/* chan_lock serializes TX. RX never dereferences an expired transfer. */
++static void ylp_report_xfer(struct scmi_mailbox *smbox, struct scmi_xfer *xfer, int ret)
++{
++	struct scmi_chan_info *cinfo = smbox->cinfo;
++	u64 end = ktime_get_ns();
++	u32 status, slot;
++	bool free;
++
++	if (!ret && end - smbox->ylp_start <= 30 * NSEC_PER_MSEC)
++		return;
++
++	status = core->shmem->read_status(smbox->shmem);
++	free = status & SCMI_SHMEM_CHAN_STAT_CHANNEL_FREE;
++	slot = core->shmem->read_header(smbox->shmem);
++
++	dev_info_ratelimited(cinfo->dev,
++			     "YLP SCMI ch=%d id=%d proto=%#x msg=%#x domain=%d token=%u start_ns=%llu submit_ns=%llu rx_ns=%llu end_ns=%llu free=%u slot=%#x rc=%d status=%#x\n",
++			     cinfo->id, xfer->transfer_id, xfer->hdr.protocol_id,
++			     xfer->hdr.id, smbox->ylp_domain, xfer->hdr.seq,
++			     smbox->ylp_start, smbox->ylp_submit, READ_ONCE(smbox->ylp_rx),
++			     end, free, slot, ret, status);
++}
++
+ static int mailbox_send_message(struct scmi_chan_info *cinfo,
+ 				struct scmi_xfer *xfer)
+ {
+ 	struct scmi_mailbox *smbox = cinfo->transport_info;
++	u64 start = smbox->ylp_tx ? ktime_get_ns() : 0;
+ 	int ret;
+ 
+ 	/*
+@@ -301,10 +353,38 @@ static int mailbox_send_message(struct scmi_chan_info *cinfo,
+ 	 * only the one inflight.
+ 	 */
+ 	mutex_lock(&smbox->chan_lock);
++	if (smbox->ylp_tx) {
++		/* PERF_LIMITS_GET shares its domain buffer with the reply. */
++		smbox->ylp_domain = -1;
++		if (xfer->hdr.protocol_id == SCMI_PROTOCOL_PERF && xfer->hdr.id == 0x6 &&
++		    xfer->tx.len == sizeof(__le32))
++			smbox->ylp_domain = get_unaligned_le32(xfer->tx.buf);
++		smbox->ylp_start = start;
++		smbox->ylp_submit = 0;
++		WRITE_ONCE(smbox->ylp_rx, 0);
++	}
+ 
++	/*
++	 * CPUCP can own the SMT even on the first request after binding.
++	 * The mailbox tx_prepare callback cannot return an error to msg_submit(),
++	 * which would ring the doorbell with the previous header. Only
++	 * this mutex holder can take a free A2P slot on this platform.
++	 */
++	if (smbox->ylp_tx && !core->shmem->channel_free(smbox->shmem)) {
++		ylp_report_xfer(smbox, xfer, -EBUSY);
++		mutex_unlock(&smbox->chan_lock);
++		return -EBUSY;
++	}
++
++	if (smbox->ylp_tx)
++		smbox->ylp_submit = ktime_get_ns();
+ 	ret = mbox_send_message(smbox->chan, xfer);
+ 	/* mbox_send_message returns non-negative value on success */
+ 	if (ret < 0) {
++		if (smbox->ylp_tx) {
++			WRITE_ONCE(smbox->ylp_header, U32_MAX);
++			ylp_report_xfer(smbox, xfer, ret);
++		}
+ 		mutex_unlock(&smbox->chan_lock);
+ 		return ret;
+ 	}
+@@ -313,10 +393,14 @@ static int mailbox_send_message(struct scmi_chan_info *cinfo,
+ }
+ 
+ static void mailbox_mark_txdone(struct scmi_chan_info *cinfo, int ret,
+-				struct scmi_xfer *__unused)
++				struct scmi_xfer *xfer)
+ {
+ 	struct scmi_mailbox *smbox = cinfo->transport_info;
+ 
++	if (smbox->ylp_tx) {
++		WRITE_ONCE(smbox->ylp_header, U32_MAX);
++		ylp_report_xfer(smbox, xfer, ret);
++	}
+ 	mbox_client_txdone(smbox->chan, ret);
+ 
+ 	/* Release channel */
+@@ -328,6 +412,23 @@ static void mailbox_fetch_response(struct scmi_chan_info *cinfo,
+ {
+ 	struct scmi_mailbox *smbox = cinfo->transport_info;
+ 
++	/* The polling path can reach here without an RX callback. */
++	if (smbox->ylp_tx) {
++		u32 status = core->shmem->read_status(smbox->shmem);
++
++		if (!(status & SCMI_SHMEM_CHAN_STAT_CHANNEL_FREE) ||
++		    status & SCMI_SHMEM_CHAN_STAT_CHANNEL_ERROR) {
++			xfer->hdr.status = SCMI_ERR_COMMS;
++			xfer->rx.len = 0;
++			return;
++		}
++		if (core->shmem->read_header(smbox->shmem) != pack_scmi_header(&xfer->hdr)) {
++			xfer->hdr.status = SCMI_ERR_PROTOCOL;
++			xfer->rx.len = 0;
++			return;
++		}
++	}
++
+ 	core->shmem->fetch_response(smbox->shmem, xfer, smbox->io_ops->fromio);
+ }
+ 
+diff --git a/drivers/input/misc/pm8941-pwrkey.c b/drivers/input/misc/pm8941-pwrkey.c
+index fa8516e8d0ee363320c33dd5cb8e49c0c972a1f0..3a0c7f5264908cc6d530d60ec803d9600ba5adbd 100644
+--- a/drivers/input/misc/pm8941-pwrkey.c
++++ b/drivers/input/misc/pm8941-pwrkey.c
+@@ -20,6 +20,7 @@
+ #include <linux/spmi.h>
+ #include <linux/suspend.h>
+ #include <linux/ylp-panel.h>
++#include <linux/ylp_sleep.h>
+ #include <linux/ylp_stage.h>
+ #include <soc/qcom/qcom-spmi-pmic.h>
+ 
+@@ -88,7 +89,6 @@ struct pm8941_pwrkey {
+ 	bool last_status;
+ 	bool ylp_kpdpwr;
+ 	bool ylp_wake_only;
+-	struct notifier_block level_notifier;
+ 	bool wake_held;
+ 	bool s2_armed;
+ 	u8 s2_saved;
+@@ -174,13 +174,19 @@ static irqreturn_t pm8941_pwrkey_irq(int irq, void *_data)
+ 		}
+ 	}
+ 
+-	err = regmap_read(pwrkey->regmap, pwrkey->baseaddr + PON_RT_STS, &sts);
+-	if (err)
+-		return IRQ_HANDLED;
+-
++	/* An IRQ during prepare still counts if the subsequent SPMI read fails. */
+ 	if (READ_ONCE(pwrkey->ylp_kpdpwr) && device_may_wakeup(pwrkey->dev))
+ 		pm_wakeup_event(pwrkey->dev, 0);
+ 
++	err = regmap_read(pwrkey->regmap, pwrkey->baseaddr + PON_RT_STS, &sts);
++	/* A lost release has no following edge. Resample the live level once. */
++	if (err == -EIO || err == -ETIMEDOUT)
++		err = regmap_read(pwrkey->regmap, pwrkey->baseaddr + PON_RT_STS, &sts);
++	if (err) {
++		dev_err_ratelimited(pwrkey->dev, "failed to read key status: %d\n", err);
++		return IRQ_HANDLED;
++	}
++
+ 	sts &= pwrkey->data->status_bit;
+ 
+ 	if (pwrkey->sw_debounce_time_us && !sts)
+@@ -342,20 +348,6 @@ static int ylp_kpdpwr_level(struct pm8941_pwrkey *key, const char *phase)
+ 	return hlos || pbs ? -EBUSY : 0;
+ }
+ 
+-/* Sample before userspace freezes. Only the device callback gates s2idle. */
+-static int ylp_kpdpwr_notify(struct notifier_block *nb, unsigned long event, void *data)
+-{
+-	struct pm8941_pwrkey *key = container_of(nb, struct pm8941_pwrkey, level_notifier);
+-	int ret;
+-
+-	if (event == PM_SUSPEND_PREPARE || event == PM_POST_SUSPEND) {
+-		ret = ylp_kpdpwr_level(key, event == PM_SUSPEND_PREPARE ? "prepare" : "post");
+-		if (ret && ret != -EBUSY)
+-			dev_warn(key->dev, "KPDPWR observation failed: %d\n", ret);
+-	}
+-	return NOTIFY_DONE;
+-}
+-
+ static int ylp_kpdpwr_suspend(struct pm8941_pwrkey *key)
+ {
+ 	unsigned int base = key->pon_pbs_baseaddr;
+@@ -407,8 +399,10 @@ static int ylp_kpdpwr_suspend(struct pm8941_pwrkey *key)
+ unwind:
+ 	/* A failing suspend callback will not get its matching resume. */
+ 	err = ylp_kpdpwr_restore(key);
+-	if (err)
++	if (err) {
++		ylp_resume_error(err);
+ 		dev_err(key->dev, "KPDPWR rollback failed: %d\n", err);
++	}
+ 	return err ?: ret;
+ }
+ 
+@@ -419,7 +413,10 @@ static int ylp_kpdpwr_put_wake(struct pm8941_pwrkey *key)
+ 	/* The IRQ core retains the reference on a failed last put. */
+ 	if (!ret)
+ 		key->wake_held = false;
+-	dev_info(key->dev, "YLP pwrkey disable irq=%d rc=%d\n", key->irq, ret);
++	else
++		ylp_resume_error(ret);
++	if (key->ylp_kpdpwr)
++		dev_info(key->dev, "YLP pwrkey disable irq=%d rc=%d\n", key->irq, ret);
+ 	return ret;
+ }
+ 
+@@ -434,10 +431,8 @@ static int pm8941_pwrkey_suspend(struct device *dev)
+ 		return 0;
+ 
+ 	ret = enable_irq_wake(key->irq);
+-	if (key->code != KEY_POWER || !of_machine_is_compatible("honor,ylp-w00"))
+-		return 0;
+-
+-	dev_info(dev, "YLP pwrkey enable irq=%d rc=%d\n", key->irq, ret);
++	if (key->ylp_kpdpwr)
++		dev_info(dev, "YLP pwrkey enable irq=%d rc=%d\n", key->irq, ret);
+ 	if (ret)
+ 		return ret;
+ 	key->wake_held = true;
+@@ -456,12 +451,8 @@ static int pm8941_pwrkey_resume(struct device *dev)
+ 	struct pm8941_pwrkey *key = dev_get_drvdata(dev);
+ 	int ret, err = 0;
+ 
+-	if (!key->wake_held) {
+-		if (device_may_wakeup(dev) &&
+-		    (key->code != KEY_POWER || !of_machine_is_compatible("honor,ylp-w00")))
+-			disable_irq_wake(key->irq);
++	if (!key->wake_held)
+ 		return 0;
+-	}
+ 
+ 	if (key->s2_armed) {
+ 		err = ylp_kpdpwr_restore(key);
+@@ -644,6 +635,24 @@ static int pm8941_pwrkey_probe(struct platform_device *pdev)
+ 		return error;
+ 	}
+ 
++	wakeup = pwrkey->data->wakeup_source_default ||
++		of_property_read_bool(pdev->dev.of_node, "wakeup-source");
++
++	if (wakeup && !device_may_wakeup(&pdev->dev)) {
++		error = device_init_wakeup(&pdev->dev, true);
++		if (error) {
++			if (error != -EEXIST)
++				device_init_wakeup(&pdev->dev, false);
++			return dev_err_probe(&pdev->dev, error, "failed to initialize wakeup\n");
++		}
++		error = devm_add_action_or_reset(&pdev->dev, device_disable_wakeup,
++						 &pdev->dev);
++		if (error)
++			return error;
++	} else if (!wakeup) {
++		device_init_wakeup(&pdev->dev, false);
++	}
++
+ 	if (pwrkey->data->supports_ps_hold_poff_config) {
+ 		pwrkey->reboot_notifier.notifier_call = pm8941_reboot_notify;
+ 		error = register_reboot_notifier(&pwrkey->reboot_notifier);
+@@ -654,19 +663,7 @@ static int pm8941_pwrkey_probe(struct platform_device *pdev)
+ 		}
+ 	}
+ 
+-	wakeup = pwrkey->data->wakeup_source_default ||
+-		of_property_read_bool(pdev->dev.of_node, "wakeup-source");
+-
+ 	platform_set_drvdata(pdev, pwrkey);
+-	device_init_wakeup(&pdev->dev, wakeup);
+-	if (pwrkey->ylp_kpdpwr) {
+-		pwrkey->level_notifier.notifier_call = ylp_kpdpwr_notify;
+-		error = register_pm_notifier(&pwrkey->level_notifier);
+-		if (error) {
+-			pwrkey->level_notifier.notifier_call = NULL;
+-			dev_warn(&pdev->dev, "no early key snapshot: %d\n", error);
+-		}
+-	}
+ 
+ 	return 0;
+ }
+@@ -675,8 +672,6 @@ static void pm8941_pwrkey_remove(struct platform_device *pdev)
+ {
+ 	struct pm8941_pwrkey *pwrkey = platform_get_drvdata(pdev);
+ 
+-	if (pwrkey->level_notifier.notifier_call)
+-		unregister_pm_notifier(&pwrkey->level_notifier);
+ 	if (pwrkey->data->supports_ps_hold_poff_config)
+ 		unregister_reboot_notifier(&pwrkey->reboot_notifier);
+ }
+diff --git a/drivers/irqchip/irq-gic-v3-its.c b/drivers/irqchip/irq-gic-v3-its.c
+index 86222ce8b901d257143e50283551033fa10b9b46..187a621e1226969423a6a7515986e5e77df4f1e8 100644
+--- a/drivers/irqchip/irq-gic-v3-its.c
++++ b/drivers/irqchip/irq-gic-v3-its.c
+@@ -2120,7 +2120,8 @@ static struct lpi_range *mk_lpi_range(u32 base, u32 span)
+ 	return range;
+ }
+ 
+-static int alloc_lpi_range(u32 nr_lpis, u32 *base)
++static int alloc_lpi_range(u32 nr_lpis, u32 *base, unsigned long **bitmap,
++			   u16 **col_map)
+ {
+ 	struct lpi_range *range, *tmp;
+ 	int err = -ENOSPC;
+@@ -2128,24 +2129,39 @@ static int alloc_lpi_range(u32 nr_lpis, u32 *base)
+ 	mutex_lock(&lpi_range_lock);
+ 
+ 	list_for_each_entry_safe(range, tmp, &lpi_range_list, entry) {
+-		if (range->span >= nr_lpis) {
+-			*base = range->base_id;
+-			range->base_id += nr_lpis;
+-			range->span -= nr_lpis;
+-
+-			if (range->span == 0) {
+-				list_del(&range->entry);
+-				kfree(range);
+-			}
++		if (range->span < nr_lpis)
++			continue;
+ 
+-			err = 0;
++		/* Returning a range also needs memory. Commit only once ready. */
++		err = -ENOMEM;
++		*bitmap = bitmap_zalloc(nr_lpis, GFP_KERNEL);
++		if (!*bitmap)
+ 			break;
++
++		if (col_map) {
++			*col_map = kzalloc_objs(**col_map, nr_lpis);
++			if (!*col_map) {
++				bitmap_free(*bitmap);
++				*bitmap = NULL;
++				break;
++			}
+ 		}
++
++		*base = range->base_id;
++		range->base_id += nr_lpis;
++		range->span -= nr_lpis;
++		if (!range->span) {
++			list_del(&range->entry);
++			kfree(range);
++		}
++
++		pr_debug("ITS: alloc %u:%u\n", *base, nr_lpis);
++		err = 0;
++		break;
+ 	}
+ 
+ 	mutex_unlock(&lpi_range_lock);
+ 
+-	pr_debug("ITS: alloc %u:%u\n", *base, nr_lpis);
+ 	return err;
+ }
+ 
+@@ -2217,36 +2233,23 @@ static int __init its_lpi_init(u32 id_bits)
+ 	return err;
+ }
+ 
+-static unsigned long *its_lpi_alloc(int nr_irqs, u32 *base, int *nr_ids)
++static unsigned long *its_lpi_alloc(int nr_irqs, u32 *base, int *nr_ids,
++				    u16 **col_map)
+ {
+ 	unsigned long *bitmap = NULL;
+-	int err = 0;
++	int err;
+ 
+ 	do {
+-		err = alloc_lpi_range(nr_irqs, base);
+-		if (!err)
+-			break;
+-
++		err = alloc_lpi_range(nr_irqs, base, &bitmap, col_map);
++		if (!err) {
++			*nr_ids = nr_irqs;
++			return bitmap;
++		}
+ 		nr_irqs /= 2;
+-	} while (nr_irqs > 0);
+-
+-	if (!nr_irqs)
+-		err = -ENOSPC;
++	} while (err == -ENOSPC && nr_irqs);
+ 
+-	if (err)
+-		goto out;
+-
+-	bitmap = bitmap_zalloc(nr_irqs, GFP_ATOMIC);
+-	if (!bitmap)
+-		goto out;
+-
+-	*nr_ids = nr_irqs;
+-
+-out:
+-	if (!bitmap)
+-		*base = *nr_ids = 0;
+-
+-	return bitmap;
++	*base = *nr_ids = 0;
++	return NULL;
+ }
+ 
+ static void its_lpi_free(unsigned long *bitmap, u32 base, u32 nr_ids)
+@@ -3472,7 +3475,7 @@ static struct its_device *its_create_device(struct its_node *its, u32 dev_id,
+ 	unsigned long flags;
+ 	u16 *col_map = NULL;
+ 	void *itt;
+-	int lpi_base;
++	u32 lpi_base;
+ 	int nr_lpis;
+ 	int nr_ites;
+ 	int id_bits;
+@@ -3498,24 +3501,19 @@ static struct its_device *its_create_device(struct its_node *its, u32 dev_id,
+ 	itt = itt_alloc_pool(its->numa_node, sz);
+ 
+ 	dev = kzalloc_obj(*dev);
++	if (!dev || !itt)
++		goto out_free;
+ 
+ 	if (alloc_lpis) {
+-		lpi_map = its_lpi_alloc(nvecs, &lpi_base, &nr_lpis);
+-		if (lpi_map)
+-			col_map = kzalloc_objs(*col_map, nr_lpis);
++		lpi_map = its_lpi_alloc(nvecs, &lpi_base, &nr_lpis, &col_map);
+ 	} else {
+ 		col_map = kzalloc_objs(*col_map, nr_ites);
+ 		nr_lpis = 0;
+ 		lpi_base = 0;
+ 	}
+ 
+-	if (!dev || !itt || !col_map || (!lpi_map && alloc_lpis)) {
+-		kfree(dev);
+-		itt_free_pool(itt, sz);
+-		bitmap_free(lpi_map);
+-		kfree(col_map);
+-		return NULL;
+-	}
++	if (!col_map)
++		goto out_free;
+ 
+ 	gic_flush_dcache_to_poc(itt, sz);
+ 
+@@ -3539,6 +3537,11 @@ static struct its_device *its_create_device(struct its_node *its, u32 dev_id,
+ 	its_send_mapd(dev, 1);
+ 
+ 	return dev;
++
++out_free:
++	kfree(dev);
++	itt_free_pool(itt, sz);
++	return NULL;
+ }
+ 
+ static void its_free_device(struct its_device *its_dev)
+@@ -3698,12 +3701,15 @@ static int its_irq_domain_alloc(struct irq_domain *domain, unsigned int virq,
+ 
+ 	err = iommu_dma_prepare_msi(info->desc, its->get_msi_base(its_dev));
+ 	if (err)
+-		return err;
++		goto release_region;
+ 
+ 	for (i = 0; i < nr_irqs; i++) {
+ 		err = its_irq_gic_domain_alloc(domain, virq + i, hwirq + i);
+-		if (err)
+-			return err;
++		if (err) {
++			if (i)
++				irq_domain_free_irqs_common(domain, virq, i);
++			goto release_region;
++		}
+ 
+ 		irq_domain_set_hwirq_and_chip(domain, virq + i,
+ 					      hwirq + i, &its_irq_chip, its_dev);
+@@ -3717,6 +3723,12 @@ static int its_irq_domain_alloc(struct irq_domain *domain, unsigned int virq,
+ 	}
+ 
+ 	return 0;
++
++release_region:
++	bitmap_release_region(its_dev->event_map.lpi_map,
++			      hwirq - its_dev->event_map.lpi_base,
++			      get_count_order(nr_irqs));
++	return err;
+ }
+ 
+ static int its_irq_domain_activate(struct irq_domain *domain,
+@@ -4641,9 +4653,10 @@ static int its_vpe_irq_domain_alloc(struct irq_domain *domain, unsigned int virq
+ 	struct its_vm *vm = args;
+ 	unsigned long *bitmap;
+ 	struct page *vprop_page;
+-	int base, nr_ids, i, err = 0;
++	int nr_ids, i, err = 0;
++	u32 base;
+ 
+-	bitmap = its_lpi_alloc(roundup_pow_of_two(nr_irqs), &base, &nr_ids);
++	bitmap = its_lpi_alloc(roundup_pow_of_two(nr_irqs), &base, &nr_ids, NULL);
+ 	if (!bitmap)
+ 		return -ENOMEM;
+ 
+diff --git a/drivers/irqchip/irq-gic-v3.c b/drivers/irqchip/irq-gic-v3.c
+index dacbdd6b62a6dfc51c47dd8e0ad3eb71714b363e..c16dd3053e4b56dd97ea69e0857f5215003b72d4 100644
+--- a/drivers/irqchip/irq-gic-v3.c
++++ b/drivers/irqchip/irq-gic-v3.c
+@@ -1488,7 +1488,9 @@ static int gic_cpu_pm_notifier(struct notifier_block *self,
+ {
+ 	if (cmd == CPU_PM_EXIT || cmd == CPU_PM_ENTER_FAILED) {
+ 		if (gic_dist_security_disabled() && gic_enable_redist(true)) {
+-			/* Preserve the notifier chain. Do not publish an online RD. */
++			/* Keep later notifiers running even outside s2idle. */
++			if (cmd == CPU_PM_EXIT)
++				ylp_psci_rd_failed();
+ 			ylp_resume_error(-ETIMEDOUT);
+ 			return NOTIFY_DONE;
+ 		}
+diff --git a/drivers/irqchip/qcom-pdc.c b/drivers/irqchip/qcom-pdc.c
+index 82f146d7c1bcc4889ba8e262d22fc9f10e00a097..05460998937626664be3968f506d0e185e2e6c14 100644
+--- a/drivers/irqchip/qcom-pdc.c
++++ b/drivers/irqchip/qcom-pdc.c
+@@ -402,14 +402,15 @@ static int qcom_pdc_gic_set_type(struct irq_data *d, unsigned int type)
+ 		return -EINVAL;
+ 	}
+ 
+-	old_pdc_type = pdc_reg_read(pdc->regs->irq_cfg_reg, d->hwirq);
+-	pdc_type |= (old_pdc_type & ~pdc->cfg_fields->irq_type);
+-	pdc_reg_write(pdc->regs->irq_cfg_reg, d->hwirq, pdc_type);
+-
++	/* Leave the PDC untouched if the parent rejects the new type. */
+ 	ret = irq_chip_set_type_parent(d, type);
+ 	if (ret)
+ 		return ret;
+ 
++	old_pdc_type = pdc_reg_read(pdc->regs->irq_cfg_reg, d->hwirq);
++	pdc_type |= (old_pdc_type & ~pdc->cfg_fields->irq_type);
++	pdc_reg_write(pdc->regs->irq_cfg_reg, d->hwirq, pdc_type);
++
+ 	/*
+ 	 * When we change types the PDC can give a phantom interrupt.
+ 	 * Clear it.  Specifically the phantom shows up when reconfiguring
+diff --git a/drivers/mailbox/qcom-cpucp-mbox.c b/drivers/mailbox/qcom-cpucp-mbox.c
+index 37228a57af53eb6ca18bf4cdbbb9acefdc4c217b..59e13a2b8be2a5cb0af413f5f8b807df1d2a89e7 100644
+--- a/drivers/mailbox/qcom-cpucp-mbox.c
++++ b/drivers/mailbox/qcom-cpucp-mbox.c
+@@ -38,12 +38,18 @@ struct qcom_cpucp_mbox_data {
+  * @chans:			The mailbox channel
+  * @mbox:			The mailbox controller
+  * @tx_base:			Base address of the CPUCP tx registers
++ * @irq:			Interrupt shared by all channels
++ * @lock:			Serializes channel enables and IRQ snapshots
++ * @enabled:			Channels with an active client
+  * @rx_base:			Base address of the CPUCP rx registers
+  */
+ struct qcom_cpucp_mbox {
+ 	struct mbox_chan *chans;
+ 	struct mbox_controller mbox;
+ 	void __iomem *tx_base;
++	int irq;
++	spinlock_t lock;
++	u64 enabled;
+ 	void __iomem *rx_base;
+ };
+ 
+@@ -55,33 +61,21 @@ static inline int channel_number(struct mbox_chan *chan)
+ static irqreturn_t qcom_cpucp_mbox_irq_fn(int irq, void *data)
+ {
+ 	struct qcom_cpucp_mbox *cpucp = data;
+-	u64 status;
++	u64 status, enabled;
+ 	int i;
+ 
+-	status = readq(cpucp->rx_base + APSS_CPUCP_RX_MBOX_STAT);
++	scoped_guard(spinlock_irqsave, &cpucp->lock) {
++		status = readq(cpucp->rx_base + APSS_CPUCP_RX_MBOX_STAT);
++		enabled = cpucp->enabled;
++	}
+ 
+ 	for_each_set_bit(i, (unsigned long *)&status, cpucp->mbox.num_chans) {
+ 		u64 val = readq(cpucp->rx_base + APSS_CPUCP_RX_MBOX_CMD(i));
+-		struct mbox_chan *chan = &cpucp->chans[i];
+-		struct mbox_client *cl;
+-		unsigned long flags;
+-
+-		/*
+-		 * Provide mutual exclusion with changes to chan->cl.
+-		 * Save cl locally and clear the HW interrupt inside the lock,
+-		 * then invoke mbox_chan_received_data() outside the lock to
+-		 * avoid a PREEMPT_RT self-deadlock: mbox_chan_received_data()
+-		 * can call back into mbox_send_message() via scmi_rx_callback()
+-		 * -> mailbox_clear_channel(), which re-acquires chan->lock
+-		 * (converted to an rt_spinlock under PREEMPT_RT).
+-		 */
+-		spin_lock_irqsave(&chan->lock, flags);
+-		cl = chan->cl;
+-		writeq(BIT(i), cpucp->rx_base + APSS_CPUCP_RX_MBOX_CLEAR);
+-		spin_unlock_irqrestore(&chan->lock, flags);
+ 
+-		if (cl)
+-			mbox_chan_received_data(chan, &val);
++		writeq(BIT(i), cpucp->rx_base + APSS_CPUCP_RX_MBOX_CLEAR);
++		/* SCMI can send on the same channel from its callback. */
++		if (enabled & BIT(i))
++			mbox_chan_received_data(&cpucp->chans[i], &val);
+ 	}
+ 
+ 	return IRQ_HANDLED;
+@@ -90,12 +84,10 @@ static irqreturn_t qcom_cpucp_mbox_irq_fn(int irq, void *data)
+ static int qcom_cpucp_mbox_startup(struct mbox_chan *chan)
+ {
+ 	struct qcom_cpucp_mbox *cpucp = container_of(chan->mbox, struct qcom_cpucp_mbox, mbox);
+-	unsigned long chan_id = channel_number(chan);
+-	u64 val;
+ 
+-	val = readq(cpucp->rx_base + APSS_CPUCP_RX_MBOX_EN);
+-	val |= BIT(chan_id);
+-	writeq(val, cpucp->rx_base + APSS_CPUCP_RX_MBOX_EN);
++	guard(spinlock_irqsave)(&cpucp->lock);
++	cpucp->enabled |= BIT(channel_number(chan));
++	writeq(cpucp->enabled, cpucp->rx_base + APSS_CPUCP_RX_MBOX_EN);
+ 
+ 	return 0;
+ }
+@@ -103,12 +95,14 @@ static int qcom_cpucp_mbox_startup(struct mbox_chan *chan)
+ static void qcom_cpucp_mbox_shutdown(struct mbox_chan *chan)
+ {
+ 	struct qcom_cpucp_mbox *cpucp = container_of(chan->mbox, struct qcom_cpucp_mbox, mbox);
+-	unsigned long chan_id = channel_number(chan);
+-	u64 val;
+ 
+-	val = readq(cpucp->rx_base + APSS_CPUCP_RX_MBOX_EN);
+-	val &= ~BIT(chan_id);
+-	writeq(val, cpucp->rx_base + APSS_CPUCP_RX_MBOX_EN);
++	scoped_guard(spinlock_irqsave, &cpucp->lock) {
++		cpucp->enabled &= ~BIT(channel_number(chan));
++		writeq(cpucp->enabled, cpucp->rx_base + APSS_CPUCP_RX_MBOX_EN);
++	}
++
++	/* The core clears chan->cl as soon as shutdown returns. */
++	synchronize_irq(cpucp->irq);
+ }
+ 
+ static int qcom_cpucp_mbox_send_data(struct mbox_chan *chan, void *data)
+@@ -172,6 +166,8 @@ static int qcom_cpucp_mbox_probe(struct platform_device *pdev)
+ 	if (irq < 0)
+ 		return irq;
+ 
++	cpucp->irq = irq;
++	spin_lock_init(&cpucp->lock);
+ 	ret = devm_request_irq(dev, irq, qcom_cpucp_mbox_irq_fn,
+ 			       IRQF_TRIGGER_HIGH | IRQF_NO_SUSPEND, "apss_cpucp_mbox", cpucp);
+ 	if (ret < 0)
+diff --git a/drivers/mailbox/qcom-ipcc.c b/drivers/mailbox/qcom-ipcc.c
+index 800c58e3b6a6f05c3d224f5213c6b6dcc70df063..e5216e5c1b0871abec05ab33a306af15333ea13f 100644
+--- a/drivers/mailbox/qcom-ipcc.c
++++ b/drivers/mailbox/qcom-ipcc.c
+@@ -164,32 +164,28 @@ static int qcom_ipcc_mbox_send_data(struct mbox_chan *chan, void *data)
+ 	return 0;
+ }
+ 
+-static void qcom_ipcc_mbox_shutdown(struct mbox_chan *chan)
+-{
+-	guard(spinlock_irqsave)(&chan->lock);
+-
+-	chan->con_priv = NULL;
+-}
+-
+ static struct mbox_chan *qcom_ipcc_mbox_xlate(struct mbox_controller *mbox,
+ 					const struct of_phandle_args *ph)
+ {
+ 	struct qcom_ipcc *ipcc = to_qcom_ipcc(mbox);
+ 	struct qcom_ipcc_chan_info *mchan;
+ 	struct mbox_chan *chan, *free_chan = NULL;
+-	struct device *dev;
+ 	int chan_id;
+ 
+-	dev = ipcc->dev;
+-
+ 	if (ph->args_count != 2)
+ 		return ERR_PTR(-EINVAL);
+ 
++	/*
++	 * The core serializes translation and binding, but a client can
++	 * release its channel concurrently. Use the core's client pointer
++	 * under the same lock that clears it.
++	 */
+ 	for (chan_id = 0; chan_id < mbox->num_chans; chan_id++) {
+ 		chan = &ipcc->chans[chan_id];
++		guard(spinlock_irqsave)(&chan->lock);
+ 		mchan = chan->con_priv;
+ 
+-		if (!mchan) {
++		if (!chan->cl) {
+ 			/* Keep scanning past holes to reject duplicate channel requests. */
+ 			if (!free_chan)
+ 				free_chan = chan;
+@@ -202,22 +198,15 @@ static struct mbox_chan *qcom_ipcc_mbox_xlate(struct mbox_controller *mbox,
+ 	if (!free_chan)
+ 		return ERR_PTR(-EBUSY);
+ 
+-	chan = free_chan;
+-
+-	mchan = devm_kzalloc_obj(dev, *mchan);
+-	if (!mchan)
+-		return ERR_PTR(-ENOMEM);
+-
++	mchan = free_chan->con_priv;
+ 	mchan->client_id = ph->args[0];
+ 	mchan->signal_id = ph->args[1];
+-	chan->con_priv = mchan;
+ 
+-	return chan;
++	return free_chan;
+ }
+ 
+ static const struct mbox_chan_ops ipcc_mbox_chan_ops = {
+ 	.send_data = qcom_ipcc_mbox_send_data,
+-	.shutdown = qcom_ipcc_mbox_shutdown,
+ };
+ 
+ static int qcom_ipcc_setup_mbox(struct qcom_ipcc *ipcc,
+@@ -256,6 +245,13 @@ static int qcom_ipcc_setup_mbox(struct qcom_ipcc *ipcc,
+ 	if (!ipcc->chans)
+ 		return -ENOMEM;
+ 
++	ipcc->mchan = devm_kzalloc_objs(dev, struct qcom_ipcc_chan_info, ipcc->num_chans);
++	if (!ipcc->mchan)
++		return -ENOMEM;
++
++	for (i = 0; i < ipcc->num_chans; i++)
++		ipcc->chans[i].con_priv = &ipcc->mchan[i];
++
+ 	mbox = &ipcc->mbox;
+ 	mbox->dev = dev;
+ 	mbox->num_chans = ipcc->num_chans;
+diff --git a/drivers/spmi/spmi-pmic-arb.c b/drivers/spmi/spmi-pmic-arb.c
+index ee3f0704c3f2a34afb9749f4de775a471abe6d8b..b9c96debe79086f1abbb8770d015402299a96509 100644
+--- a/drivers/spmi/spmi-pmic-arb.c
++++ b/drivers/spmi/spmi-pmic-arb.c
+@@ -18,6 +18,7 @@
+ #include <linux/of_address.h>
+ #include <linux/of_irq.h>
+ #include <linux/platform_device.h>
++#include <linux/rcupdate.h>
+ #include <linux/slab.h>
+ #include <linux/spmi.h>
+ 
+@@ -93,8 +94,6 @@ enum pmic_arb_channel {
+ 	PMIC_ARB_CHANNEL_OBS,
+ };
+ 
+-#define PMIC_ARB_MAX_BUSES		4
+-
+ /* Maximum number of support PMIC peripherals */
+ #define PMIC_ARB_MAX_PERIPHS		512
+ #define PMIC_ARB_MAX_PERIPHS_V7		1024
+@@ -192,7 +191,6 @@ struct spmi_pmic_arb_bus {
+  * @ee:			the current Execution Environment
+  * @ver_ops:		version dependent operations.
+  * @max_periphs:	Number of elements in apid_data[]
+- * @buses:		per arbiter buses instances
+  * @buses_available:	number of buses registered
+  */
+ struct spmi_pmic_arb {
+@@ -205,7 +203,6 @@ struct spmi_pmic_arb {
+ 	u8			ee;
+ 	const struct pmic_arb_ver_ops *ver_ops;
+ 	int			max_periphs;
+-	struct spmi_pmic_arb_bus *buses[PMIC_ARB_MAX_BUSES];
+ 	int			buses_available;
+ };
+ 
+@@ -670,17 +667,20 @@ struct spmi_pmic_arb_qpnpint_type {
+ } __packed;
+ 
+ /* Simplified accessor functions for irqchip callbacks */
+-static void qpnpint_spmi_write(struct irq_data *d, u8 reg, void *buf,
+-			       size_t len)
++static int qpnpint_spmi_write(struct irq_data *d, u8 reg, void *buf,
++			      size_t len)
+ {
+ 	struct spmi_pmic_arb_bus *bus = irq_data_get_irq_chip_data(d);
+ 	u8 sid = hwirq_to_sid(d->hwirq);
+ 	u8 per = hwirq_to_per(d->hwirq);
++	int ret;
+ 
+-	if (pmic_arb_write_cmd(bus->spmic, SPMI_CMD_EXT_WRITEL, sid,
+-			       (per << 8) + reg, buf, len))
+-		dev_err_ratelimited(&bus->spmic->dev, "failed irqchip transaction on %x\n",
+-				    d->irq);
++	ret = pmic_arb_write_cmd(bus->spmic, SPMI_CMD_EXT_WRITEL, sid,
++				 (per << 8) + reg, buf, len);
++	if (ret)
++		dev_err_ratelimited(&bus->spmic->dev, "failed irqchip transaction on %x rc=%d\n",
++				    d->irq, ret);
++	return ret;
+ }
+ 
+ static int qpnpint_spmi_read(struct irq_data *d, u8 reg, void *buf, size_t len)
+@@ -914,7 +914,8 @@ static int qpnpint_irq_set_type(struct irq_data *d, unsigned int flow_type)
+ 
+ 	rc = qpnpint_spmi_masked_write(d, QPNPINT_REG_SET_TYPE, &type, &mask,
+ 				       sizeof(type));
+-	irq_set_handler_locked(d, flow_handler);
++	if (!rc)
++		irq_set_handler_locked(d, flow_handler);
+ 
+ 	return rc;
+ }
+@@ -955,6 +956,7 @@ static int qpnpint_irq_domain_activate(struct irq_domain *domain,
+ 	u16 sid = hwirq_to_sid(d->hwirq);
+ 	u16 irq = hwirq_to_irq(d->hwirq);
+ 	u8 buf;
++	int ret;
+ 
+ 	if (bus->apid_data[apid].irq_ee != pmic_arb->ee) {
+ 		dev_err(&bus->spmic->dev, "failed to xlate sid = %#x, periph = %#x, irq = %u: ee=%u but owner=%u\n",
+@@ -964,10 +966,11 @@ static int qpnpint_irq_domain_activate(struct irq_domain *domain,
+ 	}
+ 
+ 	buf = BIT(irq);
+-	qpnpint_spmi_write(d, QPNPINT_REG_EN_CLR, &buf, 1);
+-	qpnpint_spmi_write(d, QPNPINT_REG_LATCHED_CLR, &buf, 1);
++	ret = qpnpint_spmi_write(d, QPNPINT_REG_EN_CLR, &buf, 1);
++	if (ret)
++		return ret;
+ 
+-	return 0;
++	return qpnpint_spmi_write(d, QPNPINT_REG_LATCHED_CLR, &buf, 1);
+ }
+ 
+ static struct irq_chip pmic_arb_irqchip = {
+@@ -1949,6 +1952,30 @@ static const struct irq_domain_ops pmic_arb_irq_domain_ops = {
+ 	.translate = qpnpint_irq_domain_translate,
+ };
+ 
++static void spmi_pmic_arb_remove_irq(void *data)
++{
++	struct spmi_pmic_arb_bus *bus = data;
++	unsigned int apid, id;
++
++	irq_set_chained_handler(bus->irq, NULL);
++	/* Let in-flight chained handlers finish using the bus and domain. */
++	synchronize_rcu();
++	irq_set_handler_data(bus->irq, NULL);
++
++	/* Child removal frees handlers but can leave OF mappings behind. */
++	for (apid = bus->min_apid; apid <= bus->max_apid; apid++) {
++		u16 ppid = bus->apid_data[apid].ppid;
++
++		for (id = 0; id <= FIELD_MAX(HWIRQ_IRQID_MASK); id++) {
++			irq_hw_number_t hwirq;
++
++			hwirq = spec_to_hwirq(ppid >> 8, ppid & 0xff, id, apid);
++			irq_dispose_mapping(irq_find_mapping(bus->domain, hwirq));
++		}
++	}
++	irq_domain_remove(bus->domain);
++}
++
+ static int spmi_pmic_arb_bus_init(struct platform_device *pdev,
+ 				  struct device_node *node,
+ 				  struct spmi_pmic_arb *pmic_arb)
+@@ -1972,8 +1999,6 @@ static int spmi_pmic_arb_bus_init(struct platform_device *pdev,
+ 
+ 	bus = spmi_controller_get_drvdata(ctrl);
+ 
+-	pmic_arb->buses[bus_index] = bus;
+-
+ 	raw_spin_lock_init(&bus->lock);
+ 
+ 	bus->ppid_to_apid = devm_kzalloc_objs(dev, *bus->ppid_to_apid,
+@@ -2038,6 +2063,11 @@ static int spmi_pmic_arb_bus_init(struct platform_device *pdev,
+ 	irq_set_chained_handler_and_data(bus->irq,
+ 					 pmic_arb_chained_irq, bus);
+ 
++	/* Unregister children before releasing their interrupt domain. */
++	ret = devm_add_action_or_reset(dev, spmi_pmic_arb_remove_irq, bus);
++	if (ret)
++		return ret;
++
+ 	ctrl->dev.of_node = node;
+ 	dev_set_name(&ctrl->dev, "spmi-%d", bus_index);
+ 
+@@ -2072,19 +2102,6 @@ static int spmi_pmic_arb_register_buses(struct spmi_pmic_arb *pmic_arb,
+ 	return 0;
+ }
+ 
+-static void spmi_pmic_arb_deregister_buses(struct spmi_pmic_arb *pmic_arb)
+-{
+-	int i;
+-
+-	for (i = 0; i < pmic_arb->buses_available; i++) {
+-		struct spmi_pmic_arb_bus *bus = pmic_arb->buses[i];
+-
+-		irq_set_chained_handler_and_data(bus->irq,
+-						 NULL, NULL);
+-		irq_domain_remove(bus->domain);
+-	}
+-}
+-
+ static int spmi_pmic_arb_probe(struct platform_device *pdev)
+ {
+ 	struct spmi_pmic_arb *pmic_arb;
+@@ -2161,13 +2178,6 @@ static int spmi_pmic_arb_probe(struct platform_device *pdev)
+ 	return spmi_pmic_arb_register_buses(pmic_arb, pdev);
+ }
+ 
+-static void spmi_pmic_arb_remove(struct platform_device *pdev)
+-{
+-	struct spmi_pmic_arb *pmic_arb = platform_get_drvdata(pdev);
+-
+-	spmi_pmic_arb_deregister_buses(pmic_arb);
+-}
+-
+ static const struct of_device_id spmi_pmic_arb_match_table[] = {
+ 	{ .compatible = "qcom,spmi-pmic-arb", },
+ 	{ .compatible = "qcom,x1e80100-spmi-pmic-arb", },
+@@ -2178,7 +2188,6 @@ MODULE_DEVICE_TABLE(of, spmi_pmic_arb_match_table);
+ 
+ static struct platform_driver spmi_pmic_arb_driver = {
+ 	.probe		= spmi_pmic_arb_probe,
+-	.remove		= spmi_pmic_arb_remove,
+ 	.driver		= {
+ 		.name	= "spmi_pmic_arb",
+ 		.of_match_table = spmi_pmic_arb_match_table,
+diff --git a/drivers/watchdog/pmk8850-boot-wdt.c b/drivers/watchdog/pmk8850-boot-wdt.c
+index 07614a44ea8cabb0976413a2e891f9087b2ff071..5ad1066ef1dc85bff5c757737b9351bbb72b4299 100644
+--- a/drivers/watchdog/pmk8850-boot-wdt.c
++++ b/drivers/watchdog/pmk8850-boot-wdt.c
+@@ -14,6 +14,7 @@
+ #include <linux/spmi.h>
+ #include <linux/suspend.h>
+ #include <linux/workqueue.h>
++#include <linux/ylp_sleep.h>
+ #include <linux/ylp_stage.h>
+ #include <soc/qcom/qcom-spmi-pmic.h>
+ 
+@@ -236,8 +237,11 @@ static int pmk_boot_wdt_suspend_late(struct device *dev)
+ 	dev_info(dev, "PMK late serviced\n");
+ 	wdt->restore_enable = true;
+ 	ret = pmk_boot_wdt_enable(wdt, false);
+-	if (ret)
+-		pmk_boot_wdt_restart(wdt);
++	if (ret) {
++		int restore = pmk_boot_wdt_restart(wdt);
++
++		ylp_resume_error(restore);
++	}
+ 	dev_info(dev, "PMK late pause rc=%d\n", ret);
+ 	return ret;
+ 
+@@ -342,6 +346,8 @@ static struct platform_driver pmk_boot_wdt_driver = {
+ 	.shutdown = pmk_boot_wdt_quiesce,
+ 	.driver = {
+ 		.name = "pmk8850-boot-wdt",
++		/* No other driver services the inherited, running timer. */
++		.suppress_bind_attrs = true,
+ 		.of_match_table = pmk_boot_wdt_match,
+ 		.pm = pm_sleep_ptr(&pmk_boot_wdt_pm),
+ 	},
+diff --git a/fs/pstore/ylp169-console.c b/fs/pstore/ylp169-console.c
+index ab7df851f536c6f1f71abd96ff9141e0ac3116cf..31cfd098715997485f00c7b76f5305fb283447c7 100644
+--- a/fs/pstore/ylp169-console.c
++++ b/fs/pstore/ylp169-console.c
+@@ -57,8 +57,13 @@ static int __init ylp169_console_init(void)
+ 					     &data, sizeof(data));
+ 	if (IS_ERR(pdev))
+ 		return PTR_ERR(pdev);
+-	if (!device_is_bound(&pdev->dev))
+-		return -ENODEV;
++	device_lock(&pdev->dev);
++	ret = device_is_bound(&pdev->dev) ? 0 : -ENODEV;
++	device_unlock(&pdev->dev);
++	if (ret) {
++		platform_device_unregister(pdev);
++		return ret;
++	}
+ 
+ 	generate_random_uuid(instance);
+ 	if (suspend_log)
+diff --git a/include/linux/scmi_protocol.h b/include/linux/scmi_protocol.h
+index 49aa8ca10eae6c6437dd9a660ee982151ecb7bda..a581e2f4ccf8671d3da556d85f68ad47cce5aaee 100644
+--- a/include/linux/scmi_protocol.h
++++ b/include/linux/scmi_protocol.h
+@@ -132,6 +132,8 @@ struct scmi_clk_proto_ops {
+ struct scmi_perf_domain_info {
+ 	char name[SCMI_MAX_STR_SIZE];
+ 	bool set_perf;
++	/* Set after a successful PERF_NOTIFY_LIMITS command. */
++	bool limits_notify_enabled;
+ };
+ 
+ /**
+diff --git a/include/linux/ylp_sleep.h b/include/linux/ylp_sleep.h
+index 09c4e403a765ec2f7d279903af86d4c13a95cd7d..0755e41140b3932eb70054a0c97ad7c50716d315 100644
+--- a/include/linux/ylp_sleep.h
++++ b/include/linux/ylp_sleep.h
+@@ -38,31 +38,33 @@ static __always_inline bool ylp_sleep_active(void)
+ 
+ int ylp_supplier_check(struct device *dev);
+ void ylp_psci_report(void);
++void ylp_psci_rd_failed(void);
+ void ylp_sleep_begin(void);
+ void ylp_sleep_stage(enum ylp_sleep_phase phase);
+ int ylp_sleep_end(int error);
+ void ylp_resume_error(int error);
+ int ylp_resume_status(void);
+ void ylp_sleep_count(enum ylp_sleep_event event);
++void ylp_sleep_request(u32 state, bool s2idle);
+ #else
+ static inline int ylp_supplier_check(struct device *dev) { return 0; }
+ static inline bool ylp_sleep_active(void) { return false; }
++static inline void ylp_psci_rd_failed(void) { }
+ static inline void ylp_sleep_begin(void) { }
+ static inline void ylp_sleep_stage(enum ylp_sleep_phase phase) { }
+ static inline int ylp_sleep_end(int error) { return error; }
+ static inline void ylp_resume_error(int error) { }
+ static inline int ylp_resume_status(void) { return 0; }
+ static inline void ylp_sleep_count(enum ylp_sleep_event event) { }
++static inline void ylp_sleep_request(u32 state, bool s2idle) { }
+ #endif
+ 
+ #ifdef CONFIG_YLP_SLEEP_TRACE
+ void ylp_record(enum ylp_kind kind, u32 arg);
+ void ylp_mark(enum ylp_kind kind, u32 arg);
+-void ylp_sleep_request(u32 state, bool s2idle);
+ #else
+ static inline void ylp_record(enum ylp_kind kind, u32 arg) { }
+ static inline void ylp_mark(enum ylp_kind kind, u32 arg) { }
+-static inline void ylp_sleep_request(u32 state, bool s2idle) { }
+ #endif
+ 
+ static inline bool ylp_trace_active(void)
+diff --git a/kernel/power/suspend.c b/kernel/power/suspend.c
+index ba43f84b566f179ef3998b4fa8c15d920f4c2dae..a210f29265ab5890ef0069f434de7caa37aba583 100644
+--- a/kernel/power/suspend.c
++++ b/kernel/power/suspend.c
+@@ -443,10 +443,10 @@ static int suspend_enter(suspend_state_t state, bool *wakeup)
+ 		goto Devices_early_resume;
+ 
+ 	ylp_sleep_stage(YLP_NOIRQ);
+-	if (ylp_sleep_active())
++	if (ylp_trace_active())
+ 		pr_info("YLP noirq suspend enter\n");
+ 	error = dpm_suspend_noirq(PMSG_SUSPEND);
+-	if (ylp_sleep_active())
++	if (ylp_trace_active())
+ 		pr_info("YLP noirq suspend exit rc=%d\n", error);
+ 	if (error) {
+ 		pr_err("noirq suspend of devices failed\n");
+@@ -460,7 +460,10 @@ static int suspend_enter(suspend_state_t state, bool *wakeup)
+ 		goto Platform_wake;
+ 
+ 	if (state == PM_SUSPEND_TO_IDLE) {
+-		s2idle_loop();
++		/* A powered-down supplier still needs the normal noirq unwind. */
++		error = ylp_resume_status();
++		if (!error)
++			s2idle_loop();
+ 		goto Platform_wake;
+ 	}
+ 
+@@ -499,10 +502,10 @@ static int suspend_enter(suspend_state_t state, bool *wakeup)
+  Platform_wake:
+ 	ylp_sleep_stage(YLP_RESUME);
+ 	platform_resume_noirq(state);
+-	if (ylp_sleep_active())
++	if (ylp_trace_active())
+ 		pr_info("YLP noirq resume enter\n");
+ 	dpm_resume_noirq(PMSG_RESUME);
+-	if (ylp_sleep_active())
++	if (ylp_trace_active())
+ 		pr_info("YLP noirq resume exit\n");
+ 
+  Platform_early_resume:

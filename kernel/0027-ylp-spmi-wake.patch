@@ -1,0 +1,89 @@
+diff --git a/drivers/spmi/spmi-pmic-arb.c b/drivers/spmi/spmi-pmic-arb.c
+index b9c96debe79086f1abbb8770d015402299a96509..ddae47c9baa00ae8df590cc707e43c3e1b163246 100644
+--- a/drivers/spmi/spmi-pmic-arb.c
++++ b/drivers/spmi/spmi-pmic-arb.c
+@@ -127,6 +127,7 @@ enum pmic_arb_channel {
+ struct pmic_arb_ver_ops;
+ 
+ struct apid_data {
++	unsigned long	unmask_failed;
+ 	u16		ppid;
+ 	u8		write_ee;
+ 	u8		irq_ee;
+@@ -849,6 +850,20 @@ static void qpnpint_irq_mask(struct irq_data *d)
+ 	qpnpint_spmi_write(d, QPNPINT_REG_EN_CLR, &data, 1);
+ }
+ 
++/* EN_SET is W1S. A second LATCHED_CLR could discard a new edge. */
++static int qpnpint_retry_unmask(struct irq_data *d)
++{
++	u8 bit = BIT(hwirq_to_irq(d->hwirq));
++	u8 enabled;
++	int ret;
++
++	ret = qpnpint_spmi_read(d, QPNPINT_REG_EN_SET, &enabled, 1);
++	if (ret || (enabled & bit))
++		return ret;
++
++	return qpnpint_spmi_write(d, QPNPINT_REG_EN_SET, &bit, 1);
++}
++
+ static void qpnpint_irq_unmask(struct irq_data *d)
+ {
+ 	struct spmi_pmic_arb_bus *bus = irq_data_get_irq_chip_data(d);
+@@ -857,6 +872,7 @@ static void qpnpint_irq_unmask(struct irq_data *d)
+ 	u8 irq = hwirq_to_irq(d->hwirq);
+ 	u16 apid = hwirq_to_apid(d->hwirq);
+ 	u8 buf[2];
++	int ret = 0;
+ 
+ 	writel_relaxed(SPMI_PIC_ACC_ENABLE_BIT,
+ 			ver_ops->acc_enable(bus, apid));
+@@ -864,10 +880,8 @@ static void qpnpint_irq_unmask(struct irq_data *d)
+ 	if (qpnpint_spmi_read(d, QPNPINT_REG_EN_SET, &buf[0], 1)) {
+ 		/* EN_SET is W1S. Preserve a possibly pending latched edge. */
+ 		buf[0] = BIT(irq);
+-		qpnpint_spmi_write(d, QPNPINT_REG_EN_SET, buf, 1);
+-		return;
+-	}
+-	if (!(buf[0] & BIT(irq))) {
++		ret = qpnpint_spmi_write(d, QPNPINT_REG_EN_SET, buf, 1);
++	} else if (!(buf[0] & BIT(irq))) {
+ 		/*
+ 		 * Since the interrupt is currently disabled, write to both the
+ 		 * LATCHED_CLR and EN_SET registers so that a spurious interrupt
+@@ -875,8 +889,14 @@ static void qpnpint_irq_unmask(struct irq_data *d)
+ 		 */
+ 		buf[0] = BIT(irq);
+ 		buf[1] = BIT(irq);
+-		qpnpint_spmi_write(d, QPNPINT_REG_LATCHED_CLR, &buf, 2);
++		ret = qpnpint_spmi_write(d, QPNPINT_REG_LATCHED_CLR, buf, 2);
+ 	}
++
++	if (ret == -EIO || ret == -ETIMEDOUT)
++		ret = qpnpint_retry_unmask(d);
++
++	/* Different interrupt bits on the same peripheral have distinct locks. */
++	assign_bit(irq, &bus->apid_data[apid].unmask_failed, ret != 0);
+ }
+ 
+ static int qpnpint_irq_set_type(struct irq_data *d, unsigned int flow_type)
+@@ -923,6 +943,18 @@ static int qpnpint_irq_set_type(struct irq_data *d, unsigned int flow_type)
+ static int qpnpint_irq_set_wake(struct irq_data *d, unsigned int on)
+ {
+ 	struct spmi_pmic_arb_bus *bus = irq_data_get_irq_chip_data(d);
++	u16 apid = hwirq_to_apid(d->hwirq);
++	u8 irq = hwirq_to_irq(d->hwirq);
++	int ret;
++
++	/* A void unmask callback cannot report a failed child enable. */
++	if (on && test_bit(irq, &bus->apid_data[apid].unmask_failed) &&
++	    !irqd_irq_disabled(d) && !irqd_irq_masked(d)) {
++		ret = qpnpint_retry_unmask(d);
++		if (ret)
++			return ret;
++		clear_bit(irq, &bus->apid_data[apid].unmask_failed);
++	}
+ 
+ 	return irq_set_irq_wake(bus->irq, on);
+ }

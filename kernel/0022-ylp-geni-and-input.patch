@@ -1,0 +1,2781 @@
+diff --git a/drivers/dma/qcom/gpi.c b/drivers/dma/qcom/gpi.c
+index 8c53a7769468d1b51c91d12c555238989da2299d..872f8b18e57ca2a43ecd3c4b5248405e33f585a4 100644
+--- a/drivers/dma/qcom/gpi.c
++++ b/drivers/dma/qcom/gpi.c
+@@ -515,6 +515,8 @@ struct gpii {
+ 	struct tasklet_struct ev_task; /* event processing tasklet */
+ 	struct completion cmd_completion;
+ 	enum gpi_cmd gpi_cmd;
++	u32 cmd_chid;
++	bool cmd_pending;
+ 	u32 cntxt_type_irq_msk;
+ 	bool ieob_set;
+ };
+@@ -526,6 +528,7 @@ struct gpi_desc {
+ 	size_t len;
+ 	void *db; /* DB register to program */
+ 	struct gchan *gchan;
++	struct gpi_dma_buf *buf;
+ 	struct gpi_tre tre[MAX_TRE];
+ 	u32 num_tre;
+ };
+@@ -535,6 +538,7 @@ static const u32 GPII_CHAN_DIR[MAX_CHANNELS_PER_GPII] = {
+ };
+ 
+ static irqreturn_t gpi_handle_irq(int irq, void *data);
++static void gpi_desc_free(struct virt_dma_desc *vd);
+ static void gpi_ring_recycle_ev_element(struct gpi_ring *ring);
+ static int gpi_ring_add_element(struct gpi_ring *ring, void **wp);
+ static void gpi_process_events(struct gpii *gpii);
+@@ -685,20 +689,28 @@ static int gpi_send_cmd(struct gpii *gpii, struct gchan *gchan,
+ 	dev_dbg(gpii->gpi_dev->dev,
+ 		"sending cmd: %s:%u\n", TO_GPI_CMD_STR(gpi_cmd), chid);
+ 
+-	/* send opcode and wait for completion */
++	/* A timed out command still owns the shared completion until its IRQ. */
++	write_lock_irq(&gpii->pm_lock);
++	if (gpii->cmd_pending) {
++		write_unlock_irq(&gpii->pm_lock);
++		return -EBUSY;
++	}
+ 	reinit_completion(&gpii->cmd_completion);
+ 	gpii->gpi_cmd = gpi_cmd;
++	gpii->cmd_chid = chid;
++	gpii->cmd_pending = true;
+ 
+ 	cmd_reg = IS_CHAN_CMD(gpi_cmd) ? gchan->ch_cmd_reg : gpii->ev_cmd_reg;
+ 	cmd = IS_CHAN_CMD(gpi_cmd) ? GPII_n_CH_CMD(gpi_cmd_info[gpi_cmd].opcode, chid) :
+ 				     GPII_n_EV_CMD(gpi_cmd_info[gpi_cmd].opcode, 0);
+ 	gpi_write_reg(gpii, cmd_reg, cmd);
++	write_unlock_irq(&gpii->pm_lock);
+ 	timeout = wait_for_completion_timeout(&gpii->cmd_completion,
+ 					      msecs_to_jiffies(CMD_TIMEOUT_MS));
+ 	if (!timeout) {
+ 		dev_err(gpii->gpi_dev->dev, "cmd: %s completion timeout:%u\n",
+ 			TO_GPI_CMD_STR(gpi_cmd), chid);
+-		return -EIO;
++		return -ETIMEDOUT;
+ 	}
+ 
+ 	/* confirm new ch state is correct , if the cmd is a state change cmd */
+@@ -740,8 +752,10 @@ static void gpi_process_ieob(struct gpii *gpii)
+ {
+ 	gpi_write_reg(gpii, gpii->ieob_clr_reg, BIT(0));
+ 
+-	gpi_config_interrupts(gpii, MASK_IEOB_SETTINGS, 0);
+-	tasklet_hi_schedule(&gpii->ev_task);
++	if (gpii->pm_state == ACTIVE_STATE) {
++		gpi_config_interrupts(gpii, MASK_IEOB_SETTINGS, 0);
++		tasklet_hi_schedule(&gpii->ev_task);
++	}
+ }
+ 
+ /* process channel control interrupt */
+@@ -771,7 +785,8 @@ static void gpi_process_ch_ctrl_irq(struct gpii *gpii)
+ 		 * not change hardware status. So overwriting software state
+ 		 * to default state.
+ 		 */
+-		if (gpii->gpi_cmd == GPI_CH_CMD_DE_ALLOC)
++		if (gpii->cmd_pending && gpii->cmd_chid == chid &&
++		    gpii->gpi_cmd == GPI_CH_CMD_DE_ALLOC)
+ 			state = DEFAULT_CH_STATE;
+ 		gchan->ch_state = state;
+ 
+@@ -780,8 +795,11 @@ static void gpi_process_ch_ctrl_irq(struct gpii *gpii)
+ 		 * Stop in process is a transition state and we will wait for
+ 		 * stop interrupt before notifying.
+ 		 */
+-		if (gchan->ch_state != CH_STATE_STOP_IN_PROC)
++		if (gpii->cmd_pending && gpii->cmd_chid == chid &&
++		    gchan->ch_state != CH_STATE_STOP_IN_PROC) {
++			gpii->cmd_pending = false;
+ 			complete_all(&gpii->cmd_completion);
++		}
+ 	}
+ }
+ 
+@@ -878,13 +896,16 @@ static irqreturn_t gpi_handle_irq(int irq, void *data)
+ 			 * cmd does not change hardware status. So overwriting
+ 			 * software state to default state.
+ 			 */
+-			if (gpii->gpi_cmd == GPI_EV_CMD_DEALLOC)
++			if (gpii->cmd_pending && gpii->gpi_cmd == GPI_EV_CMD_DEALLOC)
+ 				ev_state = DEFAULT_EV_CH_STATE;
+ 
+ 			gpii->ev_state = ev_state;
+ 			dev_dbg(gpii->gpi_dev->dev, "setting EV state to %s\n",
+ 				TO_GPI_EV_STATE_STR(gpii->ev_state));
+-			complete_all(&gpii->cmd_completion);
++			if (gpii->cmd_pending && !IS_CHAN_CMD(gpii->gpi_cmd)) {
++				gpii->cmd_pending = false;
++				complete_all(&gpii->cmd_completion);
++			}
+ 			type &= ~(GPII_n_CNTXT_TYPE_IRQ_MSK_EV_CTRL);
+ 		}
+ 
+@@ -989,8 +1010,7 @@ static void gpi_process_imed_data_event(struct gchan *gchan,
+ 	spin_lock_irqsave(&gchan->vc.lock, flags);
+ 	list_del(&vd->node);
+ 	spin_unlock_irqrestore(&gchan->vc.lock, flags);
+-	kfree(gpi_desc);
+-	gpi_desc = NULL;
++	gpi_desc_free(vd);
+ }
+ 
+ /* processing transfer completion events */
+@@ -1068,8 +1088,7 @@ static void gpi_process_xfer_compl_event(struct gchan *gchan,
+ 	spin_lock_irqsave(&gchan->vc.lock, flags);
+ 	list_del(&vd->node);
+ 	spin_unlock_irqrestore(&gchan->vc.lock, flags);
+-	kfree(gpi_desc);
+-	gpi_desc = NULL;
++	gpi_desc_free(vd);
+ }
+ 
+ /* process all events */
+@@ -1137,10 +1156,8 @@ static void gpi_ev_tasklet(unsigned long data)
+ 	struct gpii *gpii = (struct gpii *)data;
+ 
+ 	read_lock(&gpii->pm_lock);
+-	if (!REG_ACCESS_VALID(gpii->pm_state)) {
++	if (gpii->pm_state != ACTIVE_STATE) {
+ 		read_unlock(&gpii->pm_lock);
+-		dev_err(gpii->gpi_dev->dev, "not processing any events, pm_state:%s\n",
+-			TO_GPI_PM_STR(gpii->pm_state));
+ 		return;
+ 	}
+ 
+@@ -1472,17 +1489,23 @@ static int gpi_terminate_all(struct dma_chan *chan)
+ 	schid = (gchan->protocol == QCOM_GPI_UART) ? gchan->chid : 0;
+ 	echid = (gchan->protocol == QCOM_GPI_UART) ? schid + 1 : MAX_CHANNELS_PER_GPII;
+ 
+-	/* stop the channel */
++	/* Drain both callbacks before the first command can fail. */
++	write_lock_irq(&gpii->pm_lock);
+ 	for (i = schid; i < echid; i++) {
+-		gchan = &gpii->gchan[i];
+-
+-		/* disable ch state so no more TRE processing */
+-		write_lock_irq(&gpii->pm_lock);
+-		gchan->pm_state = PREPARE_TERMINATE;
+-		write_unlock_irq(&gpii->pm_lock);
++		if (gpii->gchan[i].pm_state != ACTIVE_STATE) {
++			write_unlock_irq(&gpii->pm_lock);
++			ret = -EBUSY;
++			goto terminate_exit;
++		}
++	}
++	for (i = schid; i < echid; i++)
++		gpii->gchan[i].pm_state = PREPARE_TERMINATE;
++	write_unlock_irq(&gpii->pm_lock);
+ 
+-		/* send command to Stop the channel */
+-		ret = gpi_stop_chan(gchan);
++	for (i = schid; i < echid; i++) {
++		ret = gpi_stop_chan(&gpii->gchan[i]);
++		if (ret)
++			goto terminate_exit;
+ 	}
+ 
+ 	/* reset the channels (clears any pending tre) */
+@@ -1507,13 +1530,18 @@ static int gpi_terminate_all(struct dma_chan *chan)
+ 	for (i = schid; i < echid; i++) {
+ 		gchan = &gpii->gchan[i];
+ 
+-		ret = gpi_start_chan(gchan);
++		ret = gpi_send_cmd(gpii, gchan, GPI_CH_CMD_START);
+ 		if (ret) {
+ 			dev_err(gpii->gpi_dev->dev, "Error Starting Channel ret:%d\n", ret);
+ 			goto terminate_exit;
+ 		}
+ 	}
+ 
++	write_lock_irq(&gpii->pm_lock);
++	for (i = schid; i < echid; i++)
++		gpii->gchan[i].pm_state = ACTIVE_STATE;
++	write_unlock_irq(&gpii->pm_lock);
++
+ terminate_exit:
+ 	mutex_unlock(&gpii->ctrl_lock);
+ 	return ret;
+@@ -1598,8 +1626,8 @@ static void gpi_desc_free(struct virt_dma_desc *vd)
+ {
+ 	struct gpi_desc *gpi_desc = to_gpi_desc(vd);
+ 
++	gpi_dma_put(gpi_desc->buf, NULL);
+ 	kfree(gpi_desc);
+-	gpi_desc = NULL;
+ }
+ 
+ static int
+@@ -1608,6 +1636,8 @@ gpi_peripheral_config(struct dma_chan *chan, struct dma_slave_config *config)
+ 	struct gchan *gchan = to_gchan(chan);
+ 	void *new_config;
+ 
++	if (READ_ONCE(gchan->pm_state) != ACTIVE_STATE)
++		return -EBUSY;
+ 	if (!config->peripheral_config)
+ 		return -EINVAL;
+ 
+@@ -1847,6 +1877,8 @@ gpi_prep_slave_sg(struct dma_chan *chan, struct scatterlist *sgl,
+ 	u8 set_config;
+ 	int i;
+ 
++	if (READ_ONCE(gchan->pm_state) != ACTIVE_STATE || !gchan->config)
++		return NULL;
+ 	gpii->ieob_set = false;
+ 	if (!is_slave_direction(direction)) {
+ 		dev_err(gpii->gpi_dev->dev, "invalid dma direction: %d\n", direction);
+@@ -1901,9 +1933,12 @@ gpi_prep_slave_sg(struct dma_chan *chan, struct scatterlist *sgl,
+ 		return NULL;
+ 	}
+ 
+-	/* set up the descriptor */
++	/* Keep the mapping until the event or an acknowledged reset. */
++	gpi_desc->buf = context;
++	if (gpi_desc->buf)
++		refcount_inc(&gpi_desc->buf->refs);
+ 	gpi_desc->gchan = gchan;
+-	gpi_desc->num_tre  = i;
++	gpi_desc->num_tre = i;
+ 
+ 	return vchan_tx_prep(&gchan->vc, &gpi_desc->vd, flags);
+ }
+@@ -1921,6 +1956,10 @@ static void gpi_issue_pending(struct dma_chan *chan)
+ 	int i;
+ 
+ 	read_lock_irqsave(&gpii->pm_lock, pm_lock_flags);
++	if (gchan->pm_state != ACTIVE_STATE) {
++		read_unlock_irqrestore(&gpii->pm_lock, pm_lock_flags);
++		return;
++	}
+ 
+ 	/* move all submitted descriptors to issued list */
+ 	spin_lock_irqsave(&gchan->vc.lock, flags);
+@@ -1982,14 +2021,14 @@ static int gpi_ch_init(struct gchan *gchan)
+ 	ret = gpi_config_interrupts(gpii, DEFAULT_IRQ_SETTINGS, 0);
+ 	if (ret) {
+ 		dev_err(gpii->gpi_dev->dev, "error config. interrupts, ret:%d\n", ret);
+-		goto error_config_int;
++		return ret;
+ 	}
+ 
+ 	/* allocate event rings */
+ 	ret = gpi_alloc_ev_chan(gpii);
+ 	if (ret) {
+ 		dev_err(gpii->gpi_dev->dev, "error alloc_ev_chan:%d\n", ret);
+-		goto error_alloc_ev_ring;
++		return ret;
+ 	}
+ 
+ 	/* Allocate all channels */
+@@ -1997,7 +2036,7 @@ static int gpi_ch_init(struct gchan *gchan)
+ 		ret = gpi_alloc_chan(&gpii->gchan[i], true);
+ 		if (ret) {
+ 			dev_err(gpii->gpi_dev->dev, "Error allocating chan:%d\n", ret);
+-			goto error_alloc_chan;
++			return ret;
+ 		}
+ 	}
+ 
+@@ -2006,102 +2045,123 @@ static int gpi_ch_init(struct gchan *gchan)
+ 		ret = gpi_start_chan(&gpii->gchan[i]);
+ 		if (ret) {
+ 			dev_err(gpii->gpi_dev->dev, "Error start chan:%d\n", ret);
+-			goto error_start_chan;
++			return ret;
+ 		}
+ 	}
+-	return ret;
+-
+-error_start_chan:
+-	for (i = i - 1; i >= 0; i--) {
+-		gpi_stop_chan(&gpii->gchan[i]);
+-		gpi_send_cmd(gpii, &gpii->gchan[i], GPI_CH_CMD_RESET);
+-	}
+-	i = 2;
+-error_alloc_chan:
+-	for (i = i - 1; i >= 0; i--)
+-		gpi_reset_chan(&gpii->gchan[i], GPI_CH_CMD_DE_ALLOC);
+-error_alloc_ev_ring:
+-	gpi_disable_interrupts(gpii);
+-error_config_int:
+-	gpi_free_ring(&gpii->ev_ring, gpii);
+-	write_lock_irq(&gpii->pm_lock);
+-	gpii->pm_state = DISABLE_STATE;
+-	write_unlock_irq(&gpii->pm_lock);
+ exit_gpi_init:
+ 	return ret;
+ }
+ 
+-/* release all channel resources */
+-static void gpi_free_chan_resources(struct dma_chan *chan)
++static int gpi_release_channel(struct gchan *gchan)
+ {
+-	struct gchan *gchan = to_gchan(chan);
+-	struct gpii *gpii = gchan->gpii;
+-	enum gpi_pm_state cur_state;
+-	int ret, i;
+-
+-	mutex_lock(&gpii->ctrl_lock);
+-
+-	cur_state = gchan->pm_state;
+-
+-	/* disable ch state so no more TRE processing for this channel */
+-	write_lock_irq(&gpii->pm_lock);
+-	gchan->pm_state = PREPARE_TERMINATE;
+-	write_unlock_irq(&gpii->pm_lock);
+-
+-	/* attempt to do graceful hardware shutdown */
+-	if (cur_state == ACTIVE_STATE) {
+-		gpi_stop_chan(gchan);
++	int ret;
+ 
+-		ret = gpi_send_cmd(gpii, gchan, GPI_CH_CMD_RESET);
++	if (gchan->ch_state == CH_STATE_STOPPED) {
++		ret = gpi_send_cmd(gchan->gpii, gchan, GPI_CH_CMD_RESET);
+ 		if (ret)
+-			dev_err(gpii->gpi_dev->dev, "error resetting channel:%d\n", ret);
+-
+-		gpi_reset_chan(gchan, GPI_CH_CMD_DE_ALLOC);
++			return ret;
+ 	}
++	if (gchan->ch_state == CH_STATE_ALLOCATED)
++		return gpi_reset_chan(gchan, GPI_CH_CMD_DE_ALLOC);
+ 
+-	/* free all allocated memory */
+-	gpi_free_ring(&gchan->ch_ring, gpii);
+-	vchan_free_chan_resources(&gchan->vc);
+-	kfree(gchan->config);
+-
+-	write_lock_irq(&gpii->pm_lock);
+-	gchan->pm_state = DISABLE_STATE;
+-	write_unlock_irq(&gpii->pm_lock);
++	return gchan->ch_state == CH_STATE_NOT_ALLOCATED ? 0 : -EIO;
++}
+ 
+-	/* if other rings are still active exit */
+-	for (i = 0; i < MAX_CHANNELS_PER_GPII; i++)
+-		if (gpii->gchan[i].ch_ring.configured)
+-			goto exit_free;
++/*
++ * The DMA core drops client_count before freeing a channel and only takes
++ * it after a successful allocation. Keep a still requested peer's ring for
++ * the next pair. SPI and I2C share the two channels and the event context.
++ */
++static int gpi_release_resources(struct gchan *gchan)
++{
++	struct gpii *gpii = gchan->gpii;
++	struct gchan *peer = &gpii->gchan[!gchan->chid];
++	bool keep_peer = gchan->protocol == QCOM_GPI_UART && peer->vc.chan.client_count &&
++			 gchan->pm_state == ACTIVE_STATE && peer->pm_state == ACTIVE_STATE;
++	bool paused = gpii->pm_state == PAUSE_STATE;
++	int i, ret;
+ 
+-	/* deallocate EV Ring */
+-	cur_state = gpii->pm_state;
++	/* Drain callbacks before disposing of either ring. Keep control IRQs. */
+ 	write_lock_irq(&gpii->pm_lock);
+-	gpii->pm_state = PREPARE_TERMINATE;
++	gchan->pm_state = PREPARE_TERMINATE;
++	if (!keep_peer) {
++		peer->pm_state = PREPARE_TERMINATE;
++		gpii->pm_state = PREPARE_TERMINATE;
++	}
++	ret = gpii->cmd_pending ? -EBUSY : 0;
+ 	write_unlock_irq(&gpii->pm_lock);
++	if (paused)
++		enable_irq(gpii->irq);
++	if (ret)
++		return ret;
+ 
+-	/* wait for threads to complete out */
+-	tasklet_kill(&gpii->ev_task);
++	for (i = 0; i < MAX_CHANNELS_PER_GPII; i++) {
++		struct gchan *ch = &gpii->gchan[i];
+ 
+-	/* send command to de allocate event ring */
+-	if (cur_state == ACTIVE_STATE)
+-		gpi_send_cmd(gpii, NULL, GPI_EV_CMD_DEALLOC);
++		if ((keep_peer && ch == peer) || ch->ch_state != CH_STATE_STARTED)
++			continue;
++		ret = gpi_stop_chan(ch);
++		if (ret)
++			return ret;
++	}
++	ret = gpi_release_channel(gchan);
++	if (ret)
++		return ret;
++	if (!keep_peer) {
++		ret = gpi_release_channel(peer);
++		if (ret)
++			return ret;
++		if (gpii->ev_state == EV_STATE_ALLOCATED) {
++			ret = gpi_send_cmd(gpii, NULL, GPI_EV_CMD_DEALLOC);
++			if (ret)
++				return ret;
++		}
++		if (gpii->ev_state != EV_STATE_NOT_ALLOCATED)
++			return -EIO;
++		if (gpii->configured_irq)
++			gpi_disable_interrupts(gpii);
++		write_lock_irq(&gpii->pm_lock);
++		gpii->pm_state = DISABLE_STATE;
++		write_unlock_irq(&gpii->pm_lock);
++		tasklet_kill(&gpii->ev_task);
++		if (gpii->ev_ring.configured)
++			gpi_free_ring(&gpii->ev_ring, gpii);
++	}
+ 
+-	gpi_free_ring(&gpii->ev_ring, gpii);
++	for (i = 0; i < MAX_CHANNELS_PER_GPII; i++) {
++		struct gchan *ch = &gpii->gchan[i];
+ 
+-	/* disable interrupts */
+-	if (cur_state == ACTIVE_STATE)
+-		gpi_disable_interrupts(gpii);
++		if (keep_peer && ch == peer)
++			continue;
++		if (ch->vc.chan.client_count) {
++			ch->pm_state = CONFIG_STATE;
++			continue;
++		}
++		if (ch->ch_ring.configured) {
++			gpi_free_ring(&ch->ch_ring, gpii);
++			vchan_free_chan_resources(&ch->vc);
++		}
++		kfree(ch->config);
++		ch->config = NULL;
++		ch->config_size = 0;
++		ch->pm_state = DISABLE_STATE;
++	}
++	return 0;
++}
+ 
+-	/* set final state to disable */
+-	write_lock_irq(&gpii->pm_lock);
+-	gpii->pm_state = DISABLE_STATE;
+-	write_unlock_irq(&gpii->pm_lock);
++static void gpi_free_chan_resources(struct dma_chan *chan)
++{
++	struct gchan *gchan = to_gchan(chan);
++	struct gpii *gpii = gchan->gpii;
++	int ret;
+ 
+-exit_free:
++	mutex_lock(&gpii->ctrl_lock);
++	ret = gpi_release_resources(gchan);
++	if (ret)
++		dev_err(gpii->gpi_dev->dev, "Retaining busy GPI rings: %d\n", ret);
+ 	mutex_unlock(&gpii->ctrl_lock);
+ }
+ 
+-/* allocate channel resources */
+ static int gpi_alloc_chan_resources(struct dma_chan *chan)
+ {
+ 	struct gchan *gchan = to_gchan(chan);
+@@ -2109,23 +2169,22 @@ static int gpi_alloc_chan_resources(struct dma_chan *chan)
+ 	int ret;
+ 
+ 	mutex_lock(&gpii->ctrl_lock);
+-
+-	/* allocate memory for transfer ring */
++	/* A late control IRQ may now permit teardown of an old instance. */
++	if (gchan->ch_ring.configured) {
++		ret = gpi_release_resources(gchan);
++		if (ret)
++			goto out;
++	}
+ 	ret = gpi_alloc_ring(&gchan->ch_ring, CHAN_TRES,
+ 			     sizeof(struct gpi_tre), gpii);
+ 	if (ret)
+-		goto xfer_alloc_err;
++		goto out;
+ 
+ 	ret = gpi_ch_init(gchan);
+-	if (ret)
+-		gpi_free_ring(&gchan->ch_ring, gpii);
+-
+-	mutex_unlock(&gpii->ctrl_lock);
+-
+-	return ret;
+-xfer_alloc_err:
++	if (ret && gpi_release_resources(gchan))
++		dev_err(gpii->gpi_dev->dev, "GPI initialization cleanup pending\n");
++out:
+ 	mutex_unlock(&gpii->ctrl_lock);
+-
+ 	return ret;
+ }
+ 
+@@ -2142,9 +2201,9 @@ static int gpi_find_avail_gpii(struct gpi_dev *gpi_dev, u32 seid)
+ 		tx_chan = &gpi_dev->gpiis[gpii].gchan[GPI_TX_CHAN];
+ 		rx_chan = &gpi_dev->gpiis[gpii].gchan[GPI_RX_CHAN];
+ 
+-		if (rx_chan->vc.chan.client_count && rx_chan->seid == seid)
++		if (rx_chan->ch_ring.configured && rx_chan->seid == seid)
+ 			return gpii;
+-		if (tx_chan->vc.chan.client_count && tx_chan->seid == seid)
++		if (tx_chan->ch_ring.configured && tx_chan->seid == seid)
+ 			return gpii;
+ 	}
+ 
+@@ -2157,8 +2216,7 @@ static int gpi_find_avail_gpii(struct gpi_dev *gpi_dev, u32 seid)
+ 		rx_chan = &gpi_dev->gpiis[gpii].gchan[GPI_RX_CHAN];
+ 
+ 		/* check if gpii is configured */
+-		if (tx_chan->vc.chan.client_count ||
+-		    rx_chan->vc.chan.client_count)
++		if (tx_chan->ch_ring.configured || rx_chan->ch_ring.configured)
+ 			continue;
+ 
+ 		/* found a free gpii */
+diff --git a/drivers/i2c/busses/i2c-qcom-geni.c b/drivers/i2c/busses/i2c-qcom-geni.c
+index 7ff5f1042c9158efbfbddf869ff01c254a1b842f..68e23a533dade770276aa19ab05900b262ccd4ea 100644
+--- a/drivers/i2c/busses/i2c-qcom-geni.c
++++ b/drivers/i2c/busses/i2c-qcom-geni.c
+@@ -101,23 +101,6 @@ struct geni_i2c_desc {
+ 
+ #define QCOM_I2C_MIN_NUM_OF_MSGS_MULTI_DESC	2
+ 
+-/**
+- * struct geni_i2c_gpi_multi_desc_xfer - Structure for multi transfer support
+- *
+- * @msg_idx_cnt: Current message index being processed in the transfer
+- * @unmap_msg_cnt: Number of messages that have been unmapped
+- * @irq_cnt: Number of transfer completion interrupts received
+- * @dma_buf: Array of virtual addresses for DMA-safe buffers
+- * @dma_addr: Array of DMA addresses corresponding to the buffers
+- */
+-struct geni_i2c_gpi_multi_desc_xfer {
+-	u32 msg_idx_cnt;
+-	u32 unmap_msg_cnt;
+-	u32 irq_cnt;
+-	void **dma_buf;
+-	dma_addr_t *dma_addr;
+-};
+-
+ struct geni_i2c_dev {
+ 	struct geni_se se;
+ 	u32 tx_wm;
+@@ -143,9 +126,7 @@ struct geni_i2c_dev {
+ 	struct dma_chan *rx_c;
+ 	bool no_dma;
+ 	bool gpi_mode;
+-	bool is_tx_multi_desc_xfer;
+-	u32 num_msgs;
+-	struct geni_i2c_gpi_multi_desc_xfer i2c_multi_desc_config;
++	int gpi_error;
+ 	const struct geni_i2c_desc *dev_data;
+ };
+ 
+@@ -348,8 +329,13 @@ static irqreturn_t geni_i2c_irq(int irq, void *dev)
+ 
+ 	trace_geni_i2c_irq(gi2c->se.dev, m_stat, rx_st, dm_tx_st, dm_rx_st);
+ 
+-	if (!cur ||
+-	    m_stat & (M_CMD_FAILURE_EN | M_CMD_ABORT_EN) ||
++	if (!cur) {
++		if (!dma)
++			writel_relaxed(0, base + SE_GENI_TX_WATERMARK_REG);
++		goto clear;
++	}
++
++	if (m_stat & (M_CMD_FAILURE_EN | M_CMD_ABORT_EN) ||
+ 	    dm_rx_st & (DM_I2C_CB_ERR)) {
+ 		if (m_stat & M_GP_IRQ_1_EN)
+ 			geni_i2c_check_addr_data_nack(gi2c);
+@@ -365,6 +351,9 @@ static irqreturn_t geni_i2c_irq(int irq, void *dev)
+ 			geni_i2c_err(gi2c, GENI_ABORT_DONE);
+ 		if (m_stat & M_GP_IRQ_0_EN)
+ 			geni_i2c_err(gi2c, GP_IRQ0);
++		/* Keep the read-side NACK exception and any specific error. */
++		if (!gi2c->err && !(m_stat & M_GP_IRQ_1_EN))
++			gi2c->err = -EIO;
+ 
+ 		/* Disable the TX Watermark interrupt to stop TX */
+ 		if (!dma)
+@@ -375,11 +364,16 @@ static irqreturn_t geni_i2c_irq(int irq, void *dev)
+ 	} else if (cur->flags & I2C_M_RD &&
+ 		   m_stat & (M_RX_FIFO_WATERMARK_EN | M_RX_FIFO_LAST_EN)) {
+ 		u32 rxcnt = rx_st & RX_FIFO_WC_MSK;
++		u32 last = (rx_st & RX_LAST_BYTE_VALID_MSK) >> RX_LAST_BYTE_VALID_SHFT;
+ 
+ 		for (j = 0; j < rxcnt; j++) {
++			u32 bytes = sizeof(val);
++
++			if ((rx_st & RX_LAST) && j == rxcnt - 1 && last && last < bytes)
++				bytes = last;
+ 			p = 0;
+ 			val = readl_relaxed(base + SE_GENI_RX_FIFOn);
+-			while (gi2c->cur_rd < cur->len && p < sizeof(val)) {
++			while (gi2c->cur_rd < cur->len && p < bytes) {
+ 				cur->buf[gi2c->cur_rd++] = val & 0xff;
+ 				val >>= 8;
+ 				p++;
+@@ -408,6 +402,7 @@ static irqreturn_t geni_i2c_irq(int irq, void *dev)
+ 		}
+ 	}
+ 
++clear:
+ 	if (m_stat)
+ 		writel_relaxed(m_stat, base + SE_GENI_M_IRQ_CLEAR);
+ 
+@@ -417,9 +412,9 @@ static irqreturn_t geni_i2c_irq(int irq, void *dev)
+ 		writel_relaxed(dm_rx_st, base + SE_DMA_RX_IRQ_CLR);
+ 
+ 	/* if this is err with done-bit not set, handle that through timeout. */
+-	if (m_stat & M_CMD_DONE_EN ||
+-	    dm_tx_st & TX_DMA_DONE ||
+-	    dm_rx_st & RX_DMA_DONE)
++	if (cur && (m_stat & M_CMD_DONE_EN ||
++		    dm_tx_st & TX_DMA_DONE ||
++		    dm_rx_st & RX_DMA_DONE))
+ 		complete(&gi2c->done);
+ 	if (m_stat & M_CMD_CANCEL_EN)
+ 		complete(&gi2c->cancel_done);
+@@ -461,7 +456,6 @@ static void geni_i2c_cancel_xfer(struct geni_i2c_dev *gi2c)
+ 	spin_lock_irqsave(&gi2c->lock, flags);
+ 	if (!gi2c->err)
+ 		geni_i2c_err(gi2c, GENI_TIMEOUT);
+-	gi2c->cur = NULL;
+ 	geni_se_cancel_m_cmd(&gi2c->se);
+ 	spin_unlock_irqrestore(&gi2c->lock, flags);
+ 
+@@ -520,15 +514,52 @@ static void geni_i2c_tx_msg_cleanup(struct geni_i2c_dev *gi2c,
+ 	}
+ }
+ 
++static void geni_i2c_start_msg(struct geni_i2c_dev *gi2c, struct i2c_msg *msg,
++			       u32 cmd, u32 param)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&gi2c->lock, flags);
++	gi2c->err = 0;
++	reinit_completion(&gi2c->done);
++	gi2c->cur = msg;
++	geni_se_setup_m_cmd(&gi2c->se, cmd, param);
++	spin_unlock_irqrestore(&gi2c->lock, flags);
++}
++
++static void geni_i2c_finish_msg(struct geni_i2c_dev *gi2c, struct i2c_msg *msg)
++{
++	unsigned long time_left, flags;
++	bool cancel;
++
++	i2c_update_timeout(&gi2c->adap, gi2c->clk_freq_out, msg->len,
++			   I2C_TIMEOUT_SAFETY_COEFFICIENT,
++			   I2C_TIMEOUT_MIN_USEC);
++	time_left = wait_for_completion_timeout(&gi2c->done, gi2c->adap.timeout);
++
++	spin_lock_irqsave(&gi2c->lock, flags);
++	gi2c->cur = NULL;
++	cancel = !time_left || (gi2c->err && gi2c->err != gi2c_log[ADDR_NACK].err);
++	if (time_left && !gi2c->err && !gi2c->dma_buf) {
++		int count = msg->flags & I2C_M_RD ? gi2c->cur_rd : gi2c->cur_wr;
++
++		/* A short FIFO command has already ended. Do not cancel it. */
++		if (count != msg->len)
++			gi2c->err = -EIO;
++	}
++	spin_unlock_irqrestore(&gi2c->lock, flags);
++
++	if (cancel)
++		geni_i2c_cancel_xfer(gi2c);
++}
++
+ static int geni_i2c_rx_one_msg(struct geni_i2c_dev *gi2c, struct i2c_msg *msg,
+ 				u32 m_param)
+ {
+ 	dma_addr_t rx_dma = 0;
+-	unsigned long time_left;
+ 	void *dma_buf;
+ 	struct geni_se *se = &gi2c->se;
+ 	size_t len = msg->len;
+-	struct i2c_msg *cur;
+ 
+ 	dma_buf = gi2c->no_dma ? NULL : i2c_get_dma_safe_msg_buf(msg, 32);
+ 	if (dma_buf)
+@@ -537,7 +568,7 @@ static int geni_i2c_rx_one_msg(struct geni_i2c_dev *gi2c, struct i2c_msg *msg,
+ 		geni_se_select_mode(se, GENI_SE_FIFO);
+ 
+ 	writel_relaxed(len, se->base + SE_I2C_RX_TRANS_LEN);
+-	geni_se_setup_m_cmd(se, I2C_READ, m_param);
++	geni_i2c_start_msg(gi2c, msg, I2C_READ, m_param);
+ 
+ 	if (dma_buf && geni_se_rx_dma_prep(se, dma_buf, len, &rx_dma)) {
+ 		geni_se_select_mode(se, GENI_SE_FIFO);
+@@ -546,18 +577,11 @@ static int geni_i2c_rx_one_msg(struct geni_i2c_dev *gi2c, struct i2c_msg *msg,
+ 	} else {
+ 		gi2c->xfer_len = len;
+ 		gi2c->dma_addr = rx_dma;
+-		gi2c->dma_buf = dma_buf;
+ 	}
++	gi2c->dma_buf = dma_buf;
+ 
+-	cur = gi2c->cur;
+-	i2c_update_timeout(&gi2c->adap, gi2c->clk_freq_out, len,
+-			   I2C_TIMEOUT_SAFETY_COEFFICIENT,
+-			   I2C_TIMEOUT_MIN_USEC);
+-	time_left = wait_for_completion_timeout(&gi2c->done, gi2c->adap.timeout);
+-	if (!time_left || (gi2c->err && gi2c->err != gi2c_log[ADDR_NACK].err))
+-		geni_i2c_cancel_xfer(gi2c);
+-
+-	geni_i2c_rx_msg_cleanup(gi2c, cur);
++	geni_i2c_finish_msg(gi2c, msg);
++	geni_i2c_rx_msg_cleanup(gi2c, msg);
+ 
+ 	return gi2c->err;
+ }
+@@ -566,11 +590,9 @@ static int geni_i2c_tx_one_msg(struct geni_i2c_dev *gi2c, struct i2c_msg *msg,
+ 				u32 m_param)
+ {
+ 	dma_addr_t tx_dma = 0;
+-	unsigned long time_left;
+ 	void *dma_buf;
+ 	struct geni_se *se = &gi2c->se;
+ 	size_t len = msg->len;
+-	struct i2c_msg *cur;
+ 
+ 	dma_buf = gi2c->no_dma ? NULL : i2c_get_dma_safe_msg_buf(msg, 32);
+ 	if (dma_buf)
+@@ -579,7 +601,7 @@ static int geni_i2c_tx_one_msg(struct geni_i2c_dev *gi2c, struct i2c_msg *msg,
+ 		geni_se_select_mode(se, GENI_SE_FIFO);
+ 
+ 	writel_relaxed(len, se->base + SE_I2C_TX_TRANS_LEN);
+-	geni_se_setup_m_cmd(se, I2C_WRITE, m_param);
++	geni_i2c_start_msg(gi2c, msg, I2C_WRITE, m_param);
+ 
+ 	if (dma_buf && geni_se_tx_dma_prep(se, dma_buf, len, &tx_dma)) {
+ 		geni_se_select_mode(se, GENI_SE_FIFO);
+@@ -588,21 +610,14 @@ static int geni_i2c_tx_one_msg(struct geni_i2c_dev *gi2c, struct i2c_msg *msg,
+ 	} else {
+ 		gi2c->xfer_len = len;
+ 		gi2c->dma_addr = tx_dma;
+-		gi2c->dma_buf = dma_buf;
+ 	}
++	gi2c->dma_buf = dma_buf;
+ 
+ 	if (!dma_buf) /* Get FIFO IRQ */
+ 		writel_relaxed(1, se->base + SE_GENI_TX_WATERMARK_REG);
+ 
+-	cur = gi2c->cur;
+-	i2c_update_timeout(&gi2c->adap, gi2c->clk_freq_out, len,
+-			   I2C_TIMEOUT_SAFETY_COEFFICIENT,
+-			   I2C_TIMEOUT_MIN_USEC);
+-	time_left = wait_for_completion_timeout(&gi2c->done, gi2c->adap.timeout);
+-	if (!time_left || (gi2c->err && gi2c->err != gi2c_log[ADDR_NACK].err))
+-		geni_i2c_cancel_xfer(gi2c);
+-
+-	geni_i2c_tx_msg_cleanup(gi2c, cur);
++	geni_i2c_finish_msg(gi2c, msg);
++	geni_i2c_tx_msg_cleanup(gi2c, msg);
+ 
+ 	return gi2c->err;
+ }
+@@ -610,386 +625,158 @@ static int geni_i2c_tx_one_msg(struct geni_i2c_dev *gi2c, struct i2c_msg *msg,
+ static void i2c_gpi_cb_result(void *cb, const struct dmaengine_result *result)
+ {
+ 	struct geni_i2c_dev *gi2c = cb;
+-	struct geni_i2c_gpi_multi_desc_xfer *tx_multi_xfer;
+-
+-	if (result->result != DMA_TRANS_NOERROR) {
+-		dev_err(gi2c->se.dev, "DMA txn failed:%d\n", result->result);
+-		gi2c->err = -EIO;
+-	} else if (result->residue) {
+-		dev_dbg(gi2c->se.dev, "DMA xfer has pending: %d\n", result->residue);
+-	}
+-
+-	if (gi2c->is_tx_multi_desc_xfer) {
+-		tx_multi_xfer = &gi2c->i2c_multi_desc_config;
+-		tx_multi_xfer->irq_cnt++;
+-	}
+ 
++	if (result->result != DMA_TRANS_NOERROR || result->residue)
++		WRITE_ONCE(gi2c->err, -EIO);
+ 	complete(&gi2c->done);
+ }
+ 
+-static void geni_i2c_gpi_unmap(struct geni_i2c_dev *gi2c, struct i2c_msg *msg,
+-			       void *tx_buf, dma_addr_t tx_addr,
+-			       void *rx_buf, dma_addr_t rx_addr)
++/* A read GO has no TX data. Only its error or the RX result ends the read. */
++static void i2c_gpi_go_result(void *cb, const struct dmaengine_result *result)
+ {
+-	if (tx_buf) {
+-		dma_unmap_single(gi2c->se.dev->parent, tx_addr, msg->len, DMA_TO_DEVICE);
+-		i2c_put_dma_safe_msg_buf(tx_buf, msg, !gi2c->err);
+-	}
+-
+-	if (rx_buf) {
+-		dma_unmap_single(gi2c->se.dev->parent, rx_addr, msg->len, DMA_FROM_DEVICE);
+-		i2c_put_dma_safe_msg_buf(rx_buf, msg, !gi2c->err);
+-	}
++	if (result->result != DMA_TRANS_NOERROR)
++		i2c_gpi_cb_result(cb, result);
+ }
+ 
+-/**
+- * geni_i2c_gpi_multi_desc_unmap() - Unmaps DMA buffers post multi message TX transfers
+- * @gi2c: I2C dev handle
+- * @msgs: Array of I2C  messages
+- * @peripheral: Pointer to gpi_i2c_config
+- */
+-static void geni_i2c_gpi_multi_desc_unmap(struct geni_i2c_dev *gi2c, struct i2c_msg msgs[],
+-					  struct gpi_i2c_config *peripheral)
++static int geni_i2c_gpi(struct geni_i2c_dev *gi2c, struct i2c_msg *msg,
++			struct gpi_i2c_config *peripheral, unsigned int op,
++			struct gpi_dma_buf **rx, bool *interrupt, bool *prepared)
+ {
+-	u32 msg_xfer_cnt, wr_idx = 0;
+-	struct geni_i2c_gpi_multi_desc_xfer *tx_multi_xfer = &gi2c->i2c_multi_desc_config;
+-
+-	msg_xfer_cnt = gi2c->err ? tx_multi_xfer->msg_idx_cnt : tx_multi_xfer->irq_cnt;
+-
+-	/* Unmap the processed DMA buffers based on the received interrupt count */
+-	for (; tx_multi_xfer->unmap_msg_cnt < msg_xfer_cnt; tx_multi_xfer->unmap_msg_cnt++) {
+-		wr_idx = tx_multi_xfer->unmap_msg_cnt;
+-		geni_i2c_gpi_unmap(gi2c, &msgs[wr_idx],
+-				   tx_multi_xfer->dma_buf[wr_idx],
+-				   tx_multi_xfer->dma_addr[wr_idx],
+-				   NULL, 0);
+-
+-		if (tx_multi_xfer->unmap_msg_cnt == gi2c->num_msgs - 1) {
+-			kfree(tx_multi_xfer->dma_buf);
+-			kfree(tx_multi_xfer->dma_addr);
+-			break;
+-		}
+-	}
+-}
+-
+-/**
+- * geni_i2c_gpi_multi_xfer_timeout_handler() - Handles multi message transfer timeout
+- * @dev: Pointer to the corresponding dev node
+- * @multi_xfer: Pointer to the geni_i2c_gpi_multi_desc_xfer
+- * @timeout_jiffies: Per-message completion timeout in jiffies
+- * @transfer_comp: Completion object of the transfer
+- *
+- * This function waits for the completion of each processed transfer messages
+- * based on the interrupts generated upon transfer completion.
+- *
+- * Return: On success returns 0, -ETIMEDOUT on timeout.
+- */
+-static int geni_i2c_gpi_multi_xfer_timeout_handler(struct device *dev,
+-						   struct geni_i2c_gpi_multi_desc_xfer *multi_xfer,
+-						   unsigned long timeout_jiffies,
+-						   struct completion *transfer_comp)
+-{
+-	int i;
+-	unsigned long time_left;
+-
+-	for (i = 0; i < multi_xfer->msg_idx_cnt - 1; i++) {
+-		reinit_completion(transfer_comp);
+-
+-		if (multi_xfer->msg_idx_cnt != multi_xfer->irq_cnt) {
+-			time_left = wait_for_completion_timeout(transfer_comp,
+-								timeout_jiffies);
+-			if (!time_left) {
+-				dev_err(dev, "%s: Transfer timeout\n", __func__);
+-				return -ETIMEDOUT;
+-			}
+-		}
+-	}
+-	return 0;
+-}
+-
+-static int geni_i2c_gpi(struct geni_i2c_dev *gi2c, struct i2c_msg msgs[],
+-			struct dma_slave_config *config, dma_addr_t *dma_addr_p,
+-			void **buf, unsigned int op, struct dma_chan *dma_chan)
+-{
+-	struct gpi_i2c_config *peripheral;
+-	unsigned int flags;
+-	void *dma_buf = NULL;
+-	dma_addr_t addr = 0;
+-	enum dma_data_direction map_dirn;
+-	enum dma_transfer_direction dma_dirn;
++	struct dma_slave_config config = {
++		.peripheral_config = peripheral,
++		.peripheral_size = sizeof(*peripheral),
++	};
++	struct dma_chan *chan = op == I2C_WRITE ? gi2c->tx_c : gi2c->rx_c;
++	bool go = op == I2C_WRITE && (msg->flags & I2C_M_RD);
+ 	struct dma_async_tx_descriptor *desc;
+-	int ret;
+-	struct geni_i2c_gpi_multi_desc_xfer *gi2c_gpi_xfer;
++	struct gpi_dma_buf *buf = NULL;
++	unsigned long flags = DMA_CTRL_ACK;
+ 	dma_cookie_t cookie;
+-	u32 msg_idx;
+-
+-	peripheral = config->peripheral_config;
+-	gi2c_gpi_xfer = &gi2c->i2c_multi_desc_config;
+-	msg_idx = gi2c_gpi_xfer->msg_idx_cnt;
+-
+-	/*
+-	 * Skip TX DMA mapping for a read message (I2C_M_RD) to avoid
+-	 * programming an extra TX DMA TRE that would cause an unintended
+-	 * write cycle on the I2C bus before the actual read operation.
+-	 */
+-	if (op == I2C_WRITE && msgs[msg_idx].flags & I2C_M_RD) {
+-		peripheral->multi_msg = true;
+-		goto skip_tx_dma_map;
+-	}
+-
+-	dma_buf = i2c_get_dma_safe_msg_buf(&msgs[msg_idx], 1);
+-	if (!dma_buf) {
+-		ret = -ENOMEM;
+-		goto out;
+-	}
+-
+-	if (op == I2C_WRITE)
+-		map_dirn = DMA_TO_DEVICE;
+-	else
+-		map_dirn = DMA_FROM_DEVICE;
+-
+-	addr = dma_map_single(gi2c->se.dev->parent, dma_buf,
+-			      msgs[msg_idx].len, map_dirn);
+-	if (dma_mapping_error(gi2c->se.dev->parent, addr)) {
+-		i2c_put_dma_safe_msg_buf(dma_buf, &msgs[msg_idx], false);
+-		ret = -ENOMEM;
+-		goto out;
+-	}
+-
+-skip_tx_dma_map:
+-	if (gi2c->is_tx_multi_desc_xfer) {
+-		flags = DMA_CTRL_ACK;
+-
+-		/* BEI bit to be cleared for last TRE */
+-		if (msg_idx == gi2c->num_msgs - 1)
+-			flags |= DMA_PREP_INTERRUPT;
+-	} else {
+-		flags = DMA_PREP_INTERRUPT | DMA_CTRL_ACK;
+-	}
++	int ret;
+ 
+-	/* set the length as message for rx txn */
+-	peripheral->rx_len = msgs[msg_idx].len;
++	if (*interrupt)
++		flags |= DMA_PREP_INTERRUPT;
+ 	peripheral->op = op;
+-
+-	ret = dmaengine_slave_config(dma_chan, config);
+-	if (ret) {
+-		dev_err(gi2c->se.dev, "dma config error: %d for op:%d\n", ret, op);
+-		goto err_config;
+-	}
+-
++	peripheral->rx_len = msg->len;
++	peripheral->multi_msg = msg->flags & I2C_M_RD;
++	ret = dmaengine_slave_config(chan, &config);
++	if (ret)
++		return ret;
+ 	peripheral->set_config = 0;
+-	peripheral->multi_msg = true;
+-
+-	if (op == I2C_WRITE)
+-		dma_dirn = DMA_MEM_TO_DEV;
+-	else
+-		dma_dirn = DMA_DEV_TO_MEM;
+ 
+-	desc = dmaengine_prep_slave_single(dma_chan, addr, msgs[msg_idx].len,
+-					   dma_dirn, flags);
+-	if (!desc && !(flags & DMA_PREP_INTERRUPT)) {
+-		/* Retry with interrupt if not enough TREs */
+-		flags |= DMA_PREP_INTERRUPT;
+-		desc = dmaengine_prep_slave_single(dma_chan, addr, msgs[msg_idx].len,
+-						   dma_dirn, flags);
++	if (go) {
++		desc = dmaengine_prep_slave_single(chan, 0, msg->len, DMA_MEM_TO_DEV, flags);
++	} else {
++		buf = gpi_dma_map(gi2c->se.dev->parent, op == I2C_WRITE ? msg->buf : NULL,
++				  msg->len);
++		if (IS_ERR(buf))
++			return PTR_ERR(buf);
++		desc = gpi_dma_prep(chan, buf, flags);
++		if (!desc && !*interrupt) {
++			/* Leave room to drain a full batch before continuing. */
++			*interrupt = true;
++			desc = gpi_dma_prep(chan, buf, flags | DMA_PREP_INTERRUPT);
++		}
+ 	}
+-
+ 	if (!desc) {
+-		dev_err(gi2c->se.dev, "prep_slave_sg failed\n");
+-		ret = -EIO;
+-		goto err_config;
++		gpi_dma_put(buf, NULL);
++		return -EIO;
+ 	}
+ 
+-	desc->callback_result = i2c_gpi_cb_result;
++	*prepared = true;
++	desc->callback_result = go ? i2c_gpi_go_result : i2c_gpi_cb_result;
+ 	desc->callback_param = gi2c;
+-
+-	if (!((msgs[msg_idx].flags & I2C_M_RD) && op == I2C_WRITE))
+-		gi2c_gpi_xfer->msg_idx_cnt++;
+-
+ 	cookie = dmaengine_submit(desc);
+ 	if (dma_submit_error(cookie)) {
+-		dev_err(gi2c->se.dev,
+-			"%s: dmaengine_submit failed (%d)\n", __func__, cookie);
+-		ret = -EINVAL;
+-		goto err_config;
++		gpi_dma_put(buf, NULL);
++		return cookie;
+ 	}
+ 
+-	if (gi2c->is_tx_multi_desc_xfer) {
+-		gi2c_gpi_xfer->dma_buf[msg_idx] = dma_buf;
+-		gi2c_gpi_xfer->dma_addr[msg_idx] = addr;
+-
+-		dma_async_issue_pending(gi2c->tx_c);
++	/* A TX descriptor now owns its data. Keep RX until successful copy. */
++	if (op == I2C_READ)
++		*rx = buf;
++	else
++		gpi_dma_put(buf, NULL);
+ 
+-		if ((msg_idx == (gi2c->num_msgs - 1)) || flags & DMA_PREP_INTERRUPT) {
+-			size_t total_len = 0;
+-			int j;
+-
+-			/*
+-			 * All TREs except the last carry the BEI bit, so a single
+-			 * completion interrupt fires only after the entire batch has
+-			 * drained on the wire. The timeout budget must therefore cover
+-			 * the combined wire time of every message in the batch.
+-			 */
+-			for (j = 0; j < gi2c->num_msgs; j++)
+-				total_len += msgs[j].len;
+-
+-			i2c_update_timeout(&gi2c->adap, gi2c->clk_freq_out, total_len,
+-					   I2C_TIMEOUT_SAFETY_COEFFICIENT,
+-					   I2C_TIMEOUT_MIN_USEC);
+-			ret = geni_i2c_gpi_multi_xfer_timeout_handler(gi2c->se.dev, gi2c_gpi_xfer,
+-								      gi2c->adap.timeout,
+-								      &gi2c->done);
+-			if (ret) {
+-				dev_err(gi2c->se.dev,
+-					"I2C multi write msg transfer timeout: %d\n",
+-					ret);
+-				gi2c->err = ret;
+-				return ret;
+-			}
+-		}
+-	} else {
+-		/* Non multi descriptor message transfer */
+-		*buf = dma_buf;
+-		*dma_addr_p = addr;
+-	}
+ 	return 0;
+-
+-err_config:
+-	/* Avoid DMA unmap as the write operation skipped DMA mapping */
+-	if (dma_buf) {
+-		dma_unmap_single(gi2c->se.dev->parent, addr,
+-				 msgs[msg_idx].len, map_dirn);
+-		i2c_put_dma_safe_msg_buf(dma_buf, &msgs[msg_idx], false);
+-	}
+-
+-out:
+-	gi2c->err = ret;
+-	return ret;
+ }
+ 
+ static int geni_i2c_gpi_xfer(struct geni_i2c_dev *gi2c, struct i2c_msg msgs[], int num)
+ {
+-	struct dma_slave_config config = {};
+-	struct gpi_i2c_config peripheral = {};
+-	int i, ret = 0;
+-	unsigned long time_left;
+-	dma_addr_t tx_addr, rx_addr;
+-	void *tx_buf = NULL, *rx_buf = NULL;
+-	struct geni_i2c_gpi_multi_desc_xfer *tx_multi_xfer;
+ 	const struct geni_i2c_clk_fld *itr = gi2c->clk_fld;
+-
+-	config.peripheral_config = &peripheral;
+-	config.peripheral_size = sizeof(peripheral);
+-
+-	peripheral.pack_enable = I2C_PACK_TX | I2C_PACK_RX;
+-	peripheral.cycle_count = itr->t_cycle_cnt;
+-	peripheral.high_count = itr->t_high_cnt;
+-	peripheral.low_count = itr->t_low_cnt;
+-	peripheral.clk_div = itr->clk_div;
+-	peripheral.set_config = 1;
+-	peripheral.multi_msg = false;
+-
+-	trace_geni_i2c_bus_setup(gi2c->se.dev, gi2c->clk_freq_out,
+-				 itr->clk_div, itr->t_high_cnt,
+-				 itr->t_low_cnt, itr->t_cycle_cnt);
+-
+-	gi2c->num_msgs = num;
+-	gi2c->is_tx_multi_desc_xfer = false;
+-
+-	tx_multi_xfer = &gi2c->i2c_multi_desc_config;
+-	memset(tx_multi_xfer, 0, sizeof(struct geni_i2c_gpi_multi_desc_xfer));
+-
+-	/*
+-	 * If number of write messages are two and higher then
+-	 * configure hardware for multi descriptor transfers with BEI.
+-	 */
+-	if (num >= QCOM_I2C_MIN_NUM_OF_MSGS_MULTI_DESC) {
+-		gi2c->is_tx_multi_desc_xfer = true;
+-		for (i = 0; i < num; i++) {
+-			if (msgs[i].flags & I2C_M_RD) {
+-				/*
+-				 * Multi descriptor transfer with BEI
+-				 * support is enabled for write transfers.
+-				 * TODO: Add BEI optimization support for
+-				 * read transfers later.
+-				 */
+-				gi2c->is_tx_multi_desc_xfer = false;
+-				break;
+-			}
+-		}
+-	}
+-
+-	if (gi2c->is_tx_multi_desc_xfer) {
+-		tx_multi_xfer->dma_buf = kcalloc(num, sizeof(void *), GFP_KERNEL);
+-		tx_multi_xfer->dma_addr = kzalloc_objs(dma_addr_t, num);
+-		if (!tx_multi_xfer->dma_buf || !tx_multi_xfer->dma_addr) {
+-			ret = -ENOMEM;
+-			goto err;
+-		}
++	struct gpi_i2c_config peripheral = {
++		.pack_enable = I2C_PACK_TX | I2C_PACK_RX,
++		.cycle_count = itr->t_cycle_cnt,
++		.high_count = itr->t_high_cnt,
++		.low_count = itr->t_low_cnt,
++		.clk_div = itr->clk_div,
++		.set_config = 1,
++	};
++	bool batch = num >= QCOM_I2C_MIN_NUM_OF_MSGS_MULTI_DESC;
++	struct gpi_dma_buf *rx = NULL;
++	int i, ret, pending = 0;
++	bool prepared = false;
++	size_t len = 0;
++
++	/* Only consecutive writes can omit intermediate interrupts. */
++	for (i = 0; i < num; i++) {
++		if (!msgs[i].len)
++			return -EOPNOTSUPP;
++		if (msgs[i].flags & I2C_M_RD)
++			batch = false;
+ 	}
+ 
++	gi2c->err = 0;
++	reinit_completion(&gi2c->done);
+ 	for (i = 0; i < num; i++) {
+-		gi2c->cur = &msgs[i];
+-		gi2c->err = 0;
+-		reinit_completion(&gi2c->done);
+-		dev_dbg(gi2c->se.dev, "msg[%d].len:%d\n", i, gi2c->cur->len);
+-
+-		peripheral.stretch = 0;
+-		if (i < num - 1)
+-			peripheral.stretch = 1;
++		bool interrupt = !batch || i == num - 1;
+ 
++		peripheral.stretch = i < num - 1;
+ 		peripheral.addr = msgs[i].addr;
+-		if (i > 0 && (!(msgs[i].flags & I2C_M_RD)))
+-			peripheral.multi_msg = false;
+-
+-		ret =  geni_i2c_gpi(gi2c, msgs, &config,
+-				    &tx_addr, &tx_buf, I2C_WRITE, gi2c->tx_c);
++		ret = geni_i2c_gpi(gi2c, &msgs[i], &peripheral, I2C_WRITE, &rx,
++				   &interrupt, &prepared);
+ 		if (ret)
+ 			goto err;
+ 
+ 		if (msgs[i].flags & I2C_M_RD) {
+-			ret =  geni_i2c_gpi(gi2c, msgs, &config,
+-					    &rx_addr, &rx_buf, I2C_READ, gi2c->rx_c);
++			ret = geni_i2c_gpi(gi2c, &msgs[i], &peripheral, I2C_READ, &rx,
++					   &interrupt, &prepared);
+ 			if (ret)
+ 				goto err;
+-
+ 			dma_async_issue_pending(gi2c->rx_c);
+ 		}
+-
+-		if (!gi2c->is_tx_multi_desc_xfer) {
+-			dma_async_issue_pending(gi2c->tx_c);
+-			i2c_update_timeout(&gi2c->adap, gi2c->clk_freq_out, msgs[i].len,
+-					   I2C_TIMEOUT_SAFETY_COEFFICIENT,
+-					   I2C_TIMEOUT_MIN_USEC);
+-			time_left = wait_for_completion_timeout(&gi2c->done, gi2c->adap.timeout);
+-			if (!time_left) {
+-				dev_err(gi2c->se.dev, "%s:I2C timeout\n", __func__);
+-				gi2c->err = -ETIMEDOUT;
++		dma_async_issue_pending(gi2c->tx_c);
++		pending++;
++		len += msgs[i].len;
++		if (!interrupt && !READ_ONCE(gi2c->err))
++			continue;
++
++		/* Each data event contributes one completion, including early ones. */
++		i2c_update_timeout(&gi2c->adap, gi2c->clk_freq_out, len,
++				   I2C_TIMEOUT_SAFETY_COEFFICIENT, I2C_TIMEOUT_MIN_USEC);
++		while (pending) {
++			if (!wait_for_completion_timeout(&gi2c->done, gi2c->adap.timeout)) {
++				ret = -ETIMEDOUT;
++				goto err;
+ 			}
++			ret = READ_ONCE(gi2c->err);
++			if (ret)
++				goto err;
++			pending--;
+ 		}
+-
+-		if (gi2c->err) {
+-			ret = gi2c->err;
+-			goto err;
+-		}
+-
+-		if (!gi2c->is_tx_multi_desc_xfer)
+-			geni_i2c_gpi_unmap(gi2c, &msgs[i], tx_buf, tx_addr, rx_buf, rx_addr);
+-		else if (tx_multi_xfer->unmap_msg_cnt != tx_multi_xfer->irq_cnt)
+-			geni_i2c_gpi_multi_desc_unmap(gi2c, msgs, &peripheral);
++		gpi_dma_put(rx, msgs[i].buf);
++		rx = NULL;
++		len = 0;
+ 	}
+-
+ 	return num;
+ 
+ err:
+-	dev_err(gi2c->se.dev, "GPI transfer failed: %d\n", ret);
+-	dmaengine_terminate_sync(gi2c->rx_c);
+-	dmaengine_terminate_sync(gi2c->tx_c);
+-	if (gi2c->is_tx_multi_desc_xfer)
+-		geni_i2c_gpi_multi_desc_unmap(gi2c, msgs, &peripheral);
+-	else
+-		geni_i2c_gpi_unmap(gi2c, &msgs[i], tx_buf, tx_addr, rx_buf, rx_addr);
+-
++	if (prepared) {
++		gi2c->gpi_error = dmaengine_terminate_sync(gi2c->tx_c);
++		if (gi2c->gpi_error)
++			dev_err(gi2c->se.dev, "GPI stop failed: %d\n", gi2c->gpi_error);
++	}
++	gpi_dma_put(rx, NULL);
+ 	return ret;
+ }
+ 
+@@ -1003,9 +790,6 @@ static int geni_i2c_fifo_xfer(struct geni_i2c_dev *gi2c,
+ 
+ 		m_param |= ((msgs[i].addr << SLV_ADDR_SHFT) & SLV_ADDR_MSK);
+ 
+-		gi2c->cur = &msgs[i];
+-		gi2c->err = 0;
+-		reinit_completion(&gi2c->done);
+ 		if (msgs[i].flags & I2C_M_RD)
+ 			ret = geni_i2c_rx_one_msg(gi2c, &msgs[i], m_param);
+ 		else
+@@ -1025,6 +809,8 @@ static int geni_i2c_xfer(struct i2c_adapter *adap,
+ 	struct geni_i2c_dev *gi2c = i2c_get_adapdata(adap);
+ 	int ret;
+ 
++	if (gi2c->gpi_error)
++		return gi2c->gpi_error;
+ 	ret = pm_runtime_resume_and_get(gi2c->se.dev);
+ 	if (ret < 0) {
+ 		dev_err(gi2c->se.dev, "error turning SE resources:%d\n", ret);
+@@ -1043,9 +829,8 @@ static int geni_i2c_xfer(struct i2c_adapter *adap,
+ 		ret = geni_i2c_fifo_xfer(gi2c, msgs, num);
+ 
+ out_pm:
+-	pm_runtime_put_autosuspend(gi2c->se.dev);
+-	gi2c->cur = NULL;
+ 	gi2c->err = 0;
++	pm_runtime_put_autosuspend(gi2c->se.dev);
+ 	return ret;
+ }
+ 
+@@ -1222,8 +1007,7 @@ static int geni_i2c_probe(struct platform_device *pdev)
+ 		return ret;
+ 
+ 	/* Keep interrupts disabled initially to allow for low-power modes */
+-	ret = devm_request_irq(dev, gi2c->irq, geni_i2c_irq, IRQF_NO_AUTOEN,
+-			       dev_name(dev), gi2c);
++	ret = request_irq(gi2c->irq, geni_i2c_irq, IRQF_NO_AUTOEN, dev_name(dev), gi2c);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -1236,16 +1020,17 @@ static int geni_i2c_probe(struct platform_device *pdev)
+ 	pm_runtime_set_autosuspend_delay(dev, I2C_AUTO_SUSPEND_DELAY);
+ 	pm_runtime_use_autosuspend(dev);
+ 
+-	ret = devm_pm_runtime_enable(dev);
+-	if (ret)
+-		return ret;
++	pm_runtime_enable(dev);
+ 
+ 	ret = geni_i2c_init(gi2c);
+-	if (ret < 0)
++	if (ret < 0) {
++		geni_se_pm_stop(&gi2c->se, gi2c->irq, gi2c);
+ 		return ret;
++	}
+ 
+ 	ret = i2c_add_adapter(&gi2c->adap);
+ 	if (ret) {
++		geni_se_pm_stop(&gi2c->se, gi2c->irq, gi2c);
+ 		release_gpi_dma(gi2c);
+ 		return dev_err_probe(dev, ret, "Error adding i2c adapter\n");
+ 	}
+@@ -1261,6 +1046,7 @@ static void geni_i2c_remove(struct platform_device *pdev)
+ 
+ 	i2c_del_adapter(&gi2c->adap);
+ 	release_gpi_dma(gi2c);
++	geni_se_pm_stop(&gi2c->se, gi2c->irq, gi2c);
+ }
+ 
+ static void geni_i2c_shutdown(struct platform_device *pdev)
+diff --git a/drivers/input/keyboard/ylp-pogo-relay/relay.c b/drivers/input/keyboard/ylp-pogo-relay/relay.c
+index 70180e9fcbb8158987ce9247187fe4bce872f0fd..20ca680f7c4703b4932b73a1770c559be164f1eb 100644
+--- a/drivers/input/keyboard/ylp-pogo-relay/relay.c
++++ b/drivers/input/keyboard/ylp-pogo-relay/relay.c
+@@ -185,15 +185,22 @@ static void expire_handshake(struct work_struct *work)
+ static void check_removal(struct work_struct *work)
+ {
+ 	struct pogo_rx *r = container_of(to_delayed_work(work), struct pogo_rx, removal);
++	int level;
+ 
+ 	guard(mutex)(&r->lock);
+ 	if (r->dead || r->suspended || !r->sleeping || !r->linked || r->masked ||
+ 	    !r->powered || !r->highs || r->parking || r->departed ||
+ 	    time_before(jiffies, r->first_high + 125))
+ 		return;
+-	if (r->highs <= 3 && r->lows < 4 && r->port->level(r->port) == 1 &&
+-	    r->port->level(r->port) == 1)
+-		r->unplug = true;
++	if (r->highs <= 3 && r->lows < 4) {
++		level = r->port->level(r->port);
++		if (level == 1)
++			level = r->port->level(r->port);
++		if (level < 0)
++			stop(r, level);
++		else if (level == 1)
++			r->unplug = true;
++	}
+ 	r->highs = r->lows = 0;
+ }
+ 
+@@ -700,6 +707,8 @@ int pogo_confirm(struct pogo_port *p, enum pogo_request req)
+ 	    ktime_ms_delta(ktime_get(), r->since) < 100)
+ 		return -ENOLINK;
+ 	level = p->level(p);
++	if (level < 0)
++		return level;
+ 	if (r->falling && level == 1)
+ 		r->pending_high++;
+ 	if (level != 0 && !(level == 1 && (r->late || r->oem)))
+diff --git a/drivers/input/keyboard/ylp-pogo-relay/serial.c b/drivers/input/keyboard/ylp-pogo-relay/serial.c
+index bfade6fcec22a8b49d1bf9c789d14cb3187db7bb..f86c2936f273cd688a456c5a4d56cd751c11b133 100644
+--- a/drivers/input/keyboard/ylp-pogo-relay/serial.c
++++ b/drivers/input/keyboard/ylp-pogo-relay/serial.c
+@@ -9,6 +9,7 @@
+ #include <linux/of_irq.h>
+ #include <linux/device.h>
+ #include <linux/regulator/consumer.h>
++#include <linux/sysfs.h>
+ #include "rx.h"
+ 
+ static bool active;
+@@ -452,6 +453,7 @@ static irqreturn_t changed(int irq, void *data)
+ 	struct pogo_board *b = data;
+ 
+ 	pogo_edge(&b->port);
++	sysfs_notify(&b->port.uart->dev.kobj, NULL, "counts");
+ 	return IRQ_HANDLED;
+ }
+ 
+@@ -595,13 +597,19 @@ static int pogo_probe(struct serdev_device *s)
+ 		goto close;
+ 	pogo_edge(&b->port);
+ 	ret = pogo_port_init(&b->port);
++	if (ret)
++		goto free_detect_irq;
++	/* Keep counts until shutdown can publish the terminal state. */
++	ret = device_add_groups(dev, pogo_groups);
+ 	if (ret) {
+-		free_irq(b->irq, b);
+-		goto close;
++		pogo_port_stop(&b->port);
++		goto free_detect_irq;
+ 	}
+ 	enable_irq(b->irq);
+ 	return 0;
+ 
++free_detect_irq:
++	free_irq(b->irq, b);
+ close:
+ 	close_uart(b);
+ destroy:
+@@ -621,6 +629,8 @@ static void pogo_shutdown(struct serdev_device *s)
+ 			b->wake_held = false;
+ 		pogo_port_stop(&b->port);
+ 		free_irq(b->irq, b);
++		sysfs_notify(&s->dev.kobj, NULL, "counts");
++		device_remove_groups(&s->dev, pogo_groups);
+ 		close_uart(b);
+ 		unprepare(b);
+ 		wakeup_source_unregister(b->ws);
+@@ -682,6 +692,7 @@ static int pogo_resume(struct device *dev)
+ 	struct pogo_board *b = container_of(p, struct pogo_board, port);
+ 	int ret = pogo_pm(p, board_pm, false);
+ 
++	sysfs_notify(&dev->kobj, NULL, "counts");
+ 	if (!ret && b->woke) {
+ 		char *env[] = { "POGO_RX_WAKE=1", NULL };
+ 
+@@ -705,7 +716,6 @@ static struct serdev_device_driver pogo_driver = {
+ 	.driver = {
+ 		.name = "ylp-pogo-oem",
+ 		.of_match_table = ylp_match,
+-		.dev_groups = pogo_groups,
+ 		.suppress_bind_attrs = true,
+ 		.pm = pm_sleep_ptr(&pogo_pm_ops),
+ 	},
+diff --git a/drivers/input/touchscreen/ylp-t174/report.c b/drivers/input/touchscreen/ylp-t174/report.c
+index fca3f723eb725e62d3a4bd488205b83181c397c4..2658369fb99d7e0ffc96e524e05792708db673db 100644
+--- a/drivers/input/touchscreen/ylp-t174/report.c
++++ b/drivers/input/touchscreen/ylp-t174/report.c
+@@ -309,8 +309,8 @@ int ylp_sample(struct ylp_report *r, const struct t174_sample *s)
+ 	ret = t174_unpack(f, s->data + 7, 4800, &r->cal);
+ 	if (ret)
+ 		goto invalid;
+-	r->fresh_ns = s->time_ns;
+ 	if (r->primed < PRIME) {
++		r->fresh_ns = s->time_ns;
+ 		r->primed++;
+ 		for (i = 0; i < T174_CELLS; i++) {
+ 			r->sum[i] += f->cell[i];
+@@ -349,6 +349,8 @@ int ylp_sample(struct ylp_report *r, const struct t174_sample *s)
+ 		point[i].x = x;
+ 		point[i].y = y;
+ 	}
++	/* Only an observation passed to the tracker can renew a candidate. */
++	r->fresh_ns = s->time_ns;
+ 	track_contacts(r, point);
+ 	return 0;
+ invalid:
+diff --git a/drivers/input/touchscreen/ylp-t174/spi.c b/drivers/input/touchscreen/ylp-t174/spi.c
+index 6406dd2b6f96bb031dc91d2c2e16d9d754102edc..378c44fc22485cb8d45790b4f26d9ec38f9f9d59 100644
+--- a/drivers/input/touchscreen/ylp-t174/spi.c
++++ b/drivers/input/touchscreen/ylp-t174/spi.c
+@@ -33,7 +33,7 @@ struct active {
+ 	struct work_struct rearm;
+ 	struct mutex lock;
+ 	u64 resumes;
+-	bool output, stopped, streaming, suspended, pending;
++	bool output, stopped, registered, streaming, suspended, pending;
+ 	int fault;
+ 	u64 seq;
+ 	unsigned int actual;
+@@ -144,12 +144,7 @@ static int start_cycle(struct active *a, bool first)
+ 			  "ylp-t174-active", a);
+ 	if (ret)
+ 		goto out;
+-	if (first)
+-		a->reset = devm_gpiod_get(dev, "reset", GPIOD_ASIS);
+-	if (IS_ERR(a->reset))
+-		ret = PTR_ERR(a->reset);
+-	else if (IS_ENABLED(CONFIG_DRM_MSM_YLP_FIRST_SCANOUT) &&
+-		 !ylp_w00_wait_for_panel(0))
++	if (IS_ENABLED(CONFIG_DRM_MSM_YLP_FIRST_SCANOUT) && !ylp_w00_wait_for_panel(0))
+ 		ret = -ENODEV;
+ 	else if (first && atomic_cmpxchg(&started, 0, 1))
+ 		ret = -EALREADY;
+@@ -192,6 +187,7 @@ static irqreturn_t read_frame(int irq, void *data)
+ 		WRITE_ONCE(a->fault, ret);
+ 		disable_irq_nosync(irq);
+ 		ylp_quiesce(a->report);
++		sysfs_notify(&a->spi->dev.kobj, NULL, "rearm_status");
+ 		dev_err(&a->spi->dev, "stopped at sample %llu (%d)\n", a->seq, ret);
+ 	}
+ 	return IRQ_HANDLED;
+@@ -218,6 +214,7 @@ static int begin_stream(struct active *a, bool first)
+ 			free_irq(irq, a);
+ 			return ret;
+ 		}
++		a->registered = true;
+ 	}
+ 	a->streaming = true;
+ 	enable_irq(irq);
+@@ -246,9 +243,10 @@ static void rearm_work(struct work_struct *work)
+ 	if (!a->pending || a->suspended || a->streaming || a->stopped || READ_ONCE(a->fault))
+ 		return;
+ 	a->pending = false;
+-	ret = begin_stream(a, false);
++	ret = begin_stream(a, !a->registered);
+ 	if (ret)
+ 		WRITE_ONCE(a->fault, ret);
++	sysfs_notify(&a->spi->dev.kobj, NULL, "rearm_status");
+ 	dev_info(&a->spi->dev, "panel rearm stage=%s rc=%d\n", stages[a->ic.stage], ret);
+ }
+ 
+@@ -256,9 +254,12 @@ static void panel_off(struct ylp_panel_client *client)
+ {
+ 	struct active *a = container_of(client, struct active, panel);
+ 
++	/* Resume must not requeue a cancelled first start. */
++	mutex_lock(&a->lock);
++	a->pending = false;
++	mutex_unlock(&a->lock);
+ 	cancel_work_sync(&a->rearm);
+ 	guard(mutex)(&a->lock);
+-	a->pending = false;
+ 	if (!a->streaming)
+ 		return;
+ 	/* No further edges after free_irq has drained the SPI thread. */
+@@ -339,6 +340,11 @@ static int active_probe(struct spi_device *spi)
+ 	if (IS_ERR(a->report))
+ 		return dev_err_probe(dev, PTR_ERR(a->report), "input or calibration\n");
+ 
++	/* Let the driver core handle a deferred supplier before subscribing. */
++	a->reset = devm_gpiod_get(dev, "reset", GPIOD_ASIS);
++	if (IS_ERR(a->reset))
++		return dev_err_probe(dev, PTR_ERR(a->reset), "reset GPIO\n");
++
+ 	mutex_init(&a->lock);
+ 	INIT_WORK(&a->rearm, rearm_work);
+ 	a->panel.start = first_start;
+@@ -355,7 +361,8 @@ static void stop(struct spi_device *spi)
+ 
+ 	if (IS_ENABLED(CONFIG_DRM_MSM_YLP_FIRST_SCANOUT))
+ 		ylp_panel_detach(&a->panel);
+-	panel_off(&a->panel);
++	else
++		panel_off(&a->panel);
+ 	guard(mutex)(&a->lock);
+ 	a->stopped = true;
+ }
+@@ -390,6 +397,7 @@ static int ylp_resume(struct device *dev)
+ 		enable_irq(a->spi->irq);
+ 	else if (a->pending && !a->stopped)
+ 		schedule_work(&a->rearm);
++	sysfs_notify(&a->spi->dev.kobj, NULL, "rearm_status");
+ 	return 0;
+ }
+ 
+@@ -441,9 +449,8 @@ static struct spi_driver active_driver = {
+ /* Wait outside SPI probe. A failed start is never retried. */
+ static int __init t174_init(void)
+ {
+-	if (IS_ENABLED(CONFIG_DRM_MSM_YLP_FIRST_SCANOUT) &&
+-	    (!start || !ylp_w00_wait_for_panel(30 * HZ)))
+-		return -ETIMEDOUT;
++	if (IS_ENABLED(CONFIG_DRM_MSM_YLP_FIRST_SCANOUT) && !start)
++		return -EINVAL;
+ 	return spi_register_driver(&active_driver);
+ }
+ module_init(t174_init);
+diff --git a/drivers/soc/qcom/qcom-geni-se.c b/drivers/soc/qcom/qcom-geni-se.c
+index 1de6d7f1b97c6ffb49f86539116c49d60b051308..bcf20b69711bc4417c50bb070e4730129c37b0cd 100644
+--- a/drivers/soc/qcom/qcom-geni-se.c
++++ b/drivers/soc/qcom/qcom-geni-se.c
+@@ -18,6 +18,7 @@ EXPORT_TRACEPOINT_SYMBOL_GPL(geni_se_regs);
+ #include <linux/firmware.h>
+ #include <linux/slab.h>
+ #include <linux/dma-mapping.h>
++#include <linux/interrupt.h>
+ #include <linux/io.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+@@ -26,6 +27,7 @@ EXPORT_TRACEPOINT_SYMBOL_GPL(geni_se_regs);
+ #include <linux/platform_device.h>
+ #include <linux/pm_domain.h>
+ #include <linux/pm_opp.h>
++#include <linux/pm_runtime.h>
+ #include <linux/soc/qcom/geni-se.h>
+ 
+ /**
+@@ -598,6 +600,7 @@ static void geni_se_clks_off(struct geni_se *se)
+ 	clk_disable_unprepare(se->clk);
+ 	clk_bulk_disable_unprepare(wrapper->num_clks, wrapper->clks);
+ 	clk_disable_unprepare(se->core_clk);
++	se->clk_users--;
+ }
+ 
+ /**
+@@ -640,6 +643,7 @@ static int geni_se_clks_on(struct geni_se *se)
+ 	if (ret)
+ 		goto err_se_clk;
+ 
++	se->clk_users++;
+ 	return 0;
+ 
+ err_se_clk:
+@@ -824,15 +828,17 @@ int geni_se_tx_dma_prep(struct geni_se *se, void *buf, size_t len,
+ 			dma_addr_t *iova)
+ {
+ 	struct geni_wrapper *wrapper = se->wrapper;
++	dma_addr_t mapped;
+ 
+ 	if (!wrapper)
+ 		return -EINVAL;
+ 
+-	*iova = dma_map_single(wrapper->dev, buf, len, DMA_TO_DEVICE);
+-	if (dma_mapping_error(wrapper->dev, *iova))
++	mapped = dma_map_single(wrapper->dev, buf, len, DMA_TO_DEVICE);
++	if (dma_mapping_error(wrapper->dev, mapped))
+ 		return -EIO;
+ 
+-	geni_se_tx_init_dma(se, *iova, len);
++	*iova = mapped;
++	geni_se_tx_init_dma(se, mapped, len);
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(geni_se_tx_dma_prep);
+@@ -876,15 +882,17 @@ int geni_se_rx_dma_prep(struct geni_se *se, void *buf, size_t len,
+ 			dma_addr_t *iova)
+ {
+ 	struct geni_wrapper *wrapper = se->wrapper;
++	dma_addr_t mapped;
+ 
+ 	if (!wrapper)
+ 		return -EINVAL;
+ 
+-	*iova = dma_map_single(wrapper->dev, buf, len, DMA_FROM_DEVICE);
+-	if (dma_mapping_error(wrapper->dev, *iova))
++	mapped = dma_map_single(wrapper->dev, buf, len, DMA_FROM_DEVICE);
++	if (dma_mapping_error(wrapper->dev, mapped))
+ 		return -EIO;
+ 
+-	geni_se_rx_init_dma(se, *iova, len);
++	*iova = mapped;
++	geni_se_rx_init_dma(se, mapped, len);
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(geni_se_rx_dma_prep);
+@@ -1004,37 +1012,37 @@ void geni_icc_set_tag(struct geni_se *se, u32 tag)
+ EXPORT_SYMBOL_GPL(geni_icc_set_tag);
+ 
+ /* To do: Replace this by icc_bulk_enable once it's implemented in ICC core */
+-int geni_icc_enable(struct geni_se *se)
++static int geni_icc_set_enabled(struct geni_se *se, bool enable, bool best_effort)
+ {
+-	int i, ret;
++	int i, ret, first = 0;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(se->icc_paths); i++) {
+-		ret = icc_enable(se->icc_paths[i].path);
+-		if (ret) {
+-			dev_err_ratelimited(se->dev, "ICC enable failed on path '%s': %d\n",
+-					icc_path_names[i], ret);
+-			return ret;
+-		}
++		struct icc_path *path = se->icc_paths[i].path;
++
++		ret = enable ? icc_enable(path) : icc_disable(path);
++		if (!ret)
++			continue;
++
++		dev_err_ratelimited(se->dev, "ICC %s failed on path '%s': %d\n",
++				    enable ? "enable" : "disable", icc_path_names[i], ret);
++		if (!first)
++			first = ret;
++		if (!best_effort)
++			break;
+ 	}
+ 
+-	return 0;
++	return first;
++}
++
++int geni_icc_enable(struct geni_se *se)
++{
++	return geni_icc_set_enabled(se, true, true);
+ }
+ EXPORT_SYMBOL_GPL(geni_icc_enable);
+ 
+ int geni_icc_disable(struct geni_se *se)
+ {
+-	int i, ret;
+-
+-	for (i = 0; i < ARRAY_SIZE(se->icc_paths); i++) {
+-		ret = icc_disable(se->icc_paths[i].path);
+-		if (ret) {
+-			dev_err_ratelimited(se->dev, "ICC disable failed on path '%s': %d\n",
+-					icc_path_names[i], ret);
+-			return ret;
+-		}
+-	}
+-
+-	return 0;
++	return geni_icc_set_enabled(se, false, true);
+ }
+ EXPORT_SYMBOL_GPL(geni_icc_disable);
+ 
+@@ -1125,9 +1133,9 @@ int geni_se_resources_activate(struct geni_se *se)
+ 
+ 	if (se->rollback_failed)
+ 		return -EIO;
+-	ret = geni_icc_enable(se);
++	ret = geni_icc_set_enabled(se, true, false);
+ 	if (ret)
+-		return ret;
++		goto out_icc_disable;
+ 
+ 	ret = geni_se_clks_on(se);
+ 	if (ret)
+@@ -1147,6 +1155,45 @@ int geni_se_resources_activate(struct geni_se *se)
+ }
+ EXPORT_SYMBOL_GPL(geni_se_resources_activate);
+ 
++/**
++ * geni_se_pm_stop() - Drain runtime PM and release a quiesced serial engine
++ * @se: Serial engine after unregister or probe failure
++ * @irq: Requested interrupt, or a negative number before request
++ * @data: The IRQ handler's data
++ *
++ * No new transfers can be submitted. Do not roll back to an active state
++ * during teardown, even if a previous PM callback failed to restore pins.
++ */
++void geni_se_pm_stop(struct geni_se *se, int irq, void *data)
++{
++	struct device *dev = se->dev;
++	int ret;
++
++	pm_runtime_disable(dev);
++	pm_runtime_dont_use_autosuspend(dev);
++	if (irq >= 0)
++		free_irq(irq, data);
++
++	if (se->clk_users) {
++		ret = pinctrl_pm_select_sleep_state(dev);
++		if (ret)
++			dev_warn(dev, "Failed to park pins on exit: %d\n", ret);
++
++		while (se->clk_users)
++			geni_se_clks_off(se);
++		geni_icc_disable(se);
++	}
++
++	if (se->has_opp) {
++		ret = dev_pm_opp_set_rate(dev, 0);
++		if (ret)
++			dev_warn(dev, "Failed to drop OPP on exit: %d\n", ret);
++	}
++
++	pm_runtime_set_suspended(dev);
++}
++EXPORT_SYMBOL_GPL(geni_se_pm_stop);
++
+ /**
+  * geni_se_set_perf_level() - Set performance level for GENI SE.
+  * @se: Pointer to the struct geni_se instance.
+diff --git a/drivers/spi/spi-geni-qcom.c b/drivers/spi/spi-geni-qcom.c
+index b9beb3fb3ac00669d43f2ffc3152a97da38dc3f8..dbe3daa0551611fe09761c291b2ac5e604a52708 100644
+--- a/drivers/spi/spi-geni-qcom.c
++++ b/drivers/spi/spi-geni-qcom.c
+@@ -114,6 +114,10 @@ struct spi_geni_master {
+ 	int irq;
+ 	bool cs_flag;
+ 	bool abort_failed;
++	struct gpi_dma_buf *gpi_tx;
++	struct gpi_dma_buf *gpi_rx;
++	bool gpi_prepared;
++	int gpi_error;
+ 	bool split_tx;
+ 	struct dma_chan *tx;
+ 	struct dma_chan *rx;
+@@ -248,12 +252,28 @@ static void handle_se_timeout(struct spi_controller *spi)
+ 	}
+ }
+ 
++static void spi_geni_finish_gpi(struct spi_geni_master *mas, bool copy)
++{
++	gpi_dma_put(mas->gpi_tx, NULL);
++	gpi_dma_put(mas->gpi_rx, copy ? mas->cur_xfer->rx_buf : NULL);
++	mas->gpi_tx = NULL;
++	mas->gpi_rx = NULL;
++	mas->cur_xfer = NULL;
++	WRITE_ONCE(mas->gpi_prepared, false);
++}
++
+ static void handle_gpi_timeout(struct spi_controller *spi)
+ {
+ 	struct spi_geni_master *mas = spi_controller_get_devdata(spi);
+ 
+-	dmaengine_terminate_sync(mas->tx);
+-	dmaengine_terminate_sync(mas->rx);
++	/* Non-UART GPI stops both directions and drains both callbacks. */
++	if (mas->gpi_error ||
++	    (!READ_ONCE(mas->gpi_prepared) && spi->cur_msg->status != -ETIMEDOUT))
++		return;
++	mas->gpi_error = dmaengine_terminate_sync(mas->tx);
++	if (mas->gpi_error)
++		dev_err(mas->dev, "GPI stop failed: %d\n", mas->gpi_error);
++	spi_geni_finish_gpi(mas, false);
+ }
+ 
+ static void spi_geni_handle_err(struct spi_controller *spi, struct spi_message *msg)
+@@ -411,6 +431,9 @@ spi_gsi_callback_result(void *cb, const struct dmaengine_result *result)
+ 	struct spi_controller *spi = cb;
+ 	struct spi_geni_master *mas = spi_controller_get_devdata(spi);
+ 
++	if (READ_ONCE(spi->cur_msg->status) != -EINPROGRESS)
++		return;
++
+ 	if (result->result != DMA_TRANS_NOERROR) {
+ 		spi->cur_msg->status = -EIO;
+ 		dev_err(&spi->dev, "DMA txn failed: %d\n", result->result);
+@@ -420,9 +443,8 @@ spi_gsi_callback_result(void *cb, const struct dmaengine_result *result)
+ 	}
+ 
+ 	if (!result->residue) {
+-		/* The core only accounts xfer->len while status is -EINPROGRESS. */
+-		if (!mas->split_tx)
+-			spi->cur_msg->status = 0;
++		/* The core accounts xfer->len while status is -EINPROGRESS. */
++		spi_geni_finish_gpi(mas, true);
+ 		dev_dbg(&spi->dev, "DMA txn completed\n");
+ 	} else {
+ 		spi->cur_msg->status = -EIO;
+@@ -440,9 +462,17 @@ static int setup_gsi_xfer(struct spi_transfer *xfer, struct spi_geni_master *mas
+ 	struct dma_slave_config config = {};
+ 	struct gpi_spi_config peripheral = {};
+ 	struct gpi_spi_split_config split = {};
+-	struct dma_async_tx_descriptor *tx_desc, *rx_desc;
++	struct dma_async_tx_descriptor *tx_desc, *rx_desc = NULL;
++	struct gpi_dma_buf *buf;
++	dma_cookie_t cookie;
+ 	int ret;
+ 
++	if (mas->gpi_error)
++		return mas->gpi_error;
++	/* SPI_CONTROLLER_MUST_TX supplies the dummy TX data for reads. */
++	if (!xfer->tx_buf)
++		return -EINVAL;
++
+ 	config.peripheral_config = &peripheral;
+ 	config.peripheral_size = sizeof(peripheral);
+ 	peripheral.set_config = true;
+@@ -453,16 +483,13 @@ static int setup_gsi_xfer(struct spi_transfer *xfer, struct spi_geni_master *mas
+ 		mas->cur_speed_hz = xfer->speed_hz;
+ 	}
+ 
+-	if (xfer->tx_buf && xfer->rx_buf) {
++	if (xfer->rx_buf) {
+ 		peripheral.cmd = SPI_DUPLEX;
+ 		if (mas->split_tx)
+ 			peripheral.rx_len = xfer->len / spi_bpw_to_bytes(xfer->bits_per_word);
+-	} else if (xfer->tx_buf) {
++	} else {
+ 		peripheral.cmd = SPI_TX;
+ 		peripheral.rx_len = 0;
+-	} else if (xfer->rx_buf) {
+-		peripheral.cmd = SPI_RX;
+-		peripheral.rx_len = xfer->len / spi_bpw_to_bytes(xfer->bits_per_word);
+ 	}
+ 
+ 	peripheral.loopback_en = !!(spi_slv->mode & SPI_LOOP);
+@@ -491,17 +518,10 @@ static int setup_gsi_xfer(struct spi_transfer *xfer, struct spi_geni_master *mas
+ 
+ 	/* One transfer and one GO. Only the TX data TREs are fragmented. */
+ 	if (mas->split_tx && (peripheral.cmd & SPI_TX) && (xfer->len & 15)) {
+-		if (xfer->tx_sg.nents != 1 || !spi->cur_tx_dma_dev ||
+-		    sg_dma_len(xfer->tx_sg.sgl) != xfer->len)
+-			return -EINVAL;
+-		if (xfer->len >= 16 && !IS_ALIGNED(sg_dma_address(xfer->tx_sg.sgl), 16))
+-			return -EINVAL;
+ 		split.base = peripheral;
+ 		split.count = xfer->len & 15;
+-		dma_sync_sgtable_for_cpu(spi->cur_tx_dma_dev, &xfer->tx_sg, DMA_TO_DEVICE);
+ 		memcpy(split.tail, (const u8 *)xfer->tx_buf + xfer->len - split.count,
+ 		       split.count);
+-		dma_sync_sgtable_for_device(spi->cur_tx_dma_dev, &xfer->tx_sg, DMA_TO_DEVICE);
+ 		config.peripheral_config = &split;
+ 		config.peripheral_size = sizeof(split);
+ 	}
+@@ -509,43 +529,63 @@ static int setup_gsi_xfer(struct spi_transfer *xfer, struct spi_geni_master *mas
+ 	if (ret)
+ 		return ret;
+ 
++	buf = gpi_dma_map(mas->dev->parent, xfer->tx_buf, xfer->len);
++	if (IS_ERR(buf))
++		return PTR_ERR(buf);
++	mas->cur_xfer = xfer;
++	mas->gpi_tx = buf;
++	if (mas->split_tx && xfer->len >= 16 && !IS_ALIGNED(buf->addr, 16)) {
++		ret = -EINVAL;
++		goto out;
++	}
++
+ 	if (peripheral.cmd & SPI_RX) {
+ 		config.peripheral_config = &peripheral;
+ 		config.peripheral_size = sizeof(peripheral);
+ 		ret = dmaengine_slave_config(mas->rx, &config);
+ 		if (ret)
+-			return ret;
+-		rx_desc = dmaengine_prep_slave_sg(mas->rx, xfer->rx_sg.sgl, xfer->rx_sg.nents,
+-						  DMA_DEV_TO_MEM, flags);
++			goto out;
++		buf = gpi_dma_map(mas->dev->parent, NULL, xfer->len);
++		if (IS_ERR(buf)) {
++			ret = PTR_ERR(buf);
++			goto out;
++		}
++		mas->gpi_rx = buf;
++		rx_desc = gpi_dma_prep(mas->rx, buf, flags);
+ 		if (!rx_desc) {
+-			dev_err(mas->dev, "Err setting up rx desc\n");
+-			return -EIO;
++			ret = -EIO;
++			goto out;
+ 		}
++		mas->gpi_prepared = true;
+ 	}
+ 
+-	/*
+-	 * Prepare the TX always, even for RX or tx_buf being null, we would
+-	 * need TX to be prepared per GSI spec
+-	 */
+-	tx_desc = dmaengine_prep_slave_sg(mas->tx, xfer->tx_sg.sgl, xfer->tx_sg.nents,
+-					  DMA_MEM_TO_DEV, flags);
++	tx_desc = gpi_dma_prep(mas->tx, mas->gpi_tx, flags);
+ 	if (!tx_desc) {
+-		dev_err(mas->dev, "Err setting up tx desc\n");
+-		return -EIO;
++		ret = -EIO;
++		goto out;
+ 	}
+-
++	mas->gpi_prepared = true;
+ 	tx_desc->callback_result = spi_gsi_callback_result;
+ 	tx_desc->callback_param = spi;
+ 
+-	if (peripheral.cmd & SPI_RX)
+-		dmaengine_submit(rx_desc);
+-	dmaengine_submit(tx_desc);
+-
+-	if (peripheral.cmd & SPI_RX)
++	if (rx_desc) {
++		cookie = dmaengine_submit(rx_desc);
++		if (dma_submit_error(cookie))
++			return cookie;
++	}
++	cookie = dmaengine_submit(tx_desc);
++	if (dma_submit_error(cookie))
++		return cookie;
++	if (rx_desc)
+ 		dma_async_issue_pending(mas->rx);
+-
+ 	dma_async_issue_pending(mas->tx);
+ 	return 1;
++
++out:
++	/* Prepared descriptors are drained by handle_err(). */
++	if (!mas->gpi_prepared)
++		spi_geni_finish_gpi(mas, false);
++	return ret;
+ }
+ 
+ static u32 get_xfer_len_in_words(struct spi_transfer *xfer,
+@@ -560,8 +600,9 @@ static bool geni_can_dma(struct spi_controller *ctlr,
+ 	struct spi_geni_master *mas = spi_controller_get_devdata(slv->controller);
+ 	u32 len, fifo_size;
+ 
++	/* The GPI descriptors own private mappings through stop completion. */
+ 	if (mas->cur_xfer_mode == GENI_GPI_DMA)
+-		return true;
++		return false;
+ 
+ 	/* Set SE DMA mode for SPI target. */
+ 	if (ctlr->target)
+@@ -1123,11 +1164,9 @@ static int spi_geni_panic_notifier(struct notifier_block *nb,
+ 	if (!pm_runtime_active(mas->dev))
+ 		return NOTIFY_OK;
+ 
+-	if (mas->cur_xfer_mode == GENI_GPI_DMA) {
+-		dmaengine_terminate_async(mas->tx);
+-		dmaengine_terminate_async(mas->rx);
++	/* GPI termination takes a mutex and waits for control IRQs. */
++	if (mas->cur_xfer_mode == GENI_GPI_DMA)
+ 		return NOTIFY_OK;
+-	}
+ 
+ 	if (!(readl_relaxed(se->base + SE_GENI_STATUS) & M_GENI_CMD_ACTIVE))
+ 		return NOTIFY_OK;
+@@ -1168,6 +1207,15 @@ static void spi_geni_unregister_notifiers(void *data)
+ 	atomic_notifier_chain_unregister(&panic_notifier_list, &mas->panic_nb);
+ }
+ 
++static void spi_geni_stop(void *data)
++{
++	struct spi_geni_master *mas = data;
++
++	spi_geni_release_dma_chan(mas);
++	geni_se_pm_stop(&mas->se, mas->irq_ready ? mas->irq : -1, dev_get_drvdata(mas->dev));
++	mas->irq_ready = false;
++}
++
+ static int spi_geni_probe(struct platform_device *pdev)
+ {
+ 	int ret, irq;
+@@ -1245,13 +1293,11 @@ static int spi_geni_probe(struct platform_device *pdev)
+ 
+ 	pm_runtime_use_autosuspend(&pdev->dev);
+ 	pm_runtime_set_autosuspend_delay(&pdev->dev, 250);
+-	ret = devm_pm_runtime_enable(dev);
+-	if (ret)
+-		return ret;
++	pm_runtime_enable(dev);
+ 
+ 	ret = spi_geni_init(mas);
+ 	if (ret)
+-		return ret;
++		goto err_stop;
+ 
+ 	/*
+ 	 * TX is required per GSI spec, see setup_gsi_xfer().
+@@ -1261,14 +1307,17 @@ static int spi_geni_probe(struct platform_device *pdev)
+ 
+ 	pm_runtime_get_noresume(dev);
+ 	pm_runtime_barrier(dev);
+-	ret = devm_request_irq(dev, mas->irq, geni_spi_isr, IRQF_NO_AUTOEN,
+-			       dev_name(dev), spi);
++	ret = request_irq(mas->irq, geni_spi_isr, IRQF_NO_AUTOEN, dev_name(dev), spi);
+ 	if (!ret) {
+ 		mas->irq_ready = true;
+ 		if (pm_runtime_active(dev))
+ 			enable_irq(mas->irq);
+ 	}
+ 	pm_runtime_put_autosuspend(dev);
++	if (ret)
++		goto err_stop;
++
++	ret = devm_add_action_or_reset(dev, spi_geni_stop, mas);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -1282,6 +1331,10 @@ static int spi_geni_probe(struct platform_device *pdev)
+ 		return ret;
+ 
+ 	return devm_spi_register_controller(dev, spi);
++
++err_stop:
++	spi_geni_stop(mas);
++	return ret;
+ }
+ 
+ static int spi_geni_runtime_suspend(struct device *dev)
+diff --git a/drivers/tty/serdev/serdev-ttyport.c b/drivers/tty/serdev/serdev-ttyport.c
+index b6638f9f40d2d0419b552361b73a1dd03c90e6e5..1db8190ecc989cc13b1860ff1e293fb929a0833f 100644
+--- a/drivers/tty/serdev/serdev-ttyport.c
++++ b/drivers/tty/serdev/serdev-ttyport.c
+@@ -162,14 +162,23 @@ static unsigned int ttyport_set_baudrate(struct serdev_controller *ctrl, unsigne
+ {
+ 	struct serport *serport = serdev_controller_get_drvdata(ctrl);
+ 	struct tty_struct *tty = serport->tty;
+-	struct ktermios ktermios = tty->termios;
++	struct ktermios ktermios;
++
++	down_read(&tty->termios_rwsem);
++	ktermios = tty->termios;
++	up_read(&tty->termios_rwsem);
+ 
+ 	ktermios.c_cflag &= ~CBAUD;
+ 	tty_termios_encode_baud_rate(&ktermios, speed, speed);
+ 
+ 	/* tty_set_termios() return not checked as it is always 0 */
+ 	tty_set_termios(tty, &ktermios);
+-	return ktermios.c_ospeed;
++	/* The driver can reject or adjust the request in tty->termios. */
++	down_read(&tty->termios_rwsem);
++	speed = tty_get_baud_rate(tty);
++	up_read(&tty->termios_rwsem);
++
++	return speed;
+ }
+ 
+ static void ttyport_set_flow_control(struct serdev_controller *ctrl, bool enable)
+diff --git a/drivers/tty/serial/qcom_geni_serial.c b/drivers/tty/serial/qcom_geni_serial.c
+index 656e283d82407a53b1c1c5d5e11f7c39e03c2cbc..5dd5758605997a9f8e3d34c0b9504903f9effeda 100644
+--- a/drivers/tty/serial/qcom_geni_serial.c
++++ b/drivers/tty/serial/qcom_geni_serial.c
+@@ -148,12 +148,18 @@ struct qcom_geni_serial_port {
+ 	bool setup;
+ 	unsigned long poll_timeout_us;
+ 	unsigned long clk_rate;
++	void *tx_buf;
+ 	void *rx_buf;
+ 	u32 loopback;
+ 	bool brk;
+ 
+ 	unsigned int tx_remaining;
+ 	unsigned int tx_queued;
++	bool baud_unconfirmed;
++	bool tx_dma_mapped;
++	bool rx_dma_mapped;
++	bool rx_stopping;
++	bool tx_restart;
+ 	bool tx_dma_stale;
+ 	int wakeup_irq;
+ 	bool rx_tx_swap;
+@@ -840,29 +846,59 @@ static void qcom_geni_serial_flush_buffer_dma(struct uart_port *uport)
+ 	struct qcom_geni_serial_port *port = to_dev_port(uport);
+ 
+ 	qcom_geni_serial_stop_tx_dma(uport);
+-	port->tx_remaining = 0;
+ 	port->tx_queued = 0;
+ }
+ 
++static void qcom_geni_serial_unmap_tx(struct qcom_geni_serial_port *port)
++{
++	geni_se_tx_dma_unprep(&port->se, port->tx_dma_addr, port->tx_remaining);
++	port->tx_dma_mapped = false;
++	port->tx_dma_addr = 0;
++	port->tx_remaining = 0;
++	port->tx_dma_stale = false;
++}
++
++/* Called under the port lock or with IRQ delivery disabled and clocks on. */
++static void qcom_geni_serial_reap_dma(struct qcom_geni_serial_port *port, u32 mask)
++{
++	void __iomem *base = port->uport.membase;
++
++	if ((mask & DMA_TX_ACTIVE) && port->tx_dma_stale &&
++	    !(readl(base + SE_DMA_DEBUG_REG0) & DMA_TX_ACTIVE)) {
++		writel(TX_RESET_DONE | TX_DMA_DONE, base + SE_DMA_TX_IRQ_CLR);
++		qcom_geni_serial_unmap_tx(port);
++	}
++	if ((mask & DMA_RX_ACTIVE) && port->rx_stopping &&
++	    !(readl(base + SE_DMA_DEBUG_REG0) & DMA_RX_ACTIVE)) {
++		writel(RX_RESET_DONE | RX_EOT | RX_DMA_DONE, base + SE_DMA_RX_IRQ_CLR);
++		port->rx_stopping = false;
++	}
++}
++
+ static void qcom_geni_serial_stop_tx_dma(struct uart_port *uport)
+ {
+ 	struct qcom_geni_serial_port *port = to_dev_port(uport);
+ 
++	port->tx_restart = false;
++	if (port->tx_dma_stale) {
++		qcom_geni_serial_reap_dma(port, DMA_TX_ACTIVE);
++		return;
++	}
+ 	if (qcom_geni_serial_main_active(uport))
+ 		__qcom_geni_serial_cancel_tx_cmd(uport);
+ 
+-	if (port->tx_dma_addr) {
+-		writel(1, uport->membase + SE_DMA_TX_FSM_RST);
+-		if (!qcom_geni_serial_poll_bit(uport, SE_DMA_TX_IRQ_STAT,
+-					       TX_RESET_DONE, true))
+-			dev_err_ratelimited(uport->dev, "TX DMA reset failed");
+-		writel(TX_RESET_DONE | TX_DMA_DONE,
+-		       uport->membase + SE_DMA_TX_IRQ_CLR);
++	if (!port->tx_dma_mapped)
++		return;
+ 
+-		geni_se_tx_dma_unprep(&port->se, port->tx_dma_addr,
+-				      port->tx_remaining);
+-		port->tx_dma_addr = 0;
++	writel(1, uport->membase + SE_DMA_TX_FSM_RST);
++	if (!qcom_geni_serial_poll_bit(uport, SE_DMA_TX_IRQ_STAT, TX_RESET_DONE, true) &&
++	    (readl(uport->membase + SE_DMA_DEBUG_REG0) & DMA_TX_ACTIVE)) {
++		dev_err_ratelimited(uport->dev, "TX DMA still active after reset\n");
++		port->tx_dma_stale = true;
++		return;
+ 	}
++	writel(TX_RESET_DONE | TX_DMA_DONE, uport->membase + SE_DMA_TX_IRQ_CLR);
++	qcom_geni_serial_unmap_tx(port);
+ }
+ 
+ static void qcom_geni_serial_start_tx_dma(struct uart_port *uport)
+@@ -873,9 +909,17 @@ static void qcom_geni_serial_start_tx_dma(struct uart_port *uport)
+ 	u8 *tail;
+ 	int ret;
+ 
+-	if (port->tx_dma_addr)
++	if (port->tx_dma_stale) {
++		qcom_geni_serial_reap_dma(port, DMA_TX_ACTIVE);
++		if (port->tx_dma_stale) {
++			port->tx_restart = true;
++			return;
++		}
++	}
++	if (port->tx_dma_mapped)
+ 		return;
+ 
++	port->tx_restart = false;
+ 	if (kfifo_is_empty(&tport->xmit_fifo))
+ 		return;
+ 
+@@ -886,9 +930,11 @@ static void qcom_geni_serial_start_tx_dma(struct uart_port *uport)
+ 
+ 	qcom_geni_set_rs485_mode(uport, SER_RS485_RTS_ON_SEND);
+ 
++	/* The tty may reuse or free its FIFO immediately after stop_tx(). */
++	memcpy(port->tx_buf, tail, xmit_size);
+ 	qcom_geni_serial_setup_tx(uport, xmit_size);
+ 
+-	ret = geni_se_tx_dma_prep(&port->se, tail, xmit_size,
++	ret = geni_se_tx_dma_prep(&port->se, port->tx_buf, xmit_size,
+ 				  &port->tx_dma_addr);
+ 	if (ret) {
+ 		dev_err(uport->dev, "unable to start TX SE DMA: %d\n", ret);
+@@ -896,6 +942,7 @@ static void qcom_geni_serial_start_tx_dma(struct uart_port *uport)
+ 		return;
+ 	}
+ 
++	port->tx_dma_mapped = true;
+ 	port->tx_remaining = xmit_size;
+ 	port->tx_dma_stale = false;
+ }
+@@ -982,7 +1029,8 @@ static void qcom_geni_serial_cancel_tx_cmd(struct uart_port *uport)
+ 
+ 	__qcom_geni_serial_cancel_tx_cmd(uport);
+ 
+-	port->tx_remaining = 0;
++	if (!port->tx_dma_mapped)
++		port->tx_remaining = 0;
+ 	port->tx_queued = 0;
+ }
+ 
+@@ -1034,43 +1082,47 @@ static void qcom_geni_serial_start_rx_fifo(struct uart_port *uport)
+ static void qcom_geni_serial_stop_rx_dma(struct uart_port *uport)
+ {
+ 	struct qcom_geni_serial_port *port = to_dev_port(uport);
+-	bool done;
+ 
+-	if (!qcom_geni_serial_secondary_active(uport))
++	if (port->rx_stopping) {
++		qcom_geni_serial_reap_dma(port, DMA_RX_ACTIVE);
+ 		return;
++	}
+ 
+-	geni_se_cancel_s_cmd(&port->se);
+-	done = qcom_geni_serial_poll_bit(uport, SE_DMA_RX_IRQ_STAT,
+-			RX_EOT, true);
+-	if (done) {
+-		writel(RX_EOT | RX_DMA_DONE,
+-				uport->membase + SE_DMA_RX_IRQ_CLR);
+-	} else {
++	if (qcom_geni_serial_secondary_active(uport)) {
++		geni_se_cancel_s_cmd(&port->se);
++		if (qcom_geni_serial_poll_bit(uport, SE_DMA_RX_IRQ_STAT, RX_EOT, true)) {
++			writel(RX_EOT | RX_DMA_DONE, uport->membase + SE_DMA_RX_IRQ_CLR);
++			return;
++		}
+ 		qcom_geni_serial_abort_rx(uport);
+-
+-		writel(1, uport->membase + SE_DMA_RX_FSM_RST);
+-		qcom_geni_serial_poll_bit(uport, SE_DMA_RX_IRQ_STAT,
+-				RX_RESET_DONE, true);
+-		writel(RX_RESET_DONE | RX_DMA_DONE,
+-				uport->membase + SE_DMA_RX_IRQ_CLR);
++	} else if (!port->setup || !(readl(uport->membase + SE_DMA_DEBUG_REG0) & DMA_RX_ACTIVE)) {
++		/* A baud switch arms DMA before issuing the secondary command. */
++		return;
+ 	}
+ 
++	writel(1, uport->membase + SE_DMA_RX_FSM_RST);
++	if (!qcom_geni_serial_poll_bit(uport, SE_DMA_RX_IRQ_STAT, RX_RESET_DONE, true) &&
++	    (readl(uport->membase + SE_DMA_DEBUG_REG0) & DMA_RX_ACTIVE)) {
++		dev_err_ratelimited(uport->dev, "RX DMA still active after reset\n");
++		port->rx_stopping = true;
++		return;
++	}
++	writel(RX_RESET_DONE | RX_DMA_DONE, uport->membase + SE_DMA_RX_IRQ_CLR);
+ }
+ 
+ static void qcom_geni_serial_start_rx_dma(struct uart_port *uport)
+ {
+ 	struct qcom_geni_serial_port *port = to_dev_port(uport);
+ 
+-	if (qcom_geni_serial_secondary_active(uport))
+-		qcom_geni_serial_stop_rx_dma(uport);
+-
+-	geni_se_setup_s_cmd(&port->se, UART_START_READ, UART_PARAM_RFR_OPEN);
+-
+-	if (!port->rx_dma_addr) {
++	qcom_geni_serial_stop_rx_dma(uport);
++	if (port->rx_stopping)
++		return;
++	if (!port->rx_dma_mapped) {
+ 		dev_err(uport->dev, "RX DMA buffer not mapped\n");
+ 		return;
+ 	}
+ 
++	geni_se_setup_s_cmd(&port->se, UART_START_READ, UART_PARAM_RFR_OPEN);
+ 	dma_sync_single_for_device(uport->dev->parent, port->rx_dma_addr,
+ 				   DMA_RX_BUF_SIZE, DMA_FROM_DEVICE);
+ 	geni_se_rx_init_dma(&port->se, port->rx_dma_addr, DMA_RX_BUF_SIZE);
+@@ -1084,7 +1136,7 @@ static void qcom_geni_serial_handle_rx_dma(struct uart_port *uport, bool drop)
+ 	if (!qcom_geni_serial_secondary_active(uport))
+ 		return;
+ 
+-	if (!port->rx_dma_addr)
++	if (!port->rx_dma_mapped || port->rx_stopping)
+ 		return;
+ 
+ 	dma_sync_single_for_cpu(uport->dev->parent, port->rx_dma_addr,
+@@ -1215,6 +1267,9 @@ static void qcom_geni_serial_handle_tx_dma(struct uart_port *uport)
+ 	unsigned int fifo_len = kfifo_len(&tport->xmit_fifo);
+ 	bool tx_dma_stale = port->tx_dma_stale;
+ 
++	if (!port->tx_dma_mapped)
++		return;
++
+ 	/*
+ 	 * Only advance the kfifo if it still contains the bytes that were
+ 	 * transferred. uart_flush_buffer() may have run before this IRQ
+@@ -1227,10 +1282,13 @@ static void qcom_geni_serial_handle_tx_dma(struct uart_port *uport)
+ 	if (!tx_dma_stale && fifo_len >= port->tx_remaining)
+ 		uart_xmit_advance(uport, port->tx_remaining);
+ 
+-	geni_se_tx_dma_unprep(&port->se, port->tx_dma_addr, port->tx_remaining);
+-	port->tx_dma_addr = 0;
+-	port->tx_remaining = 0;
+-	port->tx_dma_stale = false;
++	if (tx_dma_stale) {
++		qcom_geni_serial_reap_dma(port, DMA_TX_ACTIVE);
++		if (port->tx_dma_stale || !port->tx_restart)
++			return;
++	} else {
++		qcom_geni_serial_unmap_tx(port);
++	}
+ 
+ 	if (!kfifo_is_empty(&tport->xmit_fifo))
+ 		qcom_geni_serial_start_tx_dma(uport);
+@@ -1302,7 +1360,8 @@ static irqreturn_t qcom_geni_serial_isr(int isr, void *dev)
+ 		goto handle_rx;
+ 
+ 	if (dma) {
+-		if (dma_tx_status & TX_DMA_DONE) {
++		if ((dma_tx_status & TX_DMA_DONE) ||
++		    (port->tx_dma_stale && (dma_tx_status & TX_RESET_DONE))) {
+ 			qcom_geni_serial_handle_tx_dma(uport);
+ 			qcom_geni_set_rs485_mode(uport, SER_RS485_RTS_AFTER_SEND);
+ 		}
+@@ -1379,7 +1438,7 @@ static void qcom_geni_serial_flush_buffer_fifo(struct uart_port *uport)
+ {
+ 	struct qcom_geni_serial_port *port = to_dev_port(uport);
+ 
+-	if (port->tx_dma_addr)
++	if (port->tx_dma_mapped)
+ 		port->tx_dma_stale = true;
+ 	qcom_geni_serial_cancel_tx_cmd(uport);
+ }
+@@ -1405,6 +1464,8 @@ static int qcom_geni_serial_port_setup(struct uart_port *uport)
+ 	}
+ 
+ 	qcom_geni_serial_stop_rx(uport);
++	if (port->rx_stopping)
++		return -EBUSY;
+ 
+ 	ret = setup_fifos(port);
+ 	if (ret)
+@@ -1452,6 +1513,12 @@ static int qcom_geni_serial_startup(struct uart_port *uport)
+ 		return ret;
+ 	}
+ 
++	qcom_geni_serial_reap_dma(port, DMA_TX_ACTIVE | DMA_RX_ACTIVE);
++	if (port->tx_dma_stale || port->rx_stopping) {
++		pm_runtime_put_sync(uport->dev);
++		return -EBUSY;
++	}
++
+ 	port->ylp_rx_paused = false;
+ 	port->ylp_rx_switched = false;
+ 	port->ylp_rx_trace = 0;
+@@ -1474,6 +1541,10 @@ static int qcom_geni_serial_startup(struct uart_port *uport)
+ 	uart_port_lock_irq(uport);
+ 	qcom_geni_serial_start_rx(uport);
+ 	uart_port_unlock_irq(uport);
++	if (port->rx_stopping) {
++		pm_runtime_put_sync(uport->dev);
++		return -EBUSY;
++	}
+ 
+ 	enable_irq(uport->irq);
+ 	WRITE_ONCE(port->tx_kick_enabled, true);
+@@ -1485,12 +1556,13 @@ static int geni_serial_set_rate(struct geni_se *se, unsigned long baud)
+ {
+ 	struct qcom_geni_serial_port *port = dev_get_drvdata(se->dev);
+ 	struct uart_port *uport = &port->uport;
+-	unsigned long clk_rate;
++	unsigned long clk_rate, old_rate;
+ 	unsigned int avg_bw_core, clk_idx;
++	u32 old_core, old_cfg;
+ 	unsigned int clk_div;
+ 	u32 ver, sampling_rate;
+ 	u32 ser_clk_cfg;
+-	int ret;
++	int ret, back;
+ 
+ 	sampling_rate = UART_OVERSAMPLING;
+ 	/* Sampling rate is halved for IP versions >= 2.5 */
+@@ -1515,27 +1587,38 @@ static int geni_serial_set_rate(struct geni_se *se, unsigned long baud)
+ 	trace_geni_serial_clk_cfg(uport->dev, baud * sampling_rate, clk_rate,
+ 				  clk_div, clk_idx);
+ 
++	old_rate = clk_get_rate(se->clk);
+ 	ret = dev_pm_opp_set_rate(uport->dev, clk_rate);
++	if (ret)
++		goto restore_rate;
+ 	if (geni_ylp_uart18(uport) &&
+-	    (ret || clk_get_rate(se->clk) != clk_rate ||
++	    (clk_get_rate(se->clk) != clk_rate ||
+ 	     (baud == 8000000 && clk_rate != baud * sampling_rate * clk_div))) {
+-		dev_err(uport->dev, "Brahma clock failed baud=%lu src=%lu actual=%lu rc=%d\n",
+-			baud, clk_rate, clk_get_rate(se->clk), ret);
+-		return ret ?: -ERANGE;
++		ret = -ERANGE;
++		goto restore_rate;
+ 	}
+-	uport->uartclk = clk_rate;
+-	port->clk_rate = clk_rate;
+-	ser_clk_cfg = SER_CLK_EN;
+-	ser_clk_cfg |= clk_div << CLK_DIV_SHFT;
+ 
+-	/*
+-	 * Bump up BW vote on CPU and CORE path as driver supports FIFO mode
+-	 * only.
+-	 */
++	old_core = se->icc_paths[GENI_TO_CORE].avg_bw;
++	old_cfg = se->icc_paths[CPU_TO_GENI].avg_bw;
+ 	avg_bw_core = (baud > 115200) ? CORE_2X_50_MHZ : CORE_2X_19_2_MHZ;
+-	port->se.icc_paths[GENI_TO_CORE].avg_bw = Bps_to_icc(avg_bw_core);
+-	port->se.icc_paths[CPU_TO_GENI].avg_bw = Bps_to_icc(baud);
+-	geni_icc_set_bw(&port->se);
++	se->icc_paths[GENI_TO_CORE].avg_bw = Bps_to_icc(avg_bw_core);
++	se->icc_paths[CPU_TO_GENI].avg_bw = Bps_to_icc(baud);
++	ret = geni_icc_set_bw(se);
++	if (ret) {
++		se->icc_paths[GENI_TO_CORE].avg_bw = old_core;
++		se->icc_paths[CPU_TO_GENI].avg_bw = old_cfg;
++		back = geni_icc_set_bw(se);
++		if (back) {
++			port->baud_unconfirmed = true;
++			dev_err(se->dev, "Bandwidth restore failed: %d\n", back);
++		}
++		goto restore_rate;
++	}
++
++	port->baud_unconfirmed = false;
++	uport->uartclk = clk_rate;
++	port->clk_rate = clk_rate;
++	ser_clk_cfg = SER_CLK_EN | (clk_div << CLK_DIV_SHFT);
+ 
+ 	writel(ser_clk_cfg, uport->membase + GENI_SER_M_CLK_CFG);
+ 	writel(ser_clk_cfg, uport->membase + GENI_SER_S_CLK_CFG);
+@@ -1553,6 +1636,17 @@ static int geni_serial_set_rate(struct geni_se *se, unsigned long baud)
+ 	/* Configure clock selection register with the selected clock index */
+ 	writel(clk_idx & CLK_SEL_MSK, uport->membase + SE_GENI_CLK_SEL);
+ 	return 0;
++
++restore_rate:
++	if (clk_get_rate(se->clk) != old_rate) {
++		back = dev_pm_opp_set_rate(se->dev, old_rate);
++		if (back || clk_get_rate(se->clk) != old_rate) {
++			port->baud_unconfirmed = true;
++			dev_err(se->dev, "Clock restore failed: %d\n", back ?: -ERANGE);
++		}
++	}
++	dev_err(se->dev, "Failed to set baud %lu: %d\n", baud, ret);
++	return ret;
+ }
+ 
+ /* UART18 only. Stock stops its secondary sequencer before changing
+@@ -1586,7 +1680,7 @@ static bool ylp_tx_drained(struct uart_port *uport, u32 status)
+ 		 !!(cfg & UART_CTS_MASK), !(readl(base + SE_GENI_IOS) & IO2_DATA_IN),
+ 		 readl(base + GENI_SER_M_CLK_CFG), readl(base + GENI_SER_S_CLK_CFG));
+ 
+-	return port->ylp_tx_watch && sent == 7 && !port->tx_dma_addr && !port->tx_remaining &&
++	return port->ylp_tx_watch && sent == 7 && !port->tx_dma_mapped && !port->tx_remaining &&
+ 	       (port->ylp_tx_dma_irq & TX_DMA_DONE) && !(port->ylp_tx_dma_irq & TX_SBE) &&
+ 	       !fifo && !(status & M_GENI_CMD_ACTIVE) && !(dma & DMA_TX_ACTIVE) &&
+ 	       !(irq & errors) && !(cfg & UART_CTS_MASK);
+@@ -1605,7 +1699,7 @@ static int ylp_rx_pause(struct uart_port *uport)
+ 	irq = readl(base + SE_DMA_RX_IRQ_STAT);
+ 	if (!ylp_tx_drained(uport, status) || port->ylp_rx_paused ||
+ 	    !ylp_rx_ready(readl(base + SE_GENI_DMA_MODE_EN), status, rfr, irq,
+-			  !!port->rx_dma_addr)) {
++			  port->rx_dma_mapped)) {
+ 		dev_err(uport->dev, "Brahma RX busy status=%#x RFR=%#x dma=%#x\n",
+ 			status, rfr, irq);
+ 		return -EBUSY;
+@@ -1706,8 +1800,10 @@ static void qcom_geni_serial_set_termios(struct uart_port *uport,
+ 	if (!ret && !same_rate)
+ 		ret = port->dev_data->set_rate(&port->se, baud);
+ 	if (ret) {
+-		if (geni_ylp_uart18(uport) && old)
++		if (old)
+ 			tty_termios_copy_hw(termios, old);
++		if (!old || port->baud_unconfirmed)
++			tty_termios_encode_baud_rate(termios, 0, 0);
+ 		return;
+ 	}
+ 
+@@ -1801,7 +1897,9 @@ static void qcom_geni_serial_set_termios(struct uart_port *uport,
+ 		ret = ylp_rx_resume(uport);
+ 		if (ret) {
+ 			dev_err(uport->dev, "Brahma RX rearm failed rc=%d\n", ret);
+-			tty_termios_copy_hw(termios, old);
++			/* The clock changed but RX did not resume. */
++			port->baud_unconfirmed = true;
++			tty_termios_encode_baud_rate(termios, 0, 0);
+ 			return;
+ 		}
+ 	}
+@@ -2092,6 +2190,26 @@ static int qcom_geni_serial_panic_notifier(struct notifier_block *nb,
+ 	return NOTIFY_OK;
+ }
+ 
++static void qcom_geni_serial_free_dma(struct qcom_geni_serial_port *port)
++{
++	if (port->tx_dma_mapped)
++		dev_err(port->se.dev, "Keeping active TX DMA buffer\n");
++	else
++		kfree(port->tx_buf);
++
++	if (port->rx_stopping) {
++		dev_err(port->se.dev, "Keeping active RX DMA buffer\n");
++		return;
++	}
++	if (port->rx_dma_mapped) {
++		dma_unmap_single(port->se.dev->parent, port->rx_dma_addr,
++				 DMA_RX_BUF_SIZE, DMA_FROM_DEVICE);
++		port->rx_dma_mapped = false;
++		port->rx_dma_addr = 0;
++	}
++	kfree(port->rx_buf);
++}
++
+ static int qcom_geni_serial_probe(struct platform_device *pdev)
+ {
+ 	int ret = 0;
+@@ -2152,9 +2270,9 @@ static int qcom_geni_serial_probe(struct platform_device *pdev)
+ 	port->tx_fifo_width = DEF_FIFO_WIDTH_BITS;
+ 
+ 	if (!data->console) {
+-		port->rx_buf = devm_kzalloc(uport->dev,
+-					    DMA_RX_BUF_SIZE, GFP_KERNEL);
+-		if (!port->rx_buf) {
++		port->tx_buf = kmalloc(UART_XMIT_SIZE, GFP_KERNEL);
++		port->rx_buf = kzalloc(DMA_RX_BUF_SIZE, GFP_KERNEL);
++		if (!port->tx_buf || !port->rx_buf) {
+ 			ret = -ENOMEM;
+ 			goto error;
+ 		}
+@@ -2166,6 +2284,7 @@ static int qcom_geni_serial_probe(struct platform_device *pdev)
+ 			dev_err(&pdev->dev, "Failed to map RX DMA buffer: %d\n", ret);
+ 			goto error;
+ 		}
++		port->rx_dma_mapped = true;
+ 	}
+ 
+ 	port->name = devm_kasprintf(uport->dev, GFP_KERNEL,
+@@ -2226,31 +2345,37 @@ static int qcom_geni_serial_probe(struct platform_device *pdev)
+ 		}
+ 	}
+ 
+-	devm_pm_runtime_enable(port->se.dev);
++	ret = devm_pm_runtime_enable(port->se.dev);
++	if (ret)
++		goto err_wake;
+ 
+ 	ret = pm_runtime_resume_and_get(uport->dev);
+ 	if (ret < 0) {
+ 		dev_err(uport->dev, "Failed to resume and get %d\n", ret);
+-		goto error;
++		goto err_wake;
+ 	}
+ 
+ 	ret = uart_add_one_port(drv, uport);
++	if (ret) {
++		pm_runtime_put_sync(uport->dev);
++		goto err_wake;
++	}
+ 	pm_runtime_put(uport->dev);
+-	if (ret)
+-		goto error;
+ 
+ 	port->panic_nb.notifier_call = qcom_geni_serial_panic_notifier;
+ 	atomic_notifier_chain_register(&panic_notifier_list, &port->panic_nb);
+ 
+ 	return 0;
+ 
++err_wake:
++	if (port->wakeup_irq > 0) {
++		dev_pm_clear_wake_irq(&pdev->dev);
++		device_init_wakeup(&pdev->dev, false);
++	}
+ error:
+-	if (!data->console)
++	if (!data->console) {
++		qcom_geni_serial_free_dma(port);
+ 		ida_free(&port_ida, uport->line);
+-	if (port->rx_dma_addr) {
+-		dma_unmap_single(pdev->dev.parent, port->rx_dma_addr,
+-				 DMA_RX_BUF_SIZE, DMA_FROM_DEVICE);
+-		port->rx_dma_addr = 0;
+ 	}
+ 	return ret;
+ }
+@@ -2267,14 +2392,13 @@ static void qcom_geni_serial_remove(struct platform_device *pdev)
+ 	irq_work_sync(&port->tx_kick);
+ 	dev_pm_clear_wake_irq(&pdev->dev);
+ 	device_init_wakeup(&pdev->dev, false);
+-	if (!port->dev_data->console)
+-		ida_free(&port_ida, uport->line);
+ 	uart_remove_one_port(drv, &port->uport);
+-
+-	if (port->rx_dma_addr) {
+-		dma_unmap_single(pdev->dev.parent, port->rx_dma_addr,
+-				 DMA_RX_BUF_SIZE, DMA_FROM_DEVICE);
+-		port->rx_dma_addr = 0;
++	if (!port->dev_data->console) {
++		pm_runtime_barrier(&pdev->dev);
++		if (pm_runtime_active(&pdev->dev))
++			qcom_geni_serial_reap_dma(port, DMA_TX_ACTIVE | DMA_RX_ACTIVE);
++		qcom_geni_serial_free_dma(port);
++		ida_free(&port_ida, uport->line);
+ 	}
+ }
+ 
+@@ -2282,6 +2406,10 @@ static int __maybe_unused qcom_geni_serial_runtime_suspend(struct device *dev)
+ {
+ 	struct qcom_geni_serial_port *port = dev_get_drvdata(dev);
+ 
++	qcom_geni_serial_reap_dma(port, DMA_TX_ACTIVE | DMA_RX_ACTIVE);
++	if (port->tx_dma_stale || port->rx_stopping)
++		return -EBUSY;
++
+ 	return port->dev_data->power_off ?
+ 	       port->dev_data->power_off(&port->se) : 0;
+ }
+diff --git a/include/linux/dma/qcom-gpi-dma.h b/include/linux/dma/qcom-gpi-dma.h
+index 809f0e993cc5833c3fbaf6d9383c67f875b16b72..0e56a18761119aa0f1e9e363627f61e3fb4abaa3 100644
+--- a/include/linux/dma/qcom-gpi-dma.h
++++ b/include/linux/dma/qcom-gpi-dma.h
+@@ -6,6 +6,93 @@
+ #ifndef QCOM_GPI_DMA_H
+ #define QCOM_GPI_DMA_H
+ 
++#include <linux/dmaengine.h>
++#include <linux/dma-mapping.h>
++#include <linux/refcount.h>
++#include <linux/slab.h>
++
++/*
++ * A failed STOP cannot extend a caller's buffer lifetime. Keep a private
++ * mapping with one reference for the client and one per prepared TRE list.
++ */
++struct gpi_dma_buf {
++	struct device *dev;
++	void *data;
++	dma_addr_t addr;
++	size_t len;
++	enum dma_data_direction dir;
++	refcount_t refs;
++};
++
++static inline struct gpi_dma_buf *gpi_dma_map(struct device *dev, const void *tx, size_t len)
++{
++	struct gpi_dma_buf *buf;
++	int ret = -ENOMEM;
++
++	buf = kmalloc_obj(*buf);
++	if (!buf)
++		return ERR_PTR(ret);
++	buf->data = tx ? kmemdup(tx, len, GFP_KERNEL) : kzalloc(len, GFP_KERNEL);
++	if (!buf->data)
++		goto free_buf;
++
++	buf->dir = tx ? DMA_TO_DEVICE : DMA_FROM_DEVICE;
++	buf->addr = dma_map_single(dev, buf->data, len, buf->dir);
++	ret = dma_mapping_error(dev, buf->addr);
++	if (ret) {
++		kfree(buf->data);
++		goto free_buf;
++	}
++	buf->dev = get_device(dev);
++	buf->len = len;
++	refcount_set(&buf->refs, 1);
++	return buf;
++
++free_buf:
++	kfree(buf);
++	return ERR_PTR(ret);
++}
++
++static inline void gpi_dma_put(struct gpi_dma_buf *buf, void *rx)
++{
++	if (!buf)
++		return;
++	if (rx) {
++		dma_sync_single_for_cpu(buf->dev, buf->addr, buf->len, buf->dir);
++		memcpy(rx, buf->data, buf->len);
++	}
++	if (!refcount_dec_and_test(&buf->refs))
++		return;
++	dma_unmap_single(buf->dev, buf->addr, buf->len, buf->dir);
++	put_device(buf->dev);
++	kfree(buf->data);
++	kfree(buf);
++}
++
++static inline struct dma_async_tx_descriptor *
++gpi_dma_prep(struct dma_chan *chan, struct gpi_dma_buf *buf, unsigned long flags)
++{
++	struct dma_async_tx_descriptor *desc;
++	enum dma_transfer_direction dir;
++	struct scatterlist sg;
++	bool immediate;
++
++	dir = buf->dir == DMA_TO_DEVICE ? DMA_MEM_TO_DEV : DMA_DEV_TO_MEM;
++	immediate = dir == DMA_MEM_TO_DEV && buf->len <= 8;
++	sg_init_one(&sg, buf->data, buf->len);
++	sg_dma_address(&sg) = buf->addr;
++	sg_dma_len(&sg) = buf->len;
++
++	/* The GPI SPI builder can inline a short TX from the scatterlist. */
++	if (immediate)
++		dma_sync_single_for_cpu(buf->dev, buf->addr, buf->len, buf->dir);
++	desc = chan->device->device_prep_slave_sg(chan, &sg, 1, dir, flags, buf);
++	if (immediate)
++		dma_sync_single_for_device(buf->dev, buf->addr, buf->len, buf->dir);
++
++	return desc;
++}
++
+ /**
+  * enum spi_transfer_cmd - spi transfer commands
+  * @SPI_TX: SPI peripheral TX command
+diff --git a/include/linux/soc/qcom/geni-se.h b/include/linux/soc/qcom/geni-se.h
+index a7b68a9bdbab754855fd088f8104399f9a1ef62a..caf4fc04488928d8c14f5332d5f6bc84de4a15aa 100644
+--- a/include/linux/soc/qcom/geni-se.h
++++ b/include/linux/soc/qcom/geni-se.h
+@@ -65,6 +65,7 @@ struct geni_icc_path {
+  * @clk_perf_tbl:	Table of clock frequency input to serial engine clock
+  * @icc_paths:		Array of ICC paths for SE
+  * @pd_list:		Power domain list for managing power domains
++ * @clk_users:		Clock votes held by this SE, including nested initialization
+  * @rollback_failed:	Resource state unknown, block clients until reprobe
+  * @has_opp:		Indicates if OPP is supported
+  */
+@@ -78,6 +79,7 @@ struct geni_se {
+ 	unsigned long *clk_perf_tbl;
+ 	struct geni_icc_path icc_paths[3];
+ 	struct dev_pm_domain_list *pd_list;
++	unsigned int clk_users;
+ 	bool has_opp;
+ 	bool rollback_failed;
+ };
+@@ -588,6 +590,7 @@ int geni_icc_disable(struct geni_se *se);
+ 
+ int geni_se_resources_init(struct geni_se *se);
+ 
++void geni_se_pm_stop(struct geni_se *se, int irq, void *data);
+ int geni_se_resources_activate(struct geni_se *se);
+ 
+ int geni_se_resources_deactivate(struct geni_se *se);

@@ -1,0 +1,123 @@
+diff --git a/drivers/pmdomain/qcom/rpmhpd.c b/drivers/pmdomain/qcom/rpmhpd.c
+index d6ca193ca8dc310bca7170416bc9ced2820c6493..377de7e2361953c8514ff6cc81e13b6a44006ca7 100644
+--- a/drivers/pmdomain/qcom/rpmhpd.c
++++ b/drivers/pmdomain/qcom/rpmhpd.c
+@@ -13,6 +13,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/pm_opp.h>
+ #include <linux/suspend.h>
++#include <linux/ylp_sleep.h>
+ #include <soc/qcom/cmd-db.h>
+ #include <soc/qcom/rpmh.h>
+ #include <dt-bindings/power/qcom-rpmpd.h>
+@@ -1108,6 +1109,32 @@ static int rpmhpd_aggregate_corner(struct rpmhpd *pd, unsigned int corner)
+ 	return 0;
+ }
+ 
++#ifdef CONFIG_YLP_UFS_S2IDLE_H8
++/*
++ * On failure genpd restores the consumer's previous level in software.
++ * Requesting that level again can be a no-op even if the lower ACTIVE
++ * command is still in flight. The RSC serializes claims for this address.
++ */
++int ylp_ufs_sync_mx(struct device *dev)
++{
++	unsigned int corner;
++	int ret;
++
++	guard(mutex)(&rpmhpd_lock);
++	if (!mx.pd || dev->pm_domain != &mx.pd->domain || !mx.early_mx ||
++	    !mx.enabled || !mx.corners_valid)
++		return -EIO;
++	if (!mx.needs_sync)
++		return 0;
++
++	/* Use the current aggregate, including any intervening peer vote. */
++	corner = max(mx.corner, mx.enable_corner);
++	ret = rpmhpd_aggregate_corner(&mx, corner);
++	/* A cache error may itself have rolled back to the confirmed pair. */
++	return mx.needs_sync ? ret : 0;
++}
++#endif
++
+ static int rpmhpd_power_on(struct generic_pm_domain *domain)
+ {
+ 	struct rpmhpd *pd = domain_to_rpmhpd(domain);
+diff --git a/drivers/ufs/core/ufshcd.c b/drivers/ufs/core/ufshcd.c
+index a2e9e6d1e559bbc7408ce43c6f7148e1417c73cd..e0c541801372496ca37ec0329641be40c8e7e6ed 100644
+--- a/drivers/ufs/core/ufshcd.c
++++ b/drivers/ufs/core/ufshcd.c
+@@ -27,6 +27,7 @@
+ #include <linux/sizes.h>
+ #include <linux/suspend.h>
+ #include <linux/iopoll.h>
++#include <linux/ylp_sleep.h>
+ #include <scsi/scsi_cmnd.h>
+ #include <scsi/scsi_dbg.h>
+ #include <scsi/scsi_driver.h>
+@@ -11673,6 +11674,8 @@ static int ylp_h8_fail(struct ufs_hba *hba, int ret)
+ 
+ 	if (ret >= 0)
+ 		ret = -EIO;
++	/* A failed park may have to restore the link without a DPM resume. */
++	ylp_resume_error(ret);
+ 	atomic_cmpxchg(&bp.fault, 0, ret);
+ 	spin_lock_irqsave(&hba->host->host_lock, flags);
+ 	ufshcd_set_link_broken(hba);
+diff --git a/drivers/ufs/host/Kconfig b/drivers/ufs/host/Kconfig
+index daeb54568ea5c7f96625014f345f0556db18f5ad..68e4b0711823758b08ec3e9205b7b30f1c8785e4 100644
+--- a/drivers/ufs/host/Kconfig
++++ b/drivers/ufs/host/Kconfig
+@@ -72,10 +72,13 @@ config SCSI_UFS_QCOM
+ config YLP_UFS_S2IDLE_H8
+ 	bool "Honor YLP-W00 explicit Hibern8 during s2idle"
+ 	depends on SCSI_UFS_QCOM=y && SUSPEND && YLP_SOC_SLEEP
++	depends on QCOM_RPMHPD=y
+ 	help
+ 	  Keep the device active and put only its link in Hibern8.
+ 	  Require both UFS domains and MX before issuing either command.
+-	  Leave host clocks, supplies and interconnects in their live state.
++	  Retain the reference clock, PHY and rails while the lane clocks,
++	  four host gates and interconnect requests are parked. Reconcile a
++	  failed MX vote before bringing the link back.
+ 	  This experiment affects the root disk. If unsure, say N.
+ 
+ config SCSI_UFS_MEDIATEK
+diff --git a/drivers/ufs/host/ufs-qcom.c b/drivers/ufs/host/ufs-qcom.c
+index 8f1d4b512f211737cab8c575a304e6fcda21d12d..7a9452b9385926f2ff78eab234e1d96c825d4835 100644
+--- a/drivers/ufs/host/ufs-qcom.c
++++ b/drivers/ufs/host/ufs-qcom.c
+@@ -24,6 +24,7 @@
+ #include <dt-bindings/power/qcom,rpmhpd.h>
+ #include <linux/time.h>
+ #include <linux/unaligned.h>
++#include <linux/ylp_sleep.h>
+ #include <linux/units.h>
+ 
+ #include <soc/qcom/ice.h>
+@@ -3729,6 +3730,11 @@ int ufs_qcom_ylp_unpark(struct ufs_hba *hba)
+ 		if (ret)
+ 			return ret;
+ 		res->mx_lowered = false;
++	} else {
++		/* Park failed. A cached NOM level alone cannot prove rollback. */
++		ret = ylp_ufs_sync_mx(res->mx);
++		if (ret)
++			return ret;
+ 	}
+ 	if (dev_gpd_data(res->mx)->performance_state != RPMH_REGULATOR_LEVEL_NOM)
+ 		return -EIO;
+diff --git a/include/linux/ylp_sleep.h b/include/linux/ylp_sleep.h
+index b30cb5862d896c06e66a5e1ca4304e13709a9e96..0bc45a96094b81092ccf6065e69919b6914f845f 100644
+--- a/include/linux/ylp_sleep.h
++++ b/include/linux/ylp_sleep.h
+@@ -36,6 +36,9 @@ static __always_inline bool ylp_sleep_active(void)
+ 	return unlikely(READ_ONCE(ylp_phase) != YLP_OFF);
+ }
+ 
++#ifdef CONFIG_YLP_UFS_S2IDLE_H8
++int ylp_ufs_sync_mx(struct device *dev);
++#endif
+ int ylp_supplier_check(struct device *dev);
+ void ylp_psci_report(void);
+ void ylp_psci_rd_failed(void);

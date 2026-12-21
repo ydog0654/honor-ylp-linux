@@ -1,0 +1,135 @@
+diff --git a/drivers/cpuidle/cpuidle-psci.c b/drivers/cpuidle/cpuidle-psci.c
+index 167fbe92450bdaeb48de7f5277be1644f4ce6e79..30be03e0c7e10786abbad9f812cbd7e5766958ab 100644
+--- a/drivers/cpuidle/cpuidle-psci.c
++++ b/drivers/cpuidle/cpuidle-psci.c
+@@ -123,7 +123,7 @@ static __cpuidle int __psci_enter_domain_idle_state(struct cpuidle_device *dev,
+ 	ret = cpu_pm_enter();
+ 	if (ret) {
+ 		ylp_sleep_count(YLP_PM_REJECT);
+-		if (s2idle && ylp_resume_status())
++		if (s2idle && ylp_sleep_status())
+ 			pm_system_wakeup();
+ 		return -1;
+ 	}
+diff --git a/drivers/cpuidle/ylp-sleep.c b/drivers/cpuidle/ylp-sleep.c
+index 5870a35d9f7b6f9cca046333d813835eb112253a..de7d990efec0f0bc0e417d628ca6194c4e39054b 100644
+--- a/drivers/cpuidle/ylp-sleep.c
++++ b/drivers/cpuidle/ylp-sleep.c
+@@ -37,8 +37,24 @@ static int __init ylp_result_init(void)
+ }
+ late_initcall(ylp_result_init);
+ 
++static atomic_t suspend_error = ATOMIC_INIT(0);
+ static atomic_t resume_error = ATOMIC_INIT(0);
+ 
++/* A rejected entry can unwind cleanly. Only a failed restore is sticky. */
++void ylp_suspend_error(int error)
++{
++	if (error && ylp_sleep_active())
++		atomic_cmpxchg(&suspend_error, 0, error);
++}
++
++int ylp_sleep_status(void)
++{
++	if (!ylp_sleep_active())
++		return 0;
++
++	return atomic_read(&suspend_error) ?: atomic_read(&resume_error);
++}
++
+ void ylp_resume_error(int error)
+ {
+ 	if (error && ylp_sleep_active())
+@@ -228,6 +244,7 @@ void ylp_sleep_begin(void)
+ #endif
+ 	ylp_cycle++;
+ 	loop_entries = 0;
++	atomic_set(&suspend_error, 0);
+ 	atomic_set(&resume_error, 0);
+ 	for_each_possible_cpu(cpu)
+ 		memset(per_cpu_ptr(&ylp_counts, cpu), 0, sizeof(struct ylp_counts));
+@@ -319,7 +336,7 @@ int ylp_sleep_end(int error)
+ 	if (!ylp_sleep_active())
+ 		return error;
+ 	ylp_apss_sample("after");
+-	error = error ?: ylp_resume_status();
++	error = error ?: ylp_sleep_status();
+ 	WRITE_ONCE(ylp_phase, YLP_OFF);
+ 	kick_all_cpus_sync();
+ 	ylp_psci_report();
+diff --git a/drivers/irqchip/irq-gic-v3.c b/drivers/irqchip/irq-gic-v3.c
+index c16dd3053e4b56dd97ea69e0857f5215003b72d4..d39dcd8c224a021eea546a59cf79dc67f0682dea 100644
+--- a/drivers/irqchip/irq-gic-v3.c
++++ b/drivers/irqchip/irq-gic-v3.c
+@@ -369,6 +369,7 @@ static void gic_redist_wait_for_rwp(void)
+ 
+ static int gic_enable_redist(bool enable)
+ {
++	u32 mask = GICR_WAKER_ChildrenAsleep;
+ 	void __iomem *rbase;
+ 	u32 val;
+ 	int ret;
+@@ -392,8 +393,12 @@ static int gic_enable_redist(bool enable)
+ 			return 0;	/* No PM support in this redistributor */
+ 	}
+ 
++	/* After a rejected ENTER, ChildrenAsleep may never have set. */
++	if (enable && ylp_sleep_active())
++		mask |= GICR_WAKER_ProcessorSleep;
++
+ 	ret = readl_relaxed_poll_timeout_atomic(rbase + GICR_WAKER, val,
+-						enable ^ (bool)(val & GICR_WAKER_ChildrenAsleep),
++						enable ^ (bool)(val & mask),
+ 						1, USEC_PER_SEC);
+ 	if (ret == -ETIMEDOUT) {
+ 		ylp_sleep_count(enable ? YLP_RD_WAKE_FAIL : YLP_RD_SLEEP_FAIL);
+@@ -1501,11 +1506,13 @@ static int gic_cpu_pm_notifier(struct notifier_block *self,
+ 		gic_write_grpen1(0);
+ 		if (gic_enable_redist(false)) {
+ 			/* A rejecting notifier must undo its own ENTER. */
++			ylp_suspend_error(-ETIMEDOUT);
+ 			if (!gic_enable_redist(true)) {
+ 				gic_cpu_sys_reg_enable();
+ 				gic_cpu_sys_reg_init();
++			} else {
++				ylp_resume_error(-ETIMEDOUT);
+ 			}
+-			ylp_resume_error(-ETIMEDOUT);
+ 			return NOTIFY_BAD;
+ 		}
+ 	}
+diff --git a/include/linux/ylp_sleep.h b/include/linux/ylp_sleep.h
+index 0755e41140b3932eb70054a0c97ad7c50716d315..b30cb5862d896c06e66a5e1ca4304e13709a9e96 100644
+--- a/include/linux/ylp_sleep.h
++++ b/include/linux/ylp_sleep.h
+@@ -42,6 +42,8 @@ void ylp_psci_rd_failed(void);
+ void ylp_sleep_begin(void);
+ void ylp_sleep_stage(enum ylp_sleep_phase phase);
+ int ylp_sleep_end(int error);
++void ylp_suspend_error(int error);
++int ylp_sleep_status(void);
+ void ylp_resume_error(int error);
+ int ylp_resume_status(void);
+ void ylp_sleep_count(enum ylp_sleep_event event);
+@@ -53,6 +55,8 @@ static inline void ylp_psci_rd_failed(void) { }
+ static inline void ylp_sleep_begin(void) { }
+ static inline void ylp_sleep_stage(enum ylp_sleep_phase phase) { }
+ static inline int ylp_sleep_end(int error) { return error; }
++static inline void ylp_suspend_error(int error) { }
++static inline int ylp_sleep_status(void) { return 0; }
+ static inline void ylp_resume_error(int error) { }
+ static inline int ylp_resume_status(void) { return 0; }
+ static inline void ylp_sleep_count(enum ylp_sleep_event event) { }
+diff --git a/kernel/power/suspend.c b/kernel/power/suspend.c
+index a210f29265ab5890ef0069f434de7caa37aba583..bb71a356adaefbddb583d6252d67078187bd9e36 100644
+--- a/kernel/power/suspend.c
++++ b/kernel/power/suspend.c
+@@ -461,7 +461,7 @@ static int suspend_enter(suspend_state_t state, bool *wakeup)
+ 
+ 	if (state == PM_SUSPEND_TO_IDLE) {
+ 		/* A powered-down supplier still needs the normal noirq unwind. */
+-		error = ylp_resume_status();
++		error = ylp_sleep_status();
+ 		if (!error)
+ 			s2idle_loop();
+ 		goto Platform_wake;

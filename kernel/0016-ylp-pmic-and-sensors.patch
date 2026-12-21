@@ -1,0 +1,1876 @@
+diff --git a/Documentation/devicetree/bindings/arm/qcom,coresight-tnoc.yaml b/Documentation/devicetree/bindings/arm/qcom,coresight-tnoc.yaml
+index 37147124449e5b12f2c90f6a0a551acd14c828bb..659ab0fdb9b0ffed1cf2a7acd806433c6dfae54b 100644
+--- a/Documentation/devicetree/bindings/arm/qcom,coresight-tnoc.yaml
++++ b/Documentation/devicetree/bindings/arm/qcom,coresight-tnoc.yaml
+@@ -41,6 +41,8 @@ properties:
+       - const: qcom,coresight-tnoc
+       - const: arm,primecell
+ 
++  arm,primecell-periphid: true
++
+   reg:
+     maxItems: 1
+ 
+diff --git a/Documentation/devicetree/bindings/arm/qcom,coresight-tpdm.yaml b/Documentation/devicetree/bindings/arm/qcom,coresight-tpdm.yaml
+index c7301f1b28c136636baeb2ef189e98b0787e4675..17053dbf0732e67910789f8879242b19d1a3005d 100644
+--- a/Documentation/devicetree/bindings/arm/qcom,coresight-tpdm.yaml
++++ b/Documentation/devicetree/bindings/arm/qcom,coresight-tpdm.yaml
+@@ -43,9 +43,17 @@ properties:
+           - const: qcom,coresight-tpdm
+           - const: arm,primecell
+ 
++  arm,primecell-periphid: true
++
+   reg:
+     maxItems: 1
+ 
++  qcom,hw-enable-check:
++    type: boolean
++    description:
++      Firmware must authorize register access to this monitor. A fixed
++      PrimeCell ID prevents bus enumeration from probing registers early.
++
+   qcom,dsb-element-bits:
+     description:
+       Specifies the DSB(Discrete Single Bit) element size supported by
+@@ -101,6 +109,9 @@ properties:
+             funnel/TPDA.
+         $ref: /schemas/graph.yaml#/properties/port
+ 
++dependencies:
++  qcom,hw-enable-check: [ "arm,primecell-periphid" ]
++
+ required:
+   - compatible
+   - reg
+diff --git a/Documentation/devicetree/bindings/iio/adc/qcom,spmi-adc5-gen3.yaml b/Documentation/devicetree/bindings/iio/adc/qcom,spmi-adc5-gen3.yaml
+index 149f4af8f4b8ba40b6ac88f52bb3b86c6a90fb2c..7a67c6d9ad365ef63a1dade25e1c93790cc71a4e 100644
+--- a/Documentation/devicetree/bindings/iio/adc/qcom,spmi-adc5-gen3.yaml
++++ b/Documentation/devicetree/bindings/iio/adc/qcom,spmi-adc5-gen3.yaml
+@@ -4,7 +4,7 @@
+ $id: http://devicetree.org/schemas/iio/adc/qcom,spmi-adc5-gen3.yaml#
+ $schema: http://devicetree.org/meta-schemas/core.yaml#
+ 
+-title: Qualcomm's SPMI PMIC ADC5 Gen3
++title: Qualcomm's SPMI PMIC ADC5 Gen3 and Gen4
+ 
+ maintainers:
+   - Jishnu Prakash <jishnu.prakash@oss.qualcomm.com>
+@@ -21,9 +21,15 @@ description: |
+   All boards using a particular (SOC + master PMIC) combination will have the
+   same number of ADC SDAMs supported on that PMIC.
+ 
++  Gen4 encodes the bus in bits 14:13, the SID in bits 12:8 and the channel
++  number in bits 7:0 of each virtual channel. Channel 0x03 measures the
++  selected PMIC die temperature.
++
+ properties:
+   compatible:
+-    const: qcom,spmi-adc5-gen3
++    enum:
++      - qcom,spmi-adc5-gen3
++      - qcom,spmi-adc5-gen4
+ 
+   reg:
+     items:
+diff --git a/drivers/hwtracing/coresight/coresight-tpda.c b/drivers/hwtracing/coresight/coresight-tpda.c
+index 9f1502fdfffe8b2c213f2b0deb8ddfafaad44865..036817d6b3e1c91aa84fe835db56b4ed0b944d36 100644
+--- a/drivers/hwtracing/coresight/coresight-tpda.c
++++ b/drivers/hwtracing/coresight/coresight-tpda.c
+@@ -623,6 +623,8 @@ static const struct amba_id tpda_ids[] = {
+ 	{ 0, 0, NULL },
+ };
+ 
++MODULE_DEVICE_TABLE(amba, tpda_ids);
++
+ static struct amba_driver tpda_driver = {
+ 	.drv = {
+ 		.name   = "coresight-tpda",
+diff --git a/drivers/hwtracing/coresight/coresight-tpdm.c b/drivers/hwtracing/coresight/coresight-tpdm.c
+index 102b8b7edf87f31af7705241e384e5eb91e954bc..52f9adb145773ea14cb56baf5524ad0a7b78bd34 100644
+--- a/drivers/hwtracing/coresight/coresight-tpdm.c
++++ b/drivers/hwtracing/coresight/coresight-tpdm.c
+@@ -10,6 +10,7 @@
+ #include <linux/coresight-pmu.h>
+ #include <linux/device.h>
+ #include <linux/err.h>
++#include <linux/firmware/qcom/qcom_scm.h>
+ #include <linux/fs.h>
+ #include <linux/io.h>
+ #include <linux/kernel.h>
+@@ -1471,11 +1472,36 @@ static int tpdm_remove(struct device *dev)
+ 	return 0;
+ }
+ 
++/* The DCC monitor supplies a fixed PID to prevent early AMBA MMIO. */
++#define TPDM_DCC_PID	0x000f0e00
++
++static int tpdm_check_access(struct device *dev, const struct amba_id *id)
++{
++	u32 state = 0;
++	int ret;
++
++	if (!device_property_read_bool(dev, "qcom,hw-enable-check"))
++		return id->id == TPDM_DCC_PID ? -ENXIO : 0;
++
++	if (!IS_REACHABLE(CONFIG_QCOM_SCM))
++		return -ENXIO;
++
++	ret = qcom_scm_get_sec_dump_state(&state);
++	if (ret)
++		return ret;
++
++	return state ? 0 : -ENXIO;
++}
++
+ static int dynamic_tpdm_probe(struct amba_device *adev,
+ 			      const struct amba_id *id)
+ {
+ 	int ret;
+ 
++	ret = tpdm_check_access(&adev->dev, id);
++	if (ret)
++		return ret;
++
+ 	ret = tpdm_probe(&adev->dev, &adev->res);
+ 	if (!ret)
+ 		pm_runtime_put(&adev->dev);
+@@ -1494,6 +1520,9 @@ static void dynamic_tpdm_remove(struct amba_device *adev)
+  */
+ static const struct amba_id dynamic_tpdm_ids[] = {
+ 	{
++		.id	= TPDM_DCC_PID,
++		.mask	= 0xffffffff,
++	}, {
+ 		.id	= 0x001f0e00,
+ 		.mask	= 0x00ffff00,
+ 	},
+diff --git a/drivers/iio/accel/ylp-qsh/client.c b/drivers/iio/accel/ylp-qsh/client.c
+index 599b57d97e8559092001b19780ab9e051c62ca3f..3e226744eb1d5b2acf6f3ad030641bf1a8fc7393 100644
+--- a/drivers/iio/accel/ylp-qsh/client.c
++++ b/drivers/iio/accel/ylp-qsh/client.c
+@@ -9,6 +9,7 @@
+ #include <linux/net.h>
+ #include <linux/delay.h>
+ #include <linux/suspend.h>
++#include <linux/sysfs.h>
+ #include <linux/ylp_sleep.h>
+ #include <linux/soc/qcom/qmi.h>
+ #include <linux/unaligned.h>
+@@ -120,6 +121,13 @@ static const struct iio_info info = { .read_raw = read_raw, .attrs = &obs_group
+ static void withdraw(struct link *l)
+ {
+ 	if (l->indio) {
++		if (l->kind == HALL) {
++			struct observation *o = iio_priv(l->indio);
++
++			scoped_guard(mutex, &o->lock)
++				o->stale = true;
++			sysfs_notify(&l->indio->dev.kobj, NULL, "observation");
++		}
+ 		iio_device_unregister(l->indio);
+ 		iio_device_free(l->indio);
+ 		l->indio = NULL;
+@@ -201,6 +209,8 @@ static void publish(struct link *l, const struct sample *s)
+ 			goto err;
+ 		l->indio = d;
+ 		pr_info("%s first event, IIO registered\n", names[l->kind]);
++	} else if (l->kind == HALL) {
++		sysfs_notify(&d->dev.kobj, NULL, "observation");
+ 	} else if (l->kind <= GYRO && iio_buffer_enabled(d)) {
+ 		memcpy(scan.v, s->axis, sizeof(scan.v));
+ 		if (iio_push_to_buffers_with_ts(d, &scan, sizeof(scan), iio_get_time_ns(d)))
+@@ -229,9 +239,13 @@ static int request(struct link *l, const struct suid *to, bool stop)
+ 		  .tlv_type = 16, .offset = MAX_REQ },
+ 		{}
+ 	};
+-	struct qmi_txn txn = { .id = ++l->seq };
++	struct qmi_txn txn = {};
+ 	ssize_t ret;
+ 
++	/* IDs 1 and 2 belong to discovery and initial configuration. */
++	if (l->seq == U16_MAX)
++		l->seq = 2;
++	txn.id = ++l->seq;
+ 	ret = qmi_send_request(&l->qmi, &l->peer, &txn, QSH_REQ, n + 7, fields, &req);
+ 	if (ret < 0)
+ 		return ret;
+@@ -435,8 +449,6 @@ static int change_stream(struct link *l, bool stop)
+ 		if (!l->bound || !l->requested || !l->client_known || !l->indio ||
+ 		    l->failed || (stop && (l->restore || l->uncertain)))
+ 			return -EIO;
+-		if (l->seq == U16_MAX || (stop && l->seq > U16_MAX - 2))
+-			return -EOVERFLOW;
+ 		reinit_completion(&l->ack);
+ 		reinit_completion(&l->first);
+ 		ret = request(l, &l->id, stop);
+@@ -552,6 +564,8 @@ static int stream_notify(struct notifier_block *nb, unsigned long event, void *u
+ 		if (i == HALL || !(sensors & BIT(i)) || !links[i].restore)
+ 			continue;
+ 		err = change_stream(&links[i], false);
++		if (event == PM_SUSPEND_PREPARE)
++			ylp_resume_error(err);
+ 		ret = ret ?: err;
+ 		if (err)
+ 			pr_err("YLP6 %s restore failed %d\n", names[i], err);
+@@ -568,6 +582,8 @@ static int stream_notify(struct notifier_block *nb, unsigned long event, void *u
+ 		if (i == HALL || !(sensors & BIT(i)) || !links[i].uncertain)
+ 			continue;
+ 		err = change_stream(&links[i], false);
++		if (event == PM_SUSPEND_PREPARE)
++			ylp_resume_error(err);
+ 		pr_info("YLP6 %s awake resync rc=%d\n", names[i], err);
+ 		ret = ret ?: err;
+ 	}
+diff --git a/drivers/iio/adc/Kconfig b/drivers/iio/adc/Kconfig
+index a802d8ee4dd9cd7ddeea0d109b21a4bdd6435464..e338f333473b2ff6cfed6a4917711e7df3e2566f 100644
+--- a/drivers/iio/adc/Kconfig
++++ b/drivers/iio/adc/Kconfig
+@@ -1467,13 +1467,14 @@ config QCOM_SPMI_ADC5
+ 	  be called qcom-spmi-adc5.
+ 
+ config QCOM_SPMI_ADC5_GEN3
+-	tristate "Qualcomm SPMI PMIC5 GEN3 ADC"
++	tristate "Qualcomm SPMI PMIC5 Gen3 and Gen4 ADC"
+ 	depends on SPMI && THERMAL
+ 	select REGMAP_SPMI
+ 	select QCOM_VADC_COMMON
+ 	select AUXILIARY_BUS
+ 	help
+-	  IIO Voltage PMIC5 Gen3 ADC driver for Qualcomm Technologies Inc.
++	  IIO PMIC5 Gen3 ADC driver for Qualcomm Technologies Inc.
++	  Also supports immediate die temperature conversions on Gen4.
+ 
+ 	  The driver supports reading multiple channels. The ADC is a 16-bit
+ 	  sigma-delta ADC. The hardware supports calibrated results for
+diff --git a/drivers/iio/adc/qcom-spmi-adc5-gen3.c b/drivers/iio/adc/qcom-spmi-adc5-gen3.c
+index 308d431e62179e0cb67794c60a9ee064f68a00d9..0162a312e8a17da09ada163e9b458435b2c6e3ba 100644
+--- a/drivers/iio/adc/qcom-spmi-adc5-gen3.c
++++ b/drivers/iio/adc/qcom-spmi-adc5-gen3.c
+@@ -29,6 +29,10 @@
+ 
+ #define ADC5_GEN3_VADC_SDAM			0x0
+ 
++/* Gen4 SDAM selector: bus [6:5], peripheral SID [4:0]. */
++#define ADC5_GEN4_SELECTOR_MASK			GENMASK(6, 0)
++#define ADC5_GEN4_VIRTUAL_MASK			GENMASK(14, 0)
++
+ struct adc5_chip;
+ 
+ /**
+@@ -53,7 +57,11 @@ struct adc5_channel_prop {
+  * @complete: ADC result notification after interrupt is received.
+  * @lock: ADC lock for access to the peripheral, to prevent concurrent
+  *	requests from multiple clients.
++ * @irq_lock: serialize request handoff and the threaded status read.
++ * @pending: a channel zero request is waiting for an IRQ.
++ * @conv_ret: IRQ result or last failed handshake to reconcile.
+  * @data: software configuration data.
++ * @gen4: use the Gen4 SDAM selector and control fields.
+  * @n_tm_channels: number of ADC channels used for TM measurements.
+  */
+ struct adc5_chip {
+@@ -63,9 +71,13 @@ struct adc5_chip {
+ 	struct adc5_channel_prop *chan_props;
+ 	struct iio_chan_spec *iio_chans;
+ 	struct completion complete;
++	struct mutex irq_lock;
++	bool pending;
++	int conv_ret;
+ 	struct mutex lock;
+ 	const struct adc5_data *data;
+ 	unsigned int n_tm_channels;
++	bool gen4;
+ };
+ 
+ int adc5_gen3_read(struct adc5_device_data *adc, unsigned int sdam_index,
+@@ -99,8 +111,8 @@ static int adc5_gen3_read_voltage_data(struct adc5_chip *adc, u16 *data)
+ 	*data = get_unaligned_le16(rslt);
+ 
+ 	if (*data == ADC5_USR_DATA_CHECK) {
+-		dev_err(adc->dev, "Invalid data:%#x\n", *data);
+-		return -EINVAL;
++		dev_err_ratelimited(adc->dev, "Invalid data:%#x\n", *data);
++		return -EAGAIN;
+ 	}
+ 
+ 	dev_dbg(adc->dev, "voltage raw code:%#x\n", *data);
+@@ -131,8 +143,11 @@ static int adc5_gen3_configure(struct adc5_chip *adc,
+ 	if (ret)
+ 		return ret;
+ 
+-	/* Write SID */
+-	buf[0] = FIELD_PREP(ADC5_GEN3_SID_MASK, prop->sid);
++	/* Keep the bus selector as well as the SID on Gen4. */
++	if (adc->gen4)
++		buf[0] = FIELD_PREP(ADC5_GEN4_SELECTOR_MASK, prop->sid);
++	else
++		buf[0] = FIELD_PREP(ADC5_GEN3_SID_MASK, prop->sid);
+ 
+ 	/*
+ 	 * Use channel 0 by default for immediate conversion and to indicate
+@@ -145,15 +160,17 @@ static int adc5_gen3_configure(struct adc5_chip *adc,
+ 	/* Digital param selection */
+ 	adc5_gen3_update_dig_param(prop, &buf[3]);
+ 
+-	/* Update fast average sample value */
+-	buf[4] = FIELD_PREP(ADC5_GEN3_FAST_AVG_CTL_SAMPLES_MASK,
++	/* Preserve unrelated Gen4 control bits across immediate conversions. */
++	buf[4] = adc->gen4 ? buf[4] & GENMASK(6, 3) : 0;
++	buf[4] |= FIELD_PREP(ADC5_GEN3_FAST_AVG_CTL_SAMPLES_MASK,
+ 			    prop->avg_samples) | ADC5_GEN3_FAST_AVG_CTL_EN;
+ 
+ 	/* Select ADC channel */
+ 	buf[5] = prop->channel;
+ 
+ 	/* Select HW settle delay for channel */
+-	buf[6] = FIELD_PREP(ADC5_GEN3_HW_SETTLE_DELAY_MASK,
++	buf[6] = adc->gen4 ? buf[6] & GENMASK(7, 4) : 0;
++	buf[6] |= FIELD_PREP(ADC5_GEN3_HW_SETTLE_DELAY_MASK,
+ 			    prop->hw_settle_time_us);
+ 
+ 	reinit_completion(&adc->complete);
+@@ -240,41 +257,83 @@ EXPORT_SYMBOL_NS_GPL(adc5_gen3_status_clear, "QCOM_SPMI_ADC5_GEN3");
+ 
+ #define ADC5_GEN3_CONV_TIMEOUT_MS	501
+ 
++static int adc5_gen3_ack_eoc(struct adc5_chip *adc)
++{
++	u8 val = ADC5_GEN3_EOC_CHAN_0;
++
++	return adc5_gen3_status_clear(&adc->dev_data, ADC5_GEN3_VADC_SDAM,
++				      ADC5_GEN3_EOC_CLR, &val, 1);
++}
++
++static int adc5_gen3_start_conversion(struct adc5_chip *adc,
++				      struct adc5_channel_common_prop *prop)
++{
++	u8 status;
++	int ret;
++
++	guard(mutex)(&adc->irq_lock);
++	ret = adc5_gen3_poll_wait_hs(&adc->dev_data, ADC5_GEN3_VADC_SDAM);
++	if (ret)
++		return ret;
++
++	/* A timed out conversion can leave EOC asserted or its IRQ queued. */
++	if (adc->conv_ret) {
++		ret = adc5_gen3_read(&adc->dev_data, ADC5_GEN3_VADC_SDAM,
++				     ADC5_GEN3_EOC_STS, &status, sizeof(status));
++		if (ret)
++			return ret;
++		if (status & ADC5_GEN3_EOC_CHAN_0) {
++			ret = adc5_gen3_ack_eoc(adc);
++			if (ret)
++				return ret;
++			ret = adc5_gen3_poll_wait_hs(&adc->dev_data, ADC5_GEN3_VADC_SDAM);
++			if (ret)
++				return ret;
++			ret = adc5_gen3_read(&adc->dev_data, ADC5_GEN3_VADC_SDAM,
++					     ADC5_GEN3_EOC_STS, &status, sizeof(status));
++			if (ret)
++				return ret;
++			if (status & ADC5_GEN3_EOC_CHAN_0)
++				return -EAGAIN;
++		}
++	}
++
++	adc->conv_ret = adc5_gen3_configure(adc, prop);
++	adc->pending = !adc->conv_ret;
++	return adc->conv_ret;
++}
++
+ static int adc5_gen3_do_conversion(struct adc5_chip *adc,
+ 				   struct adc5_channel_common_prop *prop,
+ 				   u16 *data_volt)
+ {
+ 	unsigned long rc;
+ 	int ret;
+-	u8 val;
+ 
+ 	guard(mutex)(&adc->lock);
+-	ret = adc5_gen3_poll_wait_hs(&adc->dev_data, ADC5_GEN3_VADC_SDAM);
++	ret = adc5_gen3_start_conversion(adc, prop);
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = adc5_gen3_configure(adc, prop);
+-	if (ret) {
+-		dev_err(adc->dev, "ADC configure failed with %d\n", ret);
+-		return ret;
+-	}
+-
+-	/* No support for polling mode at present */
+ 	rc = wait_for_completion_timeout(&adc->complete,
+ 					 msecs_to_jiffies(ADC5_GEN3_CONV_TIMEOUT_MS));
++
++	guard(mutex)(&adc->irq_lock);
+ 	if (!rc) {
+-		dev_err(adc->dev, "Reading ADC channel %s timed out\n",
+-			prop->label);
++		adc->pending = false;
++		adc->conv_ret = -ETIMEDOUT;
++		dev_err(adc->dev, "Reading ADC channel %s timed out\n", prop->label);
+ 		return -ETIMEDOUT;
+ 	}
++	if (adc->conv_ret)
++		return adc->conv_ret;
+ 
+ 	ret = adc5_gen3_read_voltage_data(adc, data_volt);
+-	if (ret)
+-		return ret;
++	adc->conv_ret = adc5_gen3_ack_eoc(adc);
++	if (adc->conv_ret)
++		return adc->conv_ret;
+ 
+-	val = BIT(0);
+-	return adc5_gen3_status_clear(&adc->dev_data, ADC5_GEN3_VADC_SDAM,
+-				      ADC5_GEN3_EOC_CLR, &val, 1);
++	return ret;
+ }
+ 
+ static irqreturn_t adc5_gen3_isr(int irq, void *dev_id)
+@@ -284,18 +343,23 @@ static irqreturn_t adc5_gen3_isr(int irq, void *dev_id)
+ 	u8 status, eoc_status, val;
+ 	int ret;
+ 
++	guard(mutex)(&adc->irq_lock);
+ 	ret = adc5_gen3_read(&adc->dev_data, ADC5_GEN3_VADC_SDAM,
+ 			     ADC5_GEN3_STATUS1, &status, sizeof(status));
+ 	if (ret) {
++		if (!adc->pending)
++			return IRQ_NONE;
+ 		dev_err(dev, "adc read status1 failed with %d\n", ret);
+-		return IRQ_NONE;
++		goto done;
+ 	}
+ 
+ 	ret = adc5_gen3_read(&adc->dev_data, ADC5_GEN3_VADC_SDAM,
+ 			     ADC5_GEN3_EOC_STS, &eoc_status, sizeof(eoc_status));
+ 	if (ret) {
++		if (!adc->pending)
++			return IRQ_NONE;
+ 		dev_err(dev, "adc read eoc status failed with %d\n", ret);
+-		return IRQ_NONE;
++		goto done;
+ 	}
+ 
+ 	if (status & ADC5_GEN3_STATUS1_CONV_FAULT) {
+@@ -303,9 +367,11 @@ static irqreturn_t adc5_gen3_isr(int irq, void *dev_id)
+ 				    "Unexpected conversion fault, status:%#x, eoc_status:%#x\n",
+ 				    status, eoc_status);
+ 		val = ADC5_GEN3_CONV_ERR_CLR_REQ;
+-		adc5_gen3_status_clear(&adc->dev_data, ADC5_GEN3_VADC_SDAM,
+-				       ADC5_GEN3_CONV_ERR_CLR, &val, 1);
+-		return IRQ_HANDLED;
++		ret = adc5_gen3_status_clear(&adc->dev_data, ADC5_GEN3_VADC_SDAM,
++					     ADC5_GEN3_CONV_ERR_CLR, &val, 1);
++		if (!ret)
++			ret = -EIO;
++		goto done;
+ 	}
+ 
+ 	dev_dbg(dev, "Interrupt status:%#x, EOC status:%#x\n", status, eoc_status);
+@@ -314,7 +380,12 @@ static irqreturn_t adc5_gen3_isr(int irq, void *dev_id)
+ 	if (!(eoc_status & ADC5_GEN3_EOC_CHAN_0))
+ 		return IRQ_NONE;
+ 
+-	complete(&adc->complete);
++done:
++	if (adc->pending) {
++		adc->pending = false;
++		adc->conv_ret = ret;
++		complete(&adc->complete);
++	}
+ 	return IRQ_HANDLED;
+ }
+ 
+@@ -452,8 +523,15 @@ static int adc5_gen3_get_fw_channel_data(struct adc5_chip *adc,
+ 
+ 	/*
+ 	 * Value read from "reg" is virtual channel number
+-	 * virtual channel number = sid << 8 | channel number
++	 * Gen3: SID << 8 | channel number
++	 * Gen4: bus << 13 | SID << 8 | channel number. Keep the composite
++	 * selector intact for IIO translation and the SDAM request.
+ 	 */
++	if (adc->gen4 && ((chan & ~ADC5_GEN4_VIRTUAL_MASK) ||
++			  FIELD_GET(ADC5_GEN3_CHANNEL_MASK, chan) != ADC5_GEN3_DIE_TEMP ||
++			  fwnode_property_read_bool(fwnode, "qcom,adc-tm")))
++		return dev_err_probe(dev, -EINVAL, "Unsupported Gen4 channel %#x\n", chan);
++
+ 	sid = FIELD_GET(ADC5_GEN3_VIRTUAL_SID_MASK, chan);
+ 	chan = FIELD_GET(ADC5_GEN3_CHANNEL_MASK, chan);
+ 
+@@ -543,6 +621,10 @@ static const struct of_device_id adc5_match_table[] = {
+ 	{
+ 		.compatible = "qcom,spmi-adc5-gen3",
+ 		.data = &adc5_gen3_data_pmic,
++	}, {
++		/* Immediate die temperature uses the same PM7 scale and timings. */
++		.compatible = "qcom,spmi-adc5-gen4",
++		.data = &adc5_gen3_data_pmic,
+ 	},
+ 	{ }
+ };
+@@ -573,6 +655,7 @@ static int adc5_get_fw_data(struct adc5_chip *adc)
+ 	chan_props = adc->chan_props;
+ 	adc->n_tm_channels = 0;
+ 	iio_chan = adc->iio_chans;
++	adc->gen4 = device_is_compatible(dev, "qcom,spmi-adc5-gen4");
+ 	adc->data = device_get_match_data(dev);
+ 
+ 	device_for_each_child_node_scoped(dev, child) {
+@@ -757,11 +840,16 @@ static int adc5_gen3_probe(struct platform_device *pdev)
+ 		return -ENOMEM;
+ 
+ 	platform_set_drvdata(pdev, indio_dev);
++	adc->conv_ret = -EAGAIN;
+ 	init_completion(&adc->complete);
+ 	ret = devm_mutex_init(dev, &adc->lock);
+ 	if (ret)
+ 		return ret;
+ 
++	ret = devm_mutex_init(dev, &adc->irq_lock);
++	if (ret)
++		return ret;
++
+ 	for (i = 0; i < adc->dev_data.num_sdams; i++) {
+ 		adc->dev_data.base[i].base_addr = reg[i];
+ 
+@@ -803,7 +891,7 @@ static int adc5_gen3_probe(struct platform_device *pdev)
+ 				      "Failed to add auxiliary TM device\n");
+ 	}
+ 
+-	indio_dev->name = "spmi-adc5-gen3";
++	indio_dev->name = adc->gen4 ? "spmi-adc5-gen4" : "spmi-adc5-gen3";
+ 	indio_dev->modes = INDIO_DIRECT_MODE;
+ 	indio_dev->info = &adc5_gen3_info;
+ 	indio_dev->channels = adc->iio_chans;
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+index a825d55d58c7f44f3f3be97bc1f3f23cab65ee3c..8547b9a0448bac75e4f92571ce10508832152fbd 100644
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -224,9 +224,9 @@ config BATTERY_QCOM_YLP_RO
+ 	help
+ 	  Dedicated YLP-W00 bring-up configuration. Bind only the SoCCP
+ 	  battery service, run the stock AP OEM GLINK handshake (0x4e,
+-	  adsp_charge Buck/SC/HSC OEM_SET defaults, and 0x4f), expose
+-	  selected GETs and leave port management and charging policy to
+-	  firmware. The SoCCP must already be running. Do not enable on a
++	  adsp_charge Buck/SC/HSC OEM_SET defaults, and 0x4f), gate local
++	  queries over s2idle without sending 0x0f, expose GETs and leave
++	  port and charge policy to the running firmware. Do not enable on a
+ 	  multi-board kernel.
+ 
+ config BATTERY_OLPC
+diff --git a/drivers/power/supply/qcom_battmgr_ro.c b/drivers/power/supply/qcom_battmgr_ro.c
+index fe162fa36c3dfd0f33994238398c94c308c2f57f..4cc1d8ce31f0d786a6893c08297f59d473b6d3ea 100644
+--- a/drivers/power/supply/qcom_battmgr_ro.c
++++ b/drivers/power/supply/qcom_battmgr_ro.c
+@@ -1,8 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+-/* Honor YLP-W00: telemetry and AP OEM link presence. */
++/* Honor YLP-W00: telemetry and AP OEM link and sleep state. */
+ #include <linux/auxiliary_bus.h>
+ #include <linux/completion.h>
+-#include <linux/devm-helpers.h>
+ #include <linux/math.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+@@ -13,6 +12,7 @@
+ #include <linux/soc/qcom/pdr.h>
+ #include <linux/soc/qcom/pmic_glink.h>
+ #include <linux/spinlock.h>
++#include <linux/suspend.h>
+ #include <linux/sysfs.h>
+ #include <linux/timekeeping.h>
+ #include <linux/workqueue.h>
+@@ -37,6 +37,8 @@ MODULE_PARM_DESC(soccp_charge_sync, "Run stock YLP-W00 OEM charger/DC sync and m
+ #define USB_ONLINE_ID	0
+ #define USB_VOLTAGE_ID	1
+ #define BAT_CAPACITY_ID	4
++#define BAT_VOLTAGE_ID	7
++#define BAT_TEMP_ID	12
+ #define BAT_COUNTER_ID	14
+ 
+ /* Honor adsp_battery and adsp_charge talk to SoCCP on this OEM owner. */
+@@ -107,7 +109,15 @@ static_assert(sizeof(struct ro_request) == 24);
+ static_assert(sizeof(struct ro_reply) == 24);
+ 
+ /* Local transport observations. No status read may cause a firmware GET. */
++struct ro_sample_error {
++	u64 ns;
++	u32 result;
++	u32 count;
++};
++
+ struct ro_observation {
++	struct ro_sample_error temp;
++	struct ro_sample_error voltage;
+ 	u32 starts;
+ 	u32 replies;
+ 	u32 failures;
+@@ -162,7 +172,11 @@ static const struct ro_oem_sync_item ro_charge_sync_items[] = {
+ 	{ 0x380, 1 },
+ };
+ 
++/* The transport session can outlive an auxiliary driver binding. */
+ struct ro_history {
++	u32 session;
++	bool retired;
++	bool announce_done;
+ 	u32 attempts;
+ 	int result;
+ 	bool attempted;
+@@ -170,6 +184,13 @@ struct ro_history {
+ 	u32 sync_failed_prop;
+ 	int sync_result;
+ 	int module_up_result;
++	/* Local PM gate only. Both notification counters remain zero. */
++	u32 sleep_session;
++	u32 sleep_count;
++	u32 wake_count;
++	bool wake_pending;
++	int sleep_result;
++	int wake_result;
+ 	u64 count;
+ 	struct {
+ 		u64 ns;
+@@ -183,12 +204,16 @@ struct ro_battmgr {
+ 	struct pmic_glink_client *oem;
+ 	struct mutex transaction;
+ 	struct ro_charge charge;
++	u32 charge_session;
+ 	struct power_supply *bat;
+ 	struct power_supply *usb;
+ 	struct delayed_work poll;
+ 	struct delayed_work announce;
++	bool observe;
+ 	bool announce_enabled;
+ 	bool charge_sync_enabled;
++	bool sleep_prepared;
++	bool running;
+ 	int last_online;
+ 	int last_capacity;
+ 	spinlock_t lock; /* pending request and service state, including callbacks */
+@@ -196,9 +221,9 @@ struct ro_battmgr {
+ 	struct ro_observation obs;
+ 	bool up;
+ 	bool pending;
+-	bool retired;
+ 	u32 opcode;
+ 	u32 property;
++	u32 scalar_result;
+ 	int error;
+ 	s32 value;
+ 	u32 soc;
+@@ -230,11 +255,11 @@ static int ro_property(bool usb, enum power_supply_property prop)
+ 	case POWER_SUPPLY_PROP_CAPACITY:
+ 		return BAT_CAPACITY_ID;
+ 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
+-		return 7;
++		return BAT_VOLTAGE_ID;
+ 	case POWER_SUPPLY_PROP_CURRENT_NOW:
+ 		return 9;
+ 	case POWER_SUPPLY_PROP_TEMP:
+-		return 12;
++		return BAT_TEMP_ID;
+ 	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
+ 		return BAT_COUNTER_ID;
+ 	default:
+@@ -249,20 +274,80 @@ static void ro_finish(struct ro_battmgr *bm, int error)
+ 	complete(&bm->done);
+ }
+ 
+-static noinline int ro_send_oem_notify(struct ro_battmgr *bm, u32 session, u32 event)
++/* One request at a time. All payloads fit one GLINK fragment, so a
++ * send_session error precedes payload publication, even when negotiating
++ * an intent timed out. Only a published request can leave a late reply.
++ */
++static int ro_exchange(struct ro_battmgr *bm, u32 session, const void *frame,
++		       size_t len, u32 property, bool *submitted)
++{
++	const struct pmic_glink_hdr *hdr = frame;
++	u32 opcode = le32_to_cpu(hdr->opcode);
++	bool oem = le32_to_cpu(hdr->owner) == OEM_OWNER;
++	unsigned long flags;
++	int ret;
++
++	lockdep_assert_held(&bm->transaction);
++	*submitted = false;
++	spin_lock_irqsave(&bm->lock, flags);
++	if (!bm->running || !bm->up || bm->history->session != session)
++		ret = -ENODATA;
++	else if (bm->history->retired)
++		ret = -ENOTCONN;
++	else if (bm->sleep_prepared)
++		ret = -EHOSTDOWN;
++	else
++		ret = 0;
++	if (ret)
++		goto out;
++
++	reinit_completion(&bm->done);
++	if (opcode != OEM_SET)
++		bm->obs.starts++;
++	bm->opcode = opcode;
++	bm->property = property;
++	bm->scalar_result = 0;
++	bm->pending = true;
++	spin_unlock_irqrestore(&bm->lock, flags);
++
++	ret = pmic_glink_send_session(oem ? bm->oem : bm->client, session, frame, len);
++	if (!ret) {
++		*submitted = true;
++		if (!wait_for_completion_timeout(&bm->done, HZ))
++			ret = -ETIMEDOUT;
++	}
++
++	spin_lock_irqsave(&bm->lock, flags);
++	if (!bm->up || bm->history->session != session) {
++		ret = -ENODATA;
++	} else if (ret) {
++		bm->pending = false;
++		if (*submitted)
++			bm->history->retired = true;
++	} else {
++		ret = bm->error;
++	}
++out:
++	spin_unlock_irqrestore(&bm->lock, flags);
++	return ret;
++}
++
++static noinline int ro_send_oem_notify(struct ro_battmgr *bm, u32 session,
++				       u32 event, u32 value)
+ {
+ 	const struct ro_oem_notify frame = {
+ 		.hdr.owner = cpu_to_le32(OEM_OWNER),
+ 		.hdr.type = cpu_to_le32(PMIC_GLINK_REQ_RESP),
+ 		.hdr.opcode = cpu_to_le32(OEM_NOTIFY_OPCODE),
+ 		.event = cpu_to_le32(event),
++		.data[0] = cpu_to_le32(value),
+ 	};
+ 
+ 	return pmic_glink_send_session(bm->oem, session, &frame, sizeof(frame));
+ }
+ 
+ static noinline int ro_oem_set_u32(struct ro_battmgr *bm, u32 session,
+-				   u32 property, u32 value)
++				   u32 property, u32 value, bool *submitted)
+ {
+ 	struct ro_oem_set_request req = {
+ 		.hdr.owner = cpu_to_le32(OEM_OWNER),
+@@ -272,197 +357,167 @@ static noinline int ro_oem_set_u32(struct ro_battmgr *bm, u32 session,
+ 		.data = { [0] = cpu_to_le32(value) },
+ 		.size = cpu_to_le32(sizeof(__le32)),
+ 	};
+-	unsigned long flags;
+-	int ret;
+-
+-	guard(mutex)(&bm->transaction);
+-	spin_lock_irqsave(&bm->lock, flags);
+-	if (!bm->up || bm->retired) {
+-		spin_unlock_irqrestore(&bm->lock, flags);
+-		return -ENOTCONN;
+-	}
+-	reinit_completion(&bm->done);
+-	bm->opcode = OEM_SET;
+-	bm->property = property;
+-	bm->pending = true;
+-	spin_unlock_irqrestore(&bm->lock, flags);
+ 
+-	ret = pmic_glink_send_session(bm->oem, session, &req, sizeof(req));
+-	if (ret) {
+-		spin_lock_irqsave(&bm->lock, flags);
+-		bm->pending = false;
+-		spin_unlock_irqrestore(&bm->lock, flags);
+-		return ret;
+-	}
+-
+-	if (!wait_for_completion_timeout(&bm->done, HZ))
+-		ret = -ETIMEDOUT;
++	return ro_exchange(bm, session, &req, sizeof(req), property, submitted);
++}
+ 
+-	spin_lock_irqsave(&bm->lock, flags);
+-	if (ret) {
+-		/* No transaction ID. Never let a late reply satisfy a new request. */
+-		bm->pending = false;
+-		bm->retired = true;
+-	} else {
+-		ret = bm->error;
+-		if (!ret && bm->retired)
+-			ret = -ENOTCONN;
+-	}
+-	spin_unlock_irqrestore(&bm->lock, flags);
++static bool ro_can_run(struct ro_battmgr *bm)
++{
++	lockdep_assert_held(&bm->lock);
++	return bm->running && !bm->sleep_prepared && bm->up && !bm->history->retired;
++}
+ 
+-	return ret;
++static void ro_announce_schedule(struct ro_battmgr *bm)
++{
++	if (ro_can_run(bm) && bm->announce_enabled && !bm->history->announce_done)
++		queue_delayed_work(system_freezable_wq, &bm->announce, HZ);
+ }
+ 
+-/*
+- * Stock Honor GLINK handshake: announce AP OEM GLINK up (0x4e), push
+- * Buck + SC/HSC sysfs defaults over OEM_SET (0x10001) stopping on first
+- * error, then announce module readiness (0x4f) so SoCCP flushes OEM
+- * notifications after 3 s instead of 20 s.
++/* One command per transaction. The next normal poll can continue at the
++ * first unsent step after temporary backpressure, never at a sent SET.
+  */
+-static void ro_announce(struct work_struct *work)
++static bool ro_announce_step(struct ro_battmgr *bm, u32 session)
+ {
+-	struct ro_battmgr *bm = container_of(to_delayed_work(work),
+-					     struct ro_battmgr, announce);
+ 	struct ro_history *h = bm->history;
+ 	unsigned long flags;
+-	bool do_sync;
+-	u32 session, edge;
+-	size_t i;
++	bool ap, submitted, retry, more;
++	u32 i;
+ 	int ret;
+ 
++	guard(mutex)(&bm->transaction);
+ 	spin_lock_irqsave(&bm->lock, flags);
+-	if (!bm->announce_enabled || !bm->up || h->attempted) {
++	if (!ro_can_run(bm) || !bm->announce_enabled || h->announce_done ||
++	    h->session != session) {
+ 		spin_unlock_irqrestore(&bm->lock, flags);
+-		return;
++		return false;
++	}
++	ap = !h->attempted;
++	i = h->sync_done;
++	if (ap) {
++		h->attempts++;
++		h->result = -EINPROGRESS;
++	}
++	if (bm->charge_sync_enabled) {
++		h->sync_result = i < ARRAY_SIZE(ro_charge_sync_items) ? -EINPROGRESS : 0;
++		h->module_up_result = -EINPROGRESS;
+ 	}
+-	session = pmic_glink_session(bm->oem);
+-	edge = bm->obs.transitions;
+-	do_sync = bm->charge_sync_enabled;
+-	h->attempted = true;
+-	h->attempts++;
+-	h->result = -EINPROGRESS;
+-	h->sync_done = 0;
+-	h->sync_failed_prop = 0;
+-	h->sync_result = do_sync ? -EINPROGRESS : 0;
+-	h->module_up_result = do_sync ? -EINPROGRESS : 0;
+ 	spin_unlock_irqrestore(&bm->lock, flags);
+ 
+-	ret = ro_send_oem_notify(bm, session, OEM_EVENT_AP_UP);
++	if (ap || i == ARRAY_SIZE(ro_charge_sync_items)) {
++		ret = ro_send_oem_notify(bm, session, ap ? OEM_EVENT_AP_UP :
++					 OEM_EVENT_MODULE_UP, 0);
++		submitted = !ret;
++	} else {
++		ret = ro_oem_set_u32(bm, session, ro_charge_sync_items[i].property,
++				     ro_charge_sync_items[i].value, &submitted);
++	}
+ 
+ 	spin_lock_irqsave(&bm->lock, flags);
+-	if (bm->obs.transitions != edge) {
++	if (!bm->up || h->session != session) {
+ 		spin_unlock_irqrestore(&bm->lock, flags);
+-		return;
++		return false;
+ 	}
+-	h->result = ret;
+-	if (ret || !do_sync) {
+-		if (do_sync) {
++	retry = !submitted && (ret == -EBUSY || ret == -EAGAIN || ret == -ETIMEDOUT);
++	if (ap) {
++		h->attempted = submitted;
++		h->result = ret;
++		if (ret && bm->charge_sync_enabled) {
+ 			h->sync_result = -ECANCELED;
+ 			h->module_up_result = -ECANCELED;
+ 		}
+-		spin_unlock_irqrestore(&bm->lock, flags);
+-		return;
+-	}
+-	spin_unlock_irqrestore(&bm->lock, flags);
+-
+-	for (i = 0; i < ARRAY_SIZE(ro_charge_sync_items); i++) {
+-		spin_lock_irqsave(&bm->lock, flags);
+-		if (!bm->announce_enabled || bm->obs.transitions != edge) {
+-			if (bm->obs.transitions == edge) {
+-				h->sync_result = -ECANCELED;
+-				h->module_up_result = -ECANCELED;
+-			}
+-			spin_unlock_irqrestore(&bm->lock, flags);
+-			return;
+-		}
+-		spin_unlock_irqrestore(&bm->lock, flags);
+-
+-		ret = ro_oem_set_u32(bm, session,
+-				     ro_charge_sync_items[i].property,
+-				     ro_charge_sync_items[i].value);
+-
+-		spin_lock_irqsave(&bm->lock, flags);
+-		if (bm->obs.transitions != edge) {
+-			spin_unlock_irqrestore(&bm->lock, flags);
+-			return;
+-		}
++	} else if (i < ARRAY_SIZE(ro_charge_sync_items)) {
++		h->sync_failed_prop = ret ? ro_charge_sync_items[i].property : 0;
+ 		if (ret) {
+-			h->sync_failed_prop = ro_charge_sync_items[i].property;
+ 			h->sync_result = ret;
+ 			h->module_up_result = -ECANCELED;
+-			spin_unlock_irqrestore(&bm->lock, flags);
+-			return;
++		} else {
++			h->sync_done++;
+ 		}
+-		h->sync_done = i + 1;
+-		spin_unlock_irqrestore(&bm->lock, flags);
+-	}
+-
+-	spin_lock_irqsave(&bm->lock, flags);
+-	if (!bm->announce_enabled || bm->obs.transitions != edge) {
+-		if (bm->obs.transitions == edge) {
+-			h->sync_result = 0;
+-			h->module_up_result = -ECANCELED;
+-		}
+-		spin_unlock_irqrestore(&bm->lock, flags);
+-		return;
+-	}
+-	h->sync_result = 0;
+-	spin_unlock_irqrestore(&bm->lock, flags);
+-
+-	ret = ro_send_oem_notify(bm, session, OEM_EVENT_MODULE_UP);
+-
+-	spin_lock_irqsave(&bm->lock, flags);
+-	if (bm->obs.transitions == edge)
++	} else {
+ 		h->module_up_result = ret;
++	}
++	more = bm->charge_sync_enabled && i < ARRAY_SIZE(ro_charge_sync_items);
++	h->announce_done = ret ? !retry : !more;
+ 	spin_unlock_irqrestore(&bm->lock, flags);
++	return !ret && more;
+ }
+ 
+-/* Let RPMSG advertise intents after probe, as for the first gauge poll. */
+-static void ro_announce_schedule(struct ro_battmgr *bm)
++/*
++ * Stock Honor GLINK handshake: announce AP OEM GLINK up (0x4e), push
++ * Buck + SC/HSC sysfs defaults over OEM_SET (0x10001) stopping on first
++ * error, then announce module readiness (0x4f) so SoCCP flushes OEM
++ * notifications after 3 s instead of 20 s.
++ */
++static void ro_announce(struct work_struct *work)
+ {
+-	lockdep_assert_held(&bm->lock);
+-	if (bm->announce_enabled && bm->up && !bm->history->attempted)
+-		mod_delayed_work(system_freezable_wq, &bm->announce, HZ);
++	struct ro_battmgr *bm = container_of(to_delayed_work(work),
++					     struct ro_battmgr, announce);
++	u32 session = pmic_glink_session(bm->oem);
++
++	while (ro_announce_step(bm, session))
++		;
+ }
+ 
+-static void ro_announce_stop(void *data)
++static void ro_stop(void *data)
+ {
+ 	struct ro_battmgr *bm = data;
+ 	unsigned long flags;
+ 
+ 	spin_lock_irqsave(&bm->lock, flags);
+-	bm->announce_enabled = false;
++	bm->running = false;
++	if (bm->sleep_prepared) {
++		bm->sleep_prepared = false;
++		bm->history->wake_pending = false;
++		bm->history->wake_result = -ECANCELED;
++	}
+ 	spin_unlock_irqrestore(&bm->lock, flags);
+ 	cancel_delayed_work_sync(&bm->announce);
++	cancel_delayed_work_sync(&bm->poll);
+ }
+ 
+ static void ro_service(void *priv, int state)
+ {
+ 	struct ro_battmgr *bm = priv;
++	struct ro_history *h = bm->history;
++	bool up = state == SERVREG_SERVICE_STATE_UP;
+ 	unsigned long flags;
++	u32 session;
+ 
+ 	spin_lock_irqsave(&bm->lock, flags);
+-	if (bm->up != (state == SERVREG_SERVICE_STATE_UP)) {
+-		bm->obs.transitions++;
+-		if (bm->history) {
+-			bm->history->count = 0;
+-			bm->history->attempted = false;
+-			bm->history->result = 0;
+-			bm->history->sync_done = 0;
+-			bm->history->sync_failed_prop = 0;
+-			bm->history->sync_result = 0;
+-			bm->history->module_up_result = 0;
+-		}
+-	}
+-	if (state == SERVREG_SERVICE_STATE_UP) {
+-		bm->up = true;
+-		ro_announce_schedule(bm);
+-	} else if (bm->up) {
+-		bm->up = false;
+-		bm->retired = true;
++	/* Both owner IDs receive the same transition. */
++	if (bm->up == up)
++		goto out;
++
++	bm->obs.transitions++;
++	bm->up = up;
++	bm->obs.capacity_valid = false;
++	bm->obs.adapter_valid = false;
++	bm->last_online = -1;
++	bm->last_capacity = -1;
++	if (!up) {
+ 		if (bm->pending)
+ 			ro_finish(bm, -ENOTCONN);
++		goto out;
++	}
++
++	session = pmic_glink_session(bm->client);
++	if (h->session != session) {
++		h->session = session;
++		h->retired = false;
++		h->announce_done = false;
++		h->count = 0;
++		h->attempted = false;
++		h->result = 0;
++		h->sync_done = 0;
++		h->sync_failed_prop = 0;
++		h->sync_result = 0;
++		h->module_up_result = 0;
+ 	}
++	if (ro_can_run(bm)) {
++		ro_announce_schedule(bm);
++		mod_delayed_work(system_freezable_wq, &bm->poll, HZ);
++	}
++out:
+ 	spin_unlock_irqrestore(&bm->lock, flags);
+ }
+ 
+@@ -502,7 +557,7 @@ static void ro_observe(struct ro_battmgr *bm, const void *data, size_t len)
+ 	unsigned long flags;
+ 	u32 id, slot;
+ 
+-	if (!h || len != 528 || le32_to_cpu(hdr->owner) != OEM_OWNER ||
++	if (!bm->observe || len != 528 || le32_to_cpu(hdr->owner) != OEM_OWNER ||
+ 	    le32_to_cpu(hdr->opcode) != OEM_NOTIFY_OPCODE)
+ 		return;
+ 	id = le32_to_cpu(*event);
+@@ -529,6 +584,19 @@ static int ro_decode_oem_set(const void *data, size_t len)
+ 	return 0;
+ }
+ 
++static int ro_decode_scalar(struct ro_battmgr *bm, const struct ro_reply *reply, size_t len)
++{
++	if (len != sizeof(*reply) || le32_to_cpu(reply->property) != bm->property)
++		return -EPROTO;
++
++	bm->scalar_result = le32_to_cpu(reply->result);
++	if (bm->scalar_result)
++		return -EREMOTEIO;
++
++	bm->value = (s32)le32_to_cpu(reply->value);
++	return 0;
++}
++
+ static void ro_receive(const void *data, size_t len, void *priv)
+ {
+ 	const struct pmic_glink_hdr *hdr = data;
+@@ -559,21 +627,18 @@ static void ro_receive(const void *data, size_t len, void *priv)
+ 		error = ro_decode_gauge(bm, data, len);
+ 	else if (bm->opcode == OEM_SET)
+ 		error = ro_decode_oem_set(data, len);
+-	else if (len != sizeof(*reply) || le32_to_cpu(reply->property) != bm->property)
+-		error = -EPROTO;
+-	else if (le32_to_cpu(reply->result))
+-		error = -EREMOTEIO;
+ 	else
+-		bm->value = (s32)le32_to_cpu(reply->value);
++		error = ro_decode_scalar(bm, reply, len);
+ 
+ 	if (error == -EPROTO)
+-		bm->retired = true;
++		bm->history->retired = true;
+ 	ro_finish(bm, error);
+ out:
+ 	spin_unlock_irqrestore(&bm->lock, flags);
+ }
+ 
+-static int ro_transfer(struct ro_battmgr *bm, struct ro_request *req, int id, s32 *value)
++static int ro_transfer(struct ro_battmgr *bm, u32 session, struct ro_request *req,
++		       int id, s32 *value)
+ {
+ 	struct ro_oem_request gauge = {
+ 		.hdr.owner = cpu_to_le32(OEM_OWNER),
+@@ -584,39 +649,40 @@ static int ro_transfer(struct ro_battmgr *bm, struct ro_request *req, int id, s3
+ 	};
+ 	u32 opcode = req ? le32_to_cpu(req->hdr.opcode) : OEM_GET;
+ 	u32 property = req ? id : OEM_BATTERY;
++	u32 sample_error = 0;
+ 	unsigned long flags;
++	bool submitted;
+ 	int ret;
+ 
+-	lockdep_assert_held(&bm->transaction);
+-	spin_lock_irqsave(&bm->lock, flags);
+-	if (!bm->up || bm->retired) {
+-		ret = bm->retired ? -ENOTCONN : -ENODATA;
+-		spin_unlock_irqrestore(&bm->lock, flags);
+-		return ret;
+-	}
+-	reinit_completion(&bm->done);
+-	bm->obs.starts++;
+-	bm->opcode = opcode;
+-	bm->property = property;
+-	bm->pending = true;
+-	spin_unlock_irqrestore(&bm->lock, flags);
+-
+ 	if (req)
+-		ret = pmic_glink_send(bm->client, req, sizeof(*req));
++		ret = ro_exchange(bm, session, req, sizeof(*req), property, &submitted);
+ 	else
+-		ret = pmic_glink_send(bm->oem, &gauge, sizeof(gauge));
+-	if (!ret && !wait_for_completion_timeout(&bm->done, HZ))
+-		ret = -ETIMEDOUT;
++		ret = ro_exchange(bm, session, &gauge, sizeof(gauge), property, &submitted);
+ 
+ 	spin_lock_irqsave(&bm->lock, flags);
+-	if (ret) {
+-		/* No transaction ID. Never let a late reply satisfy a new GET. */
+-		bm->pending = false;
+-		bm->retired = true;
+-	} else {
+-		ret = bm->error;
+-		if (!ret && bm->retired)
+-			ret = -ENOTCONN;
++	if (!bm->up || bm->history->session != session) {
++		spin_unlock_irqrestore(&bm->lock, flags);
++		return -ENODATA;
++	}
++	if (!submitted && (ret == -ENOTCONN || ret == -EHOSTDOWN)) {
++		spin_unlock_irqrestore(&bm->lock, flags);
++		return ret;
++	}
++	if (submitted) {
++		/*
++		 * Only a matched, completed BATT_GET carries a sensor result.
++		 * The firmware also fills value on ADC failure. Never use it.
++		 */
++		if (ret == -EREMOTEIO && opcode == BATT_GET &&
++		    (id == BAT_TEMP_ID || id == BAT_VOLTAGE_ID)) {
++			struct ro_sample_error *obs = id == BAT_TEMP_ID ?
++				&bm->obs.temp : &bm->obs.voltage;
++
++			sample_error = bm->scalar_result;
++			obs->ns = ktime_get_boottime_ns();
++			obs->result = sample_error;
++			obs->count++;
++		}
+ 		if (!ret) {
+ 			if (req)
+ 				*value = bm->value;
+@@ -646,10 +712,17 @@ static int ro_transfer(struct ro_battmgr *bm, struct ro_request *req, int id, s3
+ 	bm->obs.last_error = ret;
+ 	spin_unlock_irqrestore(&bm->lock, flags);
+ 
+-	return ret;
++	if (sample_error)
++		pr_warn_ratelimited("YLP BATT_GET id=%u result=%#x rc=%d\n",
++				    property, sample_error, ret);
++
++	/* Keep the transport errno above, but distinguish a missing intent
++	 * from an unanswered GET for power-supply consumers.
++	 */
++	return !submitted && ret == -ETIMEDOUT ? -EAGAIN : ret;
+ }
+ 
+-static int ro_query(struct ro_battmgr *bm, bool usb, int id, s32 *value)
++static int ro_query(struct ro_battmgr *bm, u32 session, bool usb, int id, s32 *value)
+ {
+ 	u32 opcode = usb ? USB_GET : BATT_GET;
+ 	struct ro_request req = {
+@@ -659,7 +732,7 @@ static int ro_query(struct ro_battmgr *bm, bool usb, int id, s32 *value)
+ 		.property = cpu_to_le32(id),
+ 	};
+ 
+-	return ro_transfer(bm, &req, id, value);
++	return ro_transfer(bm, session, &req, id, value);
+ }
+ 
+ /* YLP-W00 can report DISCHARGING while its direct charger raises the
+@@ -667,7 +740,7 @@ static int ro_query(struct ro_battmgr *bm, bool usb, int id, s32 *value)
+  * path. Standard USB input current reads zero there. Never interpret
+  * online or the negotiated voltage alone as a charging indication.
+  */
+-static void ro_charge_status(struct ro_battmgr *bm, s32 *status)
++static void ro_charge_status(struct ro_battmgr *bm, u32 session, s32 *status)
+ {
+ 	struct ro_charge *c = &bm->charge;
+ 	s32 online, uv, counter;
+@@ -676,13 +749,13 @@ static void ro_charge_status(struct ro_battmgr *bm, s32 *status)
+ 	if (*status != POWER_SUPPLY_STATUS_CHARGING &&
+ 	    *status != POWER_SUPPLY_STATUS_DISCHARGING)
+ 		goto clear;
+-	if (ro_query(bm, true, USB_ONLINE_ID, &online) || online != 1)
++	if (ro_query(bm, session, true, USB_ONLINE_ID, &online) || online != 1)
+ 		goto clear;
+ 	if (*status == POWER_SUPPLY_STATUS_DISCHARGING &&
+-	    (ro_query(bm, true, USB_VOLTAGE_ID, &uv) || uv < YLP_DIRECT_MIN_UV))
++	    (ro_query(bm, session, true, USB_VOLTAGE_ID, &uv) || uv < YLP_DIRECT_MIN_UV))
+ 		goto clear;
+-	if (ro_query(bm, false, BAT_COUNTER_ID, &counter) || counter <= 0 ||
+-	    ro_query(bm, true, USB_ONLINE_ID, &online) || online != 1)
++	if (ro_query(bm, session, false, BAT_COUNTER_ID, &counter) || counter <= 0 ||
++	    ro_query(bm, session, true, USB_ONLINE_ID, &online) || online != 1)
+ 		goto clear;
+ 
+ 	now = ktime_get_boottime_seconds();
+@@ -701,28 +774,50 @@ static void ro_charge_status(struct ro_battmgr *bm, s32 *status)
+ 	*c = (struct ro_charge){};
+ }
+ 
+-static int ro_get(struct ro_battmgr *bm, bool usb, int id, s32 *value)
++static int ro_get(struct ro_battmgr *bm, u32 session, bool usb, int id, s32 *value)
+ {
+ 	int ret;
+ 
+ 	guard(mutex)(&bm->transaction);
++	if (pmic_glink_session(bm->client) != session)
++		return -ENODATA;
++	if (bm->charge_session != session) {
++		bm->charge = (struct ro_charge){};
++		bm->charge_session = session;
++	}
++
+ 	/* Keep the direct-charge trend detector on its measured scalar ABI. */
+ 	if (!usb && (id == BAT_CAPACITY_ID || id == BAT_COUNTER_ID))
+-		ret = ro_transfer(bm, NULL, id, value);
++		ret = ro_transfer(bm, session, NULL, id, value);
+ 	else
+-		ret = ro_query(bm, usb, id, value);
++		ret = ro_query(bm, session, usb, id, value);
++	/*
++	 * A completed sensor rejection says nothing about cable continuity.
++	 * Keep the measured trend, but never reuse a temperature or voltage.
++	 */
++	if (!usb && (id == BAT_TEMP_ID || id == BAT_VOLTAGE_ID) &&
++	    ret == -EREMOTEIO && bm->scalar_result)
++		return ret;
++
+ 	/* The USB watcher also sees cable gaps between desktop reads. */
+ 	if (ret || (usb && id == USB_ONLINE_ID && *value != 1))
+ 		bm->charge = (struct ro_charge){};
+ 	else if (!usb && id == BAT_STATUS_ID)
+-		ro_charge_status(bm, value);
++		ro_charge_status(bm, session, value);
++
++	/* Optional status samples must not combine two service lifetimes. */
++	if (!ret) {
++		guard(spinlock_irq)(&bm->lock);
+ 
++		if (!bm->up || bm->history->session != session)
++			return -ENODATA;
++	}
+ 	return ret;
+ }
+ 
+-static int ro_get_property(struct power_supply *psy,
+-			   enum power_supply_property prop,
+-			   union power_supply_propval *val)
++static int ro_read_property(struct power_supply *psy, u32 session,
++			    enum power_supply_property prop,
++			    union power_supply_propval *val)
+ {
+ 	bool usb = psy->desc->type == POWER_SUPPLY_TYPE_USB;
+ 	struct ro_battmgr *bm = power_supply_get_drvdata(psy);
+@@ -732,7 +827,7 @@ static int ro_get_property(struct power_supply *psy,
+ 	id = ro_property(usb, prop);
+ 	if (id < 0)
+ 		return id;
+-	ret = ro_get(bm, usb, id, &raw);
++	ret = ro_get(bm, session, usb, id, &raw);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -770,6 +865,15 @@ static int ro_get_property(struct power_supply *psy,
+ 	return 0;
+ }
+ 
++static int ro_get_property(struct power_supply *psy,
++			   enum power_supply_property prop,
++			   union power_supply_propval *val)
++{
++	struct ro_battmgr *bm = power_supply_get_drvdata(psy);
++
++	return ro_read_property(psy, pmic_glink_session(bm->client), prop, val);
++}
++
+ static const enum power_supply_property ro_bat_props[] = {
+ 	POWER_SUPPLY_PROP_STATUS,
+ 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
+@@ -809,38 +913,49 @@ static const struct power_supply_desc ro_usb = {
+ /*
+  * UPower polls the battery but relies on change events for line power.
+  * Sample through the same validated GET path even when no cable is present.
+- * Only this worker owns the last announced values. Never query from the
+- * GLINK callback or use an error as an unplug or empty battery event.
++ * A service edge invalidates both last values. Never query from the GLINK
++ * callback or use an error as an unplug or empty battery event.
+  */
+ static void ro_poll(struct work_struct *work)
+ {
+ 	struct ro_battmgr *bm = container_of(to_delayed_work(work),
+ 					     struct ro_battmgr, poll);
+-	union power_supply_propval val;
++	union power_supply_propval online = {}, capacity = {};
+ 	bool usb_changed = false, bat_changed = false;
+-	int ret;
++	unsigned long flags;
++	u32 session;
++	int usb, bat;
+ 
+-	ret = ro_get_property(bm->usb, POWER_SUPPLY_PROP_ONLINE, &val);
+-	if (ret == -ENOTCONN)
+-		return;
+-	if (!ret && bm->last_online != val.intval) {
+-		bm->last_online = val.intval;
++	spin_lock_irqsave(&bm->lock, flags);
++	if (!ro_can_run(bm))
++		goto out;
++	session = bm->history->session;
++	spin_unlock_irqrestore(&bm->lock, flags);
++
++	usb = ro_read_property(bm->usb, session, POWER_SUPPLY_PROP_ONLINE, &online);
++	bat = ro_read_property(bm->bat, session, POWER_SUPPLY_PROP_CAPACITY, &capacity);
++
++	spin_lock_irqsave(&bm->lock, flags);
++	if (!ro_can_run(bm) || bm->history->session != session)
++		goto out;
++	if (!usb && bm->last_online != online.intval) {
++		bm->last_online = online.intval;
+ 		usb_changed = true;
+ 	}
+-
+-	ret = ro_get_property(bm->bat, POWER_SUPPLY_PROP_CAPACITY, &val);
+-	if (!ret && bm->last_capacity != val.intval) {
+-		bm->last_capacity = val.intval;
++	if (!bat && bm->last_capacity != capacity.intval) {
++		bm->last_capacity = capacity.intval;
+ 		bat_changed = true;
+ 	}
+ 
++	if (!usb || !bat)
++		ro_announce_schedule(bm);
++	queue_delayed_work(system_freezable_wq, &bm->poll, 15 * HZ);
++out:
++	spin_unlock_irqrestore(&bm->lock, flags);
+ 	if (usb_changed)
+ 		power_supply_changed(bm->usb);
+ 	if (usb_changed || bat_changed)
+ 		power_supply_changed(bm->bat);
+-
+-	if (ret != -ENOTCONN)
+-		queue_delayed_work(system_freezable_wq, &bm->poll, 15 * HZ);
+ }
+ 
+ static ssize_t soccp_events_show(struct device *dev, struct device_attribute *attr, char *buf)
+@@ -867,6 +982,10 @@ static ssize_t soccp_events_show(struct device *dev, struct device_attribute *at
+ 			   snapshot.sync_done, ARRAY_SIZE(ro_charge_sync_items),
+ 			   snapshot.sync_failed_prop, snapshot.sync_result,
+ 			   snapshot.module_up_result);
++	n += sysfs_emit_at(buf, n,
++			   "sleep_session=%u sleep_tx=%u wake_tx=%u pending=%u sleep_rc=%d wake_rc=%d\n",
++			   snapshot.sleep_session, snapshot.sleep_count, snapshot.wake_count,
++			   snapshot.wake_pending, snapshot.sleep_result, snapshot.wake_result);
+ 	i = snapshot.count > OEM_HISTORY ? snapshot.count - OEM_HISTORY : 0;
+ 	for (; i < snapshot.count; i++) {
+ 		slot = i % OEM_HISTORY;
+@@ -894,16 +1013,17 @@ static ssize_t telemetry_state_show(struct device *dev,
+ 	spin_lock_irqsave(&bm->lock, flags);
+ 	obs = bm->obs;
+ 	up = bm->up;
+-	retired = bm->retired;
++	retired = bm->history->retired;
+ 	pending = bm->pending;
+ 	spin_unlock_irqrestore(&bm->lock, flags);
+ 
+ 	return sysfs_emit(buf,
+-			  "up=%u retired=%u pending=%u transitions=%u starts=%u replies=%u failures=%u last_op=%#x last_id=%u last_errno=%d adapter_valid=%u adapter_raw=%u capacity_valid=%u capacity_raw=%u\n",
++			  "up=%u retired=%u pending=%u transitions=%u starts=%u replies=%u failures=%u last_op=%#x last_id=%u last_errno=%d adapter_valid=%u adapter_raw=%u capacity_valid=%u capacity_raw=%u temp_errors=%u temp_result=%#x temp_error_ns=%llu voltage_errors=%u voltage_result=%#x voltage_error_ns=%llu\n",
+ 			  up, retired, pending, obs.transitions, obs.starts, obs.replies,
+ 			  obs.failures, obs.last_opcode, obs.last_property, obs.last_error,
+ 			  obs.adapter_valid, obs.adapter_raw, obs.capacity_valid,
+-			  obs.capacity_raw);
++			  obs.capacity_raw, obs.temp.count, obs.temp.result, obs.temp.ns,
++			  obs.voltage.count, obs.voltage.result, obs.voltage.ns);
+ }
+ 
+ /* Honor exposes a separate source classification. Never use it as a PDO. */
+@@ -916,7 +1036,7 @@ static ssize_t oem_gauge_show(struct device *dev, struct device_attribute *attr,
+ 	bool valid;
+ 
+ 	spin_lock_irqsave(&bm->lock, flags);
+-	valid = bm->up && !bm->retired && bm->obs.capacity_valid;
++	valid = bm->up && !bm->history->retired && bm->obs.capacity_valid;
+ 	soc = bm->soc;
+ 	counter = bm->counter_mah;
+ 	full = bm->full_mah;
+@@ -937,7 +1057,7 @@ static ssize_t usb_real_type_raw_show(struct device *dev,
+ 	s32 raw;
+ 	int ret;
+ 
+-	ret = ro_get(bm, true, USB_REAL_ID, &raw);
++	ret = ro_get(bm, pmic_glink_session(bm->client), true, USB_REAL_ID, &raw);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -954,11 +1074,20 @@ static struct attribute *ro_attrs[] = {
+ };
+ ATTRIBUTE_GROUPS(ro);
+ 
++/* A local driver rebind is not a new controller session. One history
++ * belongs to the single battery service of this platform device.
++ */
++static void ro_release_history(struct device *dev, void *res)
++{
++}
++
+ static int ro_probe(struct auxiliary_device *aux, const struct auxiliary_device_id *id)
+ {
+ 	struct device *dev = &aux->dev;
+ 	struct power_supply_config cfg = {};
++	struct ro_history *history;
+ 	struct ro_battmgr *bm;
++	unsigned long flags;
+ 	int ret;
+ 
+ 	bm = devm_kzalloc(dev, sizeof(*bm), GFP_KERNEL);
+@@ -968,8 +1097,12 @@ static int ro_probe(struct auxiliary_device *aux, const struct auxiliary_device_
+ 	spin_lock_init(&bm->lock);
+ 	init_completion(&bm->done);
+ 	INIT_DELAYED_WORK(&bm->announce, ro_announce);
+-	if (observe_soccp && of_machine_is_compatible("honor,ylp-w00"))
+-		bm->history = devm_kzalloc(dev, sizeof(*bm->history), GFP_KERNEL);
++	INIT_DELAYED_WORK(&bm->poll, ro_poll);
++	history = devres_alloc(ro_release_history, sizeof(*history), GFP_KERNEL);
++	if (!history)
++		return -ENOMEM;
++	bm->observe = observe_soccp && of_machine_is_compatible("honor,ylp-w00");
++	bm->history = devres_get(dev->parent, history, NULL, NULL);
+ 	bm->client = devm_pmic_glink_client_alloc(dev, PMIC_GLINK_OWNER_BATTMGR,
+ 						  ro_receive, ro_service, bm);
+ 	if (IS_ERR(bm->client))
+@@ -989,34 +1122,79 @@ static int ro_probe(struct auxiliary_device *aux, const struct auxiliary_device_
+ 	if (IS_ERR(bm->usb))
+ 		return PTR_ERR(bm->usb);
+ 
+-	/* Cancel synchronously before either supply or the client is freed. */
+-	ret = devm_delayed_work_autocancel(dev, &bm->poll, ro_poll);
++	/* Neither worker may start until both supplies and cleanup exist. */
++	ret = devm_add_action_or_reset(dev, ro_stop, bm);
+ 	if (ret)
+ 		return ret;
+-	if (bm->history) {
+-		if (devm_device_add_group(dev, &soccp_group)) {
+-			dev_warn(dev, "SoCCP notification history unavailable\n");
+-		} else if (soccp_link_up && !devm_add_action(dev, ro_announce_stop, bm)) {
+-			guard(spinlock_irq)(&bm->lock);
+-			bm->announce_enabled = true;
+-			bm->charge_sync_enabled = soccp_charge_sync;
+-			ro_announce_schedule(bm);
+-		}
++
++	if (bm->observe && devm_device_add_group(dev, &soccp_group))
++		dev_warn(dev, "SoCCP notification history unavailable\n");
++
++	spin_lock_irqsave(&bm->lock, flags);
++	/* Preserve the explicit opt-out, independently of sysfs creation. */
++	bm->announce_enabled = bm->observe && soccp_link_up;
++	bm->charge_sync_enabled = soccp_charge_sync;
++	bm->running = true;
++	if (ro_can_run(bm)) {
++		ro_announce_schedule(bm);
++		queue_delayed_work(system_freezable_wq, &bm->poll, HZ);
+ 	}
+-	bm->last_online = -1;
+-	bm->last_capacity = -1;
+-	queue_delayed_work(system_freezable_wq, &bm->poll, HZ);
++	spin_unlock_irqrestore(&bm->lock, flags);
+ 	return 0;
+ }
+ 
+ static void ro_shutdown(struct auxiliary_device *aux)
+ {
+-	struct ro_battmgr *bm = dev_get_drvdata(&aux->dev);
++	ro_stop(dev_get_drvdata(&aux->dev));
++}
+ 
+-	ro_announce_stop(bm);
++/* YLP-W00 sends neither 0x0f edge. Gate local queries over s2idle and
++ * reopen them on both resume and rollback, even if the service changed.
++ */
++static int ro_prepare(struct device *dev)
++{
++	struct ro_battmgr *bm = dev_get_drvdata(dev);
++	struct ro_history *h = bm->history;
++
++	if (pm_suspend_target_state != PM_SUSPEND_TO_IDLE ||
++	    !bm->announce_enabled || !bm->charge_sync_enabled)
++		return 0;
++
++	{
++		guard(mutex)(&bm->transaction);
++		guard(spinlock_irq)(&bm->lock);
++		bm->sleep_prepared = true;
++		h->sleep_session = bm->up ? h->session : 0;
++		h->sleep_result = 0;
++		h->wake_pending = true;
++		h->wake_result = -EINPROGRESS;
++	}
+ 	cancel_delayed_work_sync(&bm->poll);
++	cancel_delayed_work_sync(&bm->announce);
++	return 0;
++}
++
++static void ro_complete(struct device *dev)
++{
++	struct ro_battmgr *bm = dev_get_drvdata(dev);
++
++	guard(spinlock_irq)(&bm->lock);
++	if (!bm->sleep_prepared)
++		return;
++	bm->sleep_prepared = false;
++	bm->history->wake_result = 0;
++	bm->history->wake_pending = false;
++	if (ro_can_run(bm)) {
++		ro_announce_schedule(bm);
++		mod_delayed_work(system_freezable_wq, &bm->poll, 0);
++	}
+ }
+ 
++static const struct dev_pm_ops ro_pm_ops = {
++	.prepare = ro_prepare,
++	.complete = ro_complete,
++};
++
+ static const struct auxiliary_device_id ro_id[] = {
+ 	{ .name = "pmic_glink.power-supply" },
+ 	{}
+@@ -1029,6 +1207,7 @@ static struct auxiliary_driver ro_driver = {
+ 	.shutdown = ro_shutdown,
+ 	.id_table = ro_id,
+ 	.driver.dev_groups = ro_groups,
++	.driver.pm = pm_sleep_ptr(&ro_pm_ops),
+ };
+ module_auxiliary_driver(ro_driver);
+ 
+diff --git a/drivers/soc/qcom/pmic_glink.c b/drivers/soc/qcom/pmic_glink.c
+index ca5c96bbfc0fe98ce98168007df7ea757414d4bd..08f5e2d00690b89b6030fc0ebe75bb11cf0fba88 100644
+--- a/drivers/soc/qcom/pmic_glink.c
++++ b/drivers/soc/qcom/pmic_glink.c
+@@ -194,10 +194,16 @@ static int pmic_glink_rpmsg_callback(struct rpmsg_device *rpdev, void *data,
+ 	hdr = data;
+ 
+ 	spin_lock_irqsave(&pg->client_lock, flags);
++	if (IS_ENABLED(CONFIG_BATTERY_QCOM_YLP_RO) &&
++	    (pg->client_state != SERVREG_SERVICE_STATE_UP ||
++	     READ_ONCE(pg->ept) != rpdev->ept))
++		goto unlock;
++
+ 	list_for_each_entry(client, &pg->clients, node) {
+ 		if (client->id == le32_to_cpu(hdr->owner))
+ 			client->cb(data, len, client->priv);
+ 	}
++unlock:
+ 	spin_unlock_irqrestore(&pg->client_lock, flags);
+ 
+ 	return 0;
+@@ -254,13 +260,13 @@ static void pmic_glink_state_notify_clients(struct pmic_glink *pg)
+ 	}
+ 
+ 	if (new_state != pg->client_state) {
++		spin_lock_irqsave(&pg->client_lock, flags);
+ 		if (new_state == SERVREG_SERVICE_STATE_UP)
+ 			WRITE_ONCE(pg->session, pg->session + 1);
+-		spin_lock_irqsave(&pg->client_lock, flags);
++		pg->client_state = new_state;
+ 		list_for_each_entry(client, &pg->clients, node)
+ 			client->pdr_notify(client->priv, new_state);
+ 		spin_unlock_irqrestore(&pg->client_lock, flags);
+-		pg->client_state = new_state;
+ 	}
+ }
+ 
+@@ -284,13 +290,28 @@ static int pmic_glink_rpmsg_probe(struct rpmsg_device *rpdev)
+ 		return dev_err_probe(&rpdev->dev, -EPROBE_DEFER,
+ 				     "no pmic_glink device to attach to\n");
+ 
++	guard(mutex)(&pg->state_lock);
++	if (IS_ENABLED(CONFIG_BATTERY_QCOM_YLP_RO)) {
++		struct device_link *link;
++
++		if (pg->ept)
++			return -EBUSY;
++
++		/* The endpoint and the devm provider live on different buses.
++		 * Drain rpmsg (including its callback) before supplier removal
++		 * and reprobe the consumer when the supplier returns.
++		 */
++		link = device_link_add(&rpdev->dev, pg->dev, DL_FLAG_AUTOPROBE_CONSUMER);
++		if (!link)
++			return dev_err_probe(&rpdev->dev, -EINVAL,
++					     "cannot link PMIC GLINK supplier\n");
++		if (READ_ONCE(link->status) != DL_STATE_CONSUMER_PROBE)
++			return -EPROBE_DEFER;
++	}
++
+ 	dev_set_drvdata(&rpdev->dev, pg);
+ 	pg->pdr_available = rpdev->id.driver_data;
+-
+-	guard(mutex)(&pg->state_lock);
+-	if (IS_ENABLED(CONFIG_BATTERY_QCOM_YLP_RO) && pg->ept)
+-		return -EBUSY;
+-	pg->ept = rpdev->ept;
++	WRITE_ONCE(pg->ept, rpdev->ept);
+ 	if (!pg->pdr_available)
+ 		pg->pdr_state = SERVREG_SERVICE_STATE_UP;
+ 	pmic_glink_state_notify_clients(pg);
+@@ -304,11 +325,14 @@ static void pmic_glink_rpmsg_remove(struct rpmsg_device *rpdev)
+ 
+ 	guard(mutex)(&__pmic_glink_lock);
+ 	pg = __pmic_glink;
+-	if (!pg)
++	if (!pg || pg != dev_get_drvdata(&rpdev->dev))
+ 		return;
+ 
+ 	guard(mutex)(&pg->state_lock);
+-	pg->ept = NULL;
++	if (pg->ept != rpdev->ept)
++		return;
++
++	WRITE_ONCE(pg->ept, NULL);
+ 	if (!pg->pdr_available)
+ 		pg->pdr_state = SERVREG_SERVICE_STATE_DOWN;
+ 	pmic_glink_state_notify_clients(pg);
+@@ -422,6 +446,11 @@ static void pmic_glink_remove(struct platform_device *pdev)
+ {
+ 	struct pmic_glink *pg = dev_get_drvdata(&pdev->dev);
+ 
++	mutex_lock(&__pmic_glink_lock);
++	if (__pmic_glink == pg)
++		__pmic_glink = NULL;
++	mutex_unlock(&__pmic_glink_lock);
++
+ 	if (pg->pdr)
+ 		pdr_handle_release(pg->pdr);
+ 
+@@ -431,9 +460,6 @@ static void pmic_glink_remove(struct platform_device *pdev)
+ 		pmic_glink_del_aux_device(pg, &pg->altmode_aux);
+ 	if (pg->data->client_mask & BIT(PMIC_GLINK_CLIENT_UCSI))
+ 		pmic_glink_del_aux_device(pg, &pg->ucsi_aux);
+-
+-	guard(mutex)(&__pmic_glink_lock);
+-	__pmic_glink = NULL;
+ }
+ 
+ static const struct pmic_glink_data pmic_glink_adsp_data = {
+diff --git a/drivers/thermal/qcom/qcom-spmi-temp-alarm.c b/drivers/thermal/qcom/qcom-spmi-temp-alarm.c
+index 9fb63fa36fa7309dd722f5a9d9a985a589c10e89..7dfd78b91f77c6e44823a443f2729fa5ae632063 100644
+--- a/drivers/thermal/qcom/qcom-spmi-temp-alarm.c
++++ b/drivers/thermal/qcom/qcom-spmi-temp-alarm.c
+@@ -277,33 +277,23 @@ static int qpnp_tm_update_temp_no_adc(struct qpnp_tm_chip *chip)
+ static int qpnp_tm_get_temp(struct thermal_zone_device *tz, int *temp)
+ {
+ 	struct qpnp_tm_chip *chip = thermal_zone_device_priv(tz);
+-	int ret, mili_celsius;
++	int ret;
+ 
+ 	if (!temp)
+ 		return -EINVAL;
++	/* Pair with qpnp_tm_init() before reading the initial alarm state. */
++	if (!smp_load_acquire(&chip->initialized))
++		return -EAGAIN;
++	if (chip->adc)
++		return iio_read_channel_processed(chip->adc, temp);
+ 
+-	if (!chip->initialized) {
+-		*temp = DEFAULT_TEMP;
+-		return 0;
+-	}
+-
+-	if (!chip->adc) {
+-		mutex_lock(&chip->lock);
+-		ret = qpnp_tm_update_temp_no_adc(chip);
+-		mutex_unlock(&chip->lock);
+-		if (ret < 0)
+-			return ret;
+-	} else {
+-		ret = iio_read_channel_processed(chip->adc, &mili_celsius);
+-		if (ret < 0)
+-			return ret;
+-
+-		chip->temp = mili_celsius;
+-	}
+-
+-	*temp = chip->temp;
++	mutex_lock(&chip->lock);
++	ret = qpnp_tm_update_temp_no_adc(chip);
++	if (!ret)
++		*temp = chip->temp;
++	mutex_unlock(&chip->lock);
+ 
+-	return 0;
++	return ret;
+ }
+ 
+ static int qpnp_tm_update_critical_trip_temp(struct qpnp_tm_chip *chip,
+@@ -749,10 +739,13 @@ static int qpnp_tm_init(struct qpnp_tm_chip *chip)
+ 	/* Enable the thermal alarm PMIC module in always-on mode. */
+ 	reg = ALARM_CTRL_FORCE_ENABLE;
+ 	ret = qpnp_tm_write(chip, QPNP_TM_REG_ALARM_CTRL, reg);
++	if (ret)
++		return ret;
+ 
+-	chip->initialized = true;
++	/* Publish initialized thresholds to concurrent get_temp() callers. */
++	smp_store_release(&chip->initialized, true);
+ 
+-	return ret;
++	return 0;
+ }
+ 
+ static int qpnp_tm_probe(struct platform_device *pdev)
+@@ -789,9 +782,9 @@ static int qpnp_tm_probe(struct platform_device *pdev)
+ 	chip->adc = devm_iio_channel_get(&pdev->dev, "thermal");
+ 	if (IS_ERR(chip->adc)) {
+ 		ret = PTR_ERR(chip->adc);
++		if (ret != -ENODEV || of_property_present(node, "io-channels"))
++			return dev_err_probe(&pdev->dev, ret, "failed to get thermal ADC\n");
+ 		chip->adc = NULL;
+-		if (ret == -EPROBE_DEFER)
+-			return ret;
+ 	}
+ 
+ 	chip->base = res;
+@@ -861,8 +854,7 @@ static int qpnp_tm_probe(struct platform_device *pdev)
+ 
+ 	/*
+ 	 * Register the sensor before initializing the hardware to be able to
+-	 * read the trip points. get_temp() returns the default temperature
+-	 * before the hardware initialization is completed.
++	 * read the trip points. Request a recheck until the alarm is enabled.
+ 	 */
+ 	chip->tz_dev = devm_thermal_of_zone_register(
+ 		&pdev->dev, 0, chip, chip->data->ops);
+diff --git a/drivers/thermal/qcom/tsens.c b/drivers/thermal/qcom/tsens.c
+index ce47fdb6e564c1228b3cb63a3c816b29511d1901..da0abef872e7d7d2ea19e877e39886996ca7c6d4 100644
+--- a/drivers/thermal/qcom/tsens.c
++++ b/drivers/thermal/qcom/tsens.c
+@@ -933,7 +933,7 @@ static const struct regmap_config tsens_srot_config = {
+ 	.reg_stride	= 4,
+ };
+ 
+-int __init init_common(struct tsens_priv *priv)
++int init_common(struct tsens_priv *priv)
+ {
+ 	void __iomem *tm_base, *srot_base;
+ 	struct device *dev = priv->dev;
+@@ -1114,10 +1114,6 @@ int __init init_common(struct tsens_priv *priv)
+ 
+ 	spin_lock_init(&priv->ul_lock);
+ 
+-	/* VER_0 interrupt doesn't need to be enabled */
+-	if (tsens_version(priv) >= VER_0_1)
+-		tsens_enable_irq(priv);
+-
+ err_put_device:
+ 	put_device(&op->dev);
+ 	return ret;
+@@ -1298,7 +1294,8 @@ static int tsens_register_irq(struct tsens_priv *priv, char *irqname,
+ 	if (irq < 0) {
+ 		ret = irq;
+ 		/* For old DTs with no IRQ defined */
+-		if (irq == -ENXIO)
++		if (irq == -ENXIO &&
++		    of_property_match_string(pdev->dev.of_node, "interrupt-names", irqname) < 0)
+ 			ret = 0;
+ 	} else {
+ 		/* VER_0 interrupt is TRIGGER_RISING, VER_0_1 and up is ONESHOT */
+@@ -1389,8 +1386,14 @@ static int tsens_register(struct tsens_priv *priv)
+ 		tzd = devm_thermal_of_zone_register(priv->dev, priv->sensor[i].hw_id,
+ 						    &priv->sensor[i],
+ 						    &tsens_of_ops);
+-		if (IS_ERR(tzd))
+-			continue;
++		if (IS_ERR(tzd)) {
++			/* The DT can omit individual hardware channels. */
++			if (PTR_ERR(tzd) == -ENODEV)
++				continue;
++			return dev_err_probe(priv->dev, PTR_ERR(tzd),
++					     "Failed to register thermal sensor %d\n",
++					     priv->sensor[i].hw_id);
++		}
+ 		priv->sensor[i].tzd = tzd;
+ 		if (priv->ops->enable)
+ 			priv->ops->enable(priv, i);
+@@ -1427,6 +1430,10 @@ static int tsens_register(struct tsens_priv *priv)
+ 		}
+ 	}
+ 
++	/* Enable delivery only once the zones and handlers are in place. */
++	if (!ret && tsens_version(priv) >= VER_0_1)
++		ret = tsens_enable_irq(priv);
++
+ 	return ret;
+ }
+ 
+@@ -1481,8 +1488,6 @@ static int tsens_probe(struct platform_device *pdev)
+ 
+ 	platform_set_drvdata(pdev, priv);
+ 
+-	device_init_wakeup(dev, !data->no_irq_wake);
+-
+ 	if (!priv->ops || !priv->ops->init || !priv->ops->get_temp)
+ 		return -EINVAL;
+ 
+@@ -1499,6 +1504,18 @@ static int tsens_probe(struct platform_device *pdev)
+ 					     __func__);
+ 	}
+ 
++	if (!data->no_irq_wake && !device_can_wakeup(dev)) {
++		ret = device_init_wakeup(dev, true);
++		if (ret) {
++			device_set_wakeup_capable(dev, false);
++			return ret;
++		}
++
++		ret = devm_add_action_or_reset(dev, device_disable_wakeup, dev);
++		if (ret)
++			return ret;
++	}
++
+ 	ret = tsens_register(priv);
+ 	if (!ret)
+ 		tsens_debug_init(pdev);

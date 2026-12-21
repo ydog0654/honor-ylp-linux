@@ -1,0 +1,724 @@
+diff --git a/Documentation/devicetree/bindings/phy/qcom,m31-eusb2-phy.yaml b/Documentation/devicetree/bindings/phy/qcom,m31-eusb2-phy.yaml
+index 613fa5cfe9a70faa00330c72393ed0123309a84a..8ac63677852b8c75ebd4883d5e97a8a9cb647338 100644
+--- a/Documentation/devicetree/bindings/phy/qcom,m31-eusb2-phy.yaml
++++ b/Documentation/devicetree/bindings/phy/qcom,m31-eusb2-phy.yaml
+@@ -47,6 +47,9 @@ properties:
+     description:
+       Phandle to eUSB2 repeater
+ 
++  vdd-refgen-supply:
++    description: Supply for the PHY reference generator, separate from the PLL.
++
+   vdd-supply:
+     description:
+       Phandle to 0.88V regulator supply to PHY digital circuit.
+diff --git a/Documentation/devicetree/bindings/phy/qcom,sc8280xp-qmp-ufs-phy.yaml b/Documentation/devicetree/bindings/phy/qcom,sc8280xp-qmp-ufs-phy.yaml
+index 10435a0b523080e1043ed670edf5ac7080f306cd..e2995cf517c46514545661bfa930d1124621199d 100644
+--- a/Documentation/devicetree/bindings/phy/qcom,sc8280xp-qmp-ufs-phy.yaml
++++ b/Documentation/devicetree/bindings/phy/qcom,sc8280xp-qmp-ufs-phy.yaml
+@@ -91,6 +91,9 @@ properties:
+ 
+   vdda-pll-supply: true
+ 
++  vdda-refgen-supply:
++    description: Analog supply for the PHY reference generator.
++
+   "#clock-cells":
+     const: 1
+ 
+diff --git a/drivers/phy/qualcomm/phy-qcom-eusb2-repeater.c b/drivers/phy/qualcomm/phy-qcom-eusb2-repeater.c
+index 85d50efb5f280d054b0d1dda3ce32044d97238c4..d039d9de0d96230f91c778cada8022c160bdf598 100644
+--- a/drivers/phy/qualcomm/phy-qcom-eusb2-repeater.c
++++ b/drivers/phy/qualcomm/phy-qcom-eusb2-repeater.c
+@@ -3,6 +3,7 @@
+  * Copyright (c) 2023, Linaro Limited
+  */
+ 
++#include <linux/delay.h>
+ #include <linux/module.h>
+ #include <linux/platform_device.h>
+ #include <linux/regulator/consumer.h>
+@@ -67,7 +68,8 @@ struct eusb2_repeater {
+ 	struct phy *phy;
+ 	struct regulator_bulk_data *vregs;
+ 	const struct eusb2_repeater_cfg *cfg;
+-	enum phy_mode mode;
++	bool undo_enable;
++	int exit_error;
+ };
+ 
+ static const char * const pm8550b_vreg_l[] = {
+@@ -183,18 +185,77 @@ static int eusb2_repeater_tune(struct eusb2_repeater *rptr, const struct eusb2_t
+ 	return 0;
+ }
+ 
+-static int eusb2_repeater_init(struct phy *phy)
++static bool eusb2_repeater_is_ylp(struct eusb2_repeater *rptr)
++{
++	return rptr->cfg == &pm8550b_eusb2_cfg &&
++	       of_machine_is_compatible("honor,ylp-w00");
++}
++
++static int eusb2_repeater_wait_ready(struct eusb2_repeater *rptr)
+ {
+-	struct eusb2_repeater *rptr = phy_get_drvdata(phy);
+-	struct regmap *regmap = rptr->regmap;
+ 	unsigned int status;
+ 	int i, ret;
+ 
+-	ret = regulator_bulk_enable(rptr->cfg->num_vregs, rptr->vregs);
++	if (!eusb2_repeater_is_ylp(rptr))
++		return regmap_read_poll_timeout(rptr->regmap, EUSB2_RPTR_STATUS, status,
++						status & RPTR_OK, 10, 5);
++
++	/* YLP checks READY up to five times, not for five microseconds. */
++	for (i = 0; i < 5; i++) {
++		if (i)
++			usleep_range(10, 20);
++		ret = regmap_read(rptr->regmap, EUSB2_RPTR_STATUS, &status);
++		if (ret)
++			return ret;
++		if (status & RPTR_OK)
++			return 0;
++	}
++
++	return -ETIMEDOUT;
++}
++
++/* The PMIC can retain RPTR_EN across a release of the supply votes. */
++static int eusb2_repeater_disable(struct eusb2_repeater *rptr)
++{
++	unsigned int val;
++	int ret;
++
++	ret = regmap_clear_bits(rptr->regmap, EUSB2_EN_CTL1, EUSB2_RPTR_EN);
++	if (ret)
++		return ret;
++
++	ret = regmap_read(rptr->regmap, EUSB2_EN_CTL1, &val);
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = regmap_update_bits(regmap, EUSB2_EN_CTL1, EUSB2_RPTR_EN, EUSB2_RPTR_EN);
++	return (val & EUSB2_RPTR_EN) ? -EIO : 0;
++}
++
++static int eusb2_repeater_init(struct phy *phy)
++{
++	struct eusb2_repeater *rptr = phy_get_drvdata(phy);
++	struct regmap *regmap = rptr->regmap;
++	bool changed = false;
++	int i, ret, err;
++
++	if (rptr->exit_error)
++		return rptr->exit_error;
++
++	if (rptr->undo_enable) {
++		/* The previous init kept both rails for this cleanup. */
++		ret = eusb2_repeater_disable(rptr);
++		if (ret)
++			return ret;
++		rptr->undo_enable = false;
++	} else {
++		ret = regulator_bulk_enable_checked(rptr->cfg->num_vregs, rptr->vregs,
++						    &rptr->exit_error);
++		if (ret)
++			return ret;
++	}
++
++	ret = regmap_update_bits_check(regmap, EUSB2_EN_CTL1, EUSB2_RPTR_EN,
++				       EUSB2_RPTR_EN, &changed);
+ 	if (ret)
+ 		goto disable_vregs;
+ 
+@@ -208,14 +269,25 @@ static int eusb2_repeater_init(struct phy *phy)
+ 		}
+ 	}
+ 
+-	ret = regmap_read_poll_timeout(regmap, EUSB2_RPTR_STATUS, status,
+-				       status & RPTR_OK, 10, 5);
++	ret = eusb2_repeater_wait_ready(rptr);
+ 	if (!ret)
+ 		return 0;
+ 	dev_err(rptr->dev, "failed to obtain repeater ready status: %d\n", ret);
+ 
+ disable_vregs:
+-	regulator_bulk_disable(rptr->cfg->num_vregs, rptr->vregs);
++	/* On failed init undo only an enable we actually changed. */
++	if (changed && eusb2_repeater_is_ylp(rptr)) {
++		err = eusb2_repeater_disable(rptr);
++		if (err) {
++			rptr->undo_enable = true;
++			dev_err(rptr->dev, "failed to undo repeater enable: %d\n", err);
++			return ret;
++		}
++	}
++
++	rptr->exit_error = regulator_bulk_disable(rptr->cfg->num_vregs, rptr->vregs);
++	if (rptr->exit_error)
++		dev_err(rptr->dev, "supply cleanup failed: %d\n", rptr->exit_error);
+ 	return ret;
+ }
+ 
+@@ -250,6 +322,13 @@ static int eusb2_repeater_set_mode(struct phy *phy,
+ static int eusb2_repeater_exit(struct phy *phy)
+ {
+ 	struct eusb2_repeater *rptr = phy_get_drvdata(phy);
++	int ret;
++
++	if (eusb2_repeater_is_ylp(rptr)) {
++		ret = eusb2_repeater_disable(rptr);
++		if (ret)
++			return ret;
++	}
+ 
+ 	return regulator_bulk_disable(rptr->cfg->num_vregs, rptr->vregs);
+ }
+diff --git a/drivers/phy/qualcomm/phy-qcom-m31-eusb2.c b/drivers/phy/qualcomm/phy-qcom-m31-eusb2.c
+index f2d8a3c4218fb3fbf2d8aa2b4a41d9e00ddb143f..d28580366fee3231c7117dcd3c2eaf6e2de7983b 100644
+--- a/drivers/phy/qualcomm/phy-qcom-m31-eusb2.c
++++ b/drivers/phy/qualcomm/phy-qcom-m31-eusb2.c
+@@ -18,6 +18,8 @@
+ 
+ #include <linux/regulator/consumer.h>
+ 
++#include "phy-qcom-refgen.h"
++
+ #define USB_PHY_UTMI_CTRL0		(0x3c)
+ #define SLEEPM				BIT(0)
+ 
+@@ -117,8 +119,8 @@ struct m31eusb2_phy {
+ 	struct phy			 *phy;
+ 	void __iomem			 *base;
+ 	const struct m31_eusb2_priv_data *data;
+-	enum phy_mode			 mode;
+ 
++	struct qcom_phy_refgen		 refgen;
+ 	struct regulator_bulk_data	 *vregs;
+ 	struct clk			 *clk;
+ 	struct reset_control		 *reset;
+@@ -176,8 +178,6 @@ static int m31eusb2_phy_set_mode(struct phy *uphy, enum phy_mode mode, int submo
+ {
+ 	struct m31eusb2_phy *phy = phy_get_drvdata(uphy);
+ 
+-	phy->mode = mode;
+-
+ 	return phy_set_mode_ext(phy->repeater, mode, submode);
+ }
+ 
+@@ -185,9 +185,17 @@ static int m31eusb2_phy_init(struct phy *uphy)
+ {
+ 	struct m31eusb2_phy *phy = phy_get_drvdata(uphy);
+ 	const struct m31_eusb2_priv_data *data = phy->data;
+-	int ret;
++	int ret, err;
+ 
+-	ret = regulator_bulk_enable(M31_EUSB_NUM_VREGS, phy->vregs);
++	if (phy->exit_error)
++		return phy->exit_error;
++
++	if (phy->refgen.supply)
++		ret = qcom_phy_refgen_enable(&uphy->dev, &phy->refgen, phy->vregs,
++					     M31_EUSB_NUM_VREGS);
++	else
++		ret = regulator_bulk_enable_checked(M31_EUSB_NUM_VREGS, phy->vregs,
++						    &phy->exit_error);
+ 	if (ret) {
+ 		dev_err(&uphy->dev, "failed to enable regulator, %d\n", ret);
+ 		return ret;
+@@ -239,6 +247,13 @@ static int m31eusb2_phy_init(struct phy *uphy)
+ 	if (ret)
+ 		goto disable_clk;
+ 
++	/* Reapply the last successful device mode after repeater power loss. */
++	if (phy_get_mode(uphy) == PHY_MODE_USB_DEVICE) {
++		ret = phy_set_mode(phy->repeater, PHY_MODE_USB_DEVICE);
++		if (ret)
++			goto disable_clk;
++	}
++
+ 	if (phy->needs_refclk_settle)
+ 		dev_info_once(uphy->dev.parent, "M31 eUSB2 initialization complete\n");
+ 	return 0;
+@@ -246,9 +261,20 @@ static int m31eusb2_phy_init(struct phy *uphy)
+ disable_clk:
+ 	clk_disable_unprepare(phy->clk);
+ disable_repeater:
+-	phy_exit(phy->repeater);
++	/* A failed exit keeps the repeater's init_count. Don't reuse it. */
++	phy->exit_error = phy_exit(phy->repeater);
++	if (phy->exit_error)
++		dev_err(&uphy->dev, "repeater cleanup failed: %d\n", phy->exit_error);
+ disable_vreg:
+-	regulator_bulk_disable(M31_EUSB_NUM_VREGS, phy->vregs);
++	if (phy->refgen.supply) {
++		err = qcom_phy_refgen_disable(&phy->refgen, phy->vregs);
++	} else {
++		err = regulator_bulk_disable(M31_EUSB_NUM_VREGS, phy->vregs);
++		if (!phy->exit_error)
++			phy->exit_error = err;
++	}
++	if (err)
++		dev_err(&uphy->dev, "supply cleanup failed: %d\n", err);
+ 
+ 	return ret;
+ }
+@@ -263,9 +289,15 @@ static int m31eusb2_phy_exit(struct phy *uphy)
+ 	if (phy->exit_error)
+ 		return phy->exit_error;
+ 	clk_disable_unprepare(phy->clk);
+-	ret = regulator_bulk_disable(M31_EUSB_NUM_VREGS, phy->vregs);
+-	if (!ret)
++	if (phy->refgen.supply) {
+ 		ret = phy_exit(phy->repeater);
++		if (!ret)
++			ret = qcom_phy_refgen_disable(&phy->refgen, phy->vregs);
++	} else {
++		ret = regulator_bulk_disable(M31_EUSB_NUM_VREGS, phy->vregs);
++		if (!ret)
++			ret = phy_exit(phy->repeater);
++	}
+ 	if (ret) {
+ 		phy->exit_error = ret;
+ 		dev_err(&uphy->dev, "partial eUSB2 shutdown, reprobe required: %d\n", ret);
+@@ -323,6 +355,13 @@ static int m31eusb2_phy_probe(struct platform_device *pdev)
+ 		return dev_err_probe(dev, ret,
+ 				"failed to get regulator supplies\n");
+ 
++	if (of_property_present(dev->of_node, "vdd-refgen-supply")) {
++		phy->refgen.supply = devm_regulator_get_optional(dev, "vdd-refgen");
++		if (IS_ERR(phy->refgen.supply))
++			return dev_err_probe(dev, PTR_ERR(phy->refgen.supply),
++					     "failed to get reference generator supply\n");
++	}
++
+ 	phy_set_drvdata(phy->phy, phy);
+ 
+ 	phy->repeater = devm_phy_optional_get(dev, NULL);
+diff --git a/drivers/phy/qualcomm/phy-qcom-qmp-pcie.c b/drivers/phy/qualcomm/phy-qcom-qmp-pcie.c
+index 85c04c50674391ae884a73e8c032c7d793723a29..12a35a411b2b46c6ba6a0eed26d484a239ec630a 100644
+--- a/drivers/phy/qualcomm/phy-qcom-qmp-pcie.c
++++ b/drivers/phy/qualcomm/phy-qcom-qmp-pcie.c
+@@ -4058,6 +4058,7 @@ struct qmp_pcie {
+ 	const struct qmp_phy_cfg *cfg;
+ 	bool tcsr_4ln_config;
+ 	bool skip_init;
++	int power_error;
+ 
+ 	void __iomem *serdes;
+ 	void __iomem *pcs;
+@@ -5710,12 +5711,28 @@ static void qmp_pcie_init_registers(struct qmp_pcie *qmp, const struct qmp_phy_c
+ 	qmp_configure(qmp->dev, ln_shrd, tbls->ln_shrd, tbls->ln_shrd_num);
+ }
+ 
++static int qmp_pcie_release_supplies(struct qmp_pcie *qmp, int reset_err)
++{
++	int ret;
++
++	ret = regulator_bulk_disable(qmp->cfg->num_vregs, qmp->vregs);
++	qmp->power_error = reset_err ?: ret;
++	if (qmp->power_error)
++		dev_err(qmp->dev, "PHY teardown failed: reset %d, supplies %d\n",
++			reset_err, ret);
++
++	return qmp->power_error;
++}
++
+ static int qmp_pcie_init(struct phy *phy)
+ {
+ 	struct qmp_pcie *qmp = phy_get_drvdata(phy);
+ 	const struct qmp_phy_cfg *cfg = qmp->cfg;
+ 	void __iomem *pcs = qmp->pcs;
+-	int ret;
++	int ret, reset_err = 0;
++
++	if (qmp->power_error)
++		return qmp->power_error;
+ 
+ 	/*
+ 	 * We can skip PHY initialization if all of the following conditions
+@@ -5735,9 +5752,11 @@ static int qmp_pcie_init(struct phy *phy)
+ 		return -ENODATA;
+ 	}
+ 
+-	ret = regulator_bulk_enable(cfg->num_vregs, qmp->vregs);
++	ret = regulator_bulk_enable_checked(cfg->num_vregs, qmp->vregs,
++					    &qmp->power_error);
+ 	if (ret) {
+-		dev_err(qmp->dev, "failed to enable regulators, err=%d\n", ret);
++		dev_err(qmp->dev, "regulator enable failed: %d, rollback: %d\n",
++			ret, qmp->power_error);
+ 		return ret;
+ 	}
+ 
+@@ -5777,9 +5796,9 @@ static int qmp_pcie_init(struct phy *phy)
+ 
+ err_assert_reset:
+ 	if (!qmp->skip_init)
+-		reset_control_bulk_assert(cfg->num_resets, qmp->resets);
++		reset_err = reset_control_bulk_assert(cfg->num_resets, qmp->resets);
+ err_disable_regulators:
+-	regulator_bulk_disable(cfg->num_vregs, qmp->vregs);
++	qmp_pcie_release_supplies(qmp, reset_err);
+ 
+ 	return ret;
+ }
+@@ -5788,17 +5807,16 @@ static int qmp_pcie_exit(struct phy *phy)
+ {
+ 	struct qmp_pcie *qmp = phy_get_drvdata(phy);
+ 	const struct qmp_phy_cfg *cfg = qmp->cfg;
++	int ret;
+ 
+ 	if (qmp->nocsr_reset)
+-		reset_control_assert(qmp->nocsr_reset);
++		ret = reset_control_assert(qmp->nocsr_reset);
+ 	else
+-		reset_control_bulk_assert(cfg->num_resets, qmp->resets);
++		ret = reset_control_bulk_assert(cfg->num_resets, qmp->resets);
+ 
+ 	clk_bulk_disable_unprepare(ARRAY_SIZE(qmp_pciephy_clk_l), qmp->clks);
+ 
+-	regulator_bulk_disable(cfg->num_vregs, qmp->vregs);
+-
+-	return 0;
++	return qmp_pcie_release_supplies(qmp, ret);
+ }
+ 
+ static int qmp_pcie_power_on(struct phy *phy)
+@@ -5918,8 +5936,12 @@ static int qmp_pcie_enable(struct phy *phy)
+ 
+ static int qmp_pcie_disable(struct phy *phy)
+ {
++	struct qmp_pcie *qmp = phy_get_drvdata(phy);
+ 	int ret;
+ 
++	if (qmp->power_error)
++		return qmp->power_error;
++
+ 	ret = qmp_pcie_power_off(phy);
+ 	if (ret)
+ 		return ret;
+@@ -5931,6 +5953,10 @@ static int qmp_pcie_set_mode(struct phy *phy, enum phy_mode mode, int submode)
+ {
+ 	struct qmp_pcie *qmp = phy_get_drvdata(phy);
+ 
++	/* A failed power-off leaves the core's power reference in place. */
++	if (qmp->power_error)
++		return qmp->power_error;
++
+ 	switch (submode) {
+ 	case PHY_MODE_PCIE_RC:
+ 	case PHY_MODE_PCIE_EP:
+diff --git a/drivers/phy/qualcomm/phy-qcom-qmp-ufs.c b/drivers/phy/qualcomm/phy-qcom-qmp-ufs.c
+index 0a96b53ab7e9a84480e030bbd9614899901dc519..f6848e67702f6c2b48f216e980841f8fb48743b4 100644
+--- a/drivers/phy/qualcomm/phy-qcom-qmp-ufs.c
++++ b/drivers/phy/qualcomm/phy-qcom-qmp-ufs.c
+@@ -22,6 +22,7 @@
+ 
+ #include <ufs/unipro.h>
+ 
++#include "phy-qcom-refgen.h"
+ #include "phy-qcom-qmp-common.h"
+ 
+ #include "phy-qcom-qmp.h"
+@@ -1204,6 +1205,7 @@ struct qmp_ufs {
+ 
+ 	struct clk_bulk_data *clks;
+ 	int num_clks;
++	struct qcom_phy_refgen refgen;
+ 	struct regulator_bulk_data *vregs;
+ 	struct reset_control *ufs_reset;
+ 	int off_error;
+@@ -2043,7 +2045,11 @@ static int qmp_ufs_power_on(struct phy *phy)
+ 	void __iomem *pcs = qmp->pcs;
+ 	int ret;
+ 
+-	ret = regulator_bulk_enable(cfg->num_vregs, qmp->vregs);
++	if (qmp->refgen.supply)
++		ret = qcom_phy_refgen_enable(qmp->dev, &qmp->refgen, qmp->vregs,
++					     cfg->num_vregs);
++	else
++		ret = regulator_bulk_enable(cfg->num_vregs, qmp->vregs);
+ 	if (ret) {
+ 		dev_err(qmp->dev, "failed to enable regulators, err=%d\n", ret);
+ 		return ret;
+@@ -2057,7 +2063,14 @@ static int qmp_ufs_power_on(struct phy *phy)
+ 	return 0;
+ 
+ err_disable_regulators:
+-	regulator_bulk_disable(cfg->num_vregs, qmp->vregs);
++	if (qmp->refgen.supply) {
++		int err = qcom_phy_refgen_disable(&qmp->refgen, qmp->vregs);
++
++		if (err)
++			dev_err(qmp->dev, "PHY supply rollback failed: %d\n", err);
++	} else {
++		regulator_bulk_disable(cfg->num_vregs, qmp->vregs);
++	}
+ 	return ret;
+ }
+ 
+@@ -2119,6 +2132,11 @@ static int qmp_ufs_ylp_off(struct qmp_ufs *qmp)
+ 		goto pcs_error;
+ 
+ 	clk_bulk_disable_unprepare(qmp->num_clks, qmp->clks);
++	if (qmp->refgen.supply) {
++		qmp->off_error = qcom_phy_refgen_disable(&qmp->refgen, qmp->vregs);
++		return qmp->off_error;
++	}
++
+ 	for (i = qmp->cfg->num_vregs - 1; i >= 0; i--) {
+ 		int ret = regulator_disable(qmp->vregs[i].consumer);
+ 
+@@ -2149,6 +2167,9 @@ static int qmp_ufs_power_off(struct phy *phy)
+ 
+ 	clk_bulk_disable_unprepare(qmp->num_clks, qmp->clks);
+ 
++	if (qmp->refgen.supply)
++		return qcom_phy_refgen_disable(&qmp->refgen, qmp->vregs);
++
+ 	regulator_bulk_disable(cfg->num_vregs, qmp->vregs);
+ 
+ 	return 0;
+@@ -2375,6 +2396,13 @@ static int qmp_ufs_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
++	if (of_property_present(dev->of_node, "vdda-refgen-supply")) {
++		qmp->refgen.supply = devm_regulator_get_optional(dev, "vdda-refgen");
++		if (IS_ERR(qmp->refgen.supply))
++			return dev_err_probe(dev, PTR_ERR(qmp->refgen.supply),
++					     "failed to get reference generator supply\n");
++	}
++
+ 	/* Check for legacy binding with child node. */
+ 	np = of_get_next_available_child(dev->of_node, NULL);
+ 	if (np) {
+diff --git a/drivers/phy/qualcomm/phy-qcom-refgen.h b/drivers/phy/qualcomm/phy-qcom-refgen.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..4133fc9807b37b8a238b758203e5d07aa39fa90e
+--- /dev/null
++++ b/drivers/phy/qualcomm/phy-qcom-refgen.h
+@@ -0,0 +1,66 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef PHY_QCOM_REFGEN_H
++#define PHY_QCOM_REFGEN_H
++
++#include <linux/device.h>
++#include <linux/regulator/consumer.h>
++
++/*
++ * On PHYs with a separate REFGEN supply the order is REFGEN, core, PLL.
++ * The PHY core serializes the callbacks. Track the enabled prefix so an
++ * interrupted unwind cannot consume another user's reference on retry.
++ */
++struct qcom_phy_refgen {
++	struct regulator *supply;
++	unsigned int held;
++};
++
++static inline int qcom_phy_refgen_disable(struct qcom_phy_refgen *ref,
++					  struct regulator_bulk_data *vregs)
++{
++	while (ref->held) {
++		unsigned int i = ref->held - 1;
++		struct regulator *r = i ? vregs[i - 1].consumer : ref->supply;
++		bool released;
++		int ret;
++
++		ret = regulator_disable_checked(r, &released);
++		if (released)
++			ref->held--;
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
++static inline int qcom_phy_refgen_enable(struct device *dev, struct qcom_phy_refgen *ref,
++					 struct regulator_bulk_data *vregs, unsigned int count)
++{
++	int ret, err;
++
++	/* Finish any incomplete unwind of a failed start before trying again. */
++	ret = qcom_phy_refgen_disable(ref, vregs);
++	if (ret)
++		return ret;
++
++	ret = regulator_enable(ref->supply);
++	if (ret)
++		return ret;
++
++	ref->held = 1;
++	for (unsigned int i = 0; i < count; i++) {
++		ret = regulator_enable(vregs[i].consumer);
++		if (ret) {
++			err = qcom_phy_refgen_disable(ref, vregs);
++			if (err)
++				dev_err(dev, "PHY supply rollback failed: %d\n", err);
++			return ret;
++		}
++		ref->held++;
++	}
++
++	return 0;
++}
++
++#endif
+diff --git a/drivers/ufs/core/ufshcd.c b/drivers/ufs/core/ufshcd.c
+index 5a3d6e5d67936a1f9ad5491b587412907d78b186..a2e9e6d1e559bbc7408ce43c6f7148e1417c73cd 100644
+--- a/drivers/ufs/core/ufshcd.c
++++ b/drivers/ufs/core/ufshcd.c
+@@ -1948,10 +1948,10 @@ static void ufshcd_remove_clk_scaling_sysfs(struct ufs_hba *hba)
+ 		device_remove_file(hba->dev, &hba->clk_scaling.enable_attr);
+ }
+ 
+-static void ufshcd_init_clk_scaling(struct ufs_hba *hba)
++static int ufshcd_init_clk_scaling(struct ufs_hba *hba)
+ {
+ 	if (!ufshcd_is_clkscaling_supported(hba))
+-		return;
++		return 0;
+ 
+ 	if (!hba->clk_scaling.min_gear)
+ 		hba->clk_scaling.min_gear = UFS_HS_G1;
+@@ -1969,8 +1969,11 @@ static void ufshcd_init_clk_scaling(struct ufs_hba *hba)
+ 
+ 	hba->clk_scaling.workq = alloc_ordered_workqueue(
+ 		"ufs_clkscaling_%d", WQ_MEM_RECLAIM, hba->host->host_no);
++	if (!hba->clk_scaling.workq)
++		return -ENOMEM;
+ 
+ 	hba->clk_scaling.is_initialized = true;
++	return 0;
+ }
+ 
+ static void ufshcd_exit_clk_scaling(struct ufs_hba *hba)
+@@ -3721,6 +3724,40 @@ static int ufshcd_issue_dev_cmd(struct ufs_hba *hba, struct scsi_cmnd *cmd,
+ 	return lrbp->utr_descriptor_ptr->header.ocs;
+ }
+ 
++/* Match the reserved slot before publishing any query data. */
++static int ylp_check_dev_rsp(struct ufs_hba *hba, struct utp_upiu_rsp *rsp, u32 tag)
++{
++	const struct utp_upiu_query *req = &hba->dev_cmd.query.request.upiu_req;
++	const u8 *desc = (const u8 *)rsp + GENERAL_UPIU_REQUEST_SIZE;
++	u16 len = be16_to_cpu(rsp->header.data_segment_length);
++	u16 requested;
++
++	if (rsp->header.task_tag != tag)
++		return -EPROTO;
++	if (hba->dev_cmd.type == DEV_CMD_TYPE_NOP)
++		return rsp->header.response || len ? -EPROTO : 0;
++
++	/* Let the common completion handler map device errors. */
++	if (ufshcd_get_req_rsp(rsp) != UPIU_TRANSACTION_QUERY_RSP || rsp->header.response)
++		return 0;
++
++	if (rsp->qr.opcode != req->opcode || rsp->qr.idn != req->idn ||
++	    rsp->qr.index != req->index || rsp->qr.selector != req->selector)
++		return -EPROTO;
++	if (req->opcode != UPIU_QUERY_OPCODE_READ_DESC)
++		return len ? -EPROTO : 0;
++
++	requested = be16_to_cpu(req->length);
++	if (len < QUERY_DESC_MIN_SIZE || len > requested ||
++	    rsp->qr.length != rsp->header.data_segment_length ||
++	    desc[QUERY_DESC_DESC_TYPE_OFFSET] != req->idn ||
++	    desc[QUERY_DESC_LENGTH_OFFSET] < QUERY_DESC_MIN_SIZE ||
++	    min_t(u16, desc[QUERY_DESC_LENGTH_OFFSET], requested) > len)
++		return -EPROTO;
++
++	return 0;
++}
++
+ /**
+  * ufshcd_exec_dev_cmd - API for sending device management requests
+  * @hba: UFS hba
+@@ -3773,19 +3810,10 @@ static int ufshcd_exec_dev_cmd(struct ufs_hba *hba,
+ 		goto out;
+ 
+ 	err = ufshcd_issue_dev_cmd(hba, cmd, tag, timeout);
+-	if (err == 0)
++	if (!err && bp_owner(hba))
++		err = ylp_check_dev_rsp(hba, lrbp->ucd_rsp_ptr, tag);
++	if (!err)
+ 		err = ufshcd_dev_cmd_completion(hba, lrbp);
+-	if (bp_owner(hba) && !err) {
+-		struct utp_upiu_header *rsp = &lrbp->ucd_rsp_ptr->header;
+-		const struct utp_upiu_query *q = &hba->dev_cmd.query.request.upiu_req;
+-		bool desc = cmd_type == DEV_CMD_TYPE_QUERY &&
+-			q->opcode == UPIU_QUERY_OPCODE_READ_DESC;
+-
+-		if (rsp->task_tag != tag || rsp->response ||
+-		    (desc ? be16_to_cpu(rsp->data_segment_length) > be16_to_cpu(q->length) :
+-			    !!rsp->data_segment_length))
+-			err = -EPROTO;
+-	}
+ 
+ out:
+ 	if (bp_owner(hba) && cmd_type == DEV_CMD_TYPE_QUERY && err &&
+@@ -6279,6 +6307,12 @@ static inline int ufshcd_transfer_rsp_status(struct ufs_hba *hba,
+ 		hba->ufs_stats.last_hibern8_exit_tstamp = ktime_set(0, 0);
+ 		switch (ufshcd_get_req_rsp(lrbp->ucd_rsp_ptr)) {
+ 		case UPIU_TRANSACTION_RESPONSE:
++			if (bp_owner(hba) && (lrbp->ucd_rsp_ptr->header.task_tag != tag ||
++					      lrbp->ucd_rsp_ptr->header.response)) {
++				scsi_set_resid(cmd, scsi_bufflen(cmd));
++				result = DID_ERROR << 16;
++				break;
++			}
+ 			/*
+ 			 * get the result based on SCSI status response
+ 			 * to notify the SCSI midlayer of the command status
+@@ -10182,7 +10216,9 @@ static int ufshcd_post_device_init(struct ufs_hba *hba)
+ 			scnprintf(bp.link, sizeof(bp.link), "A1_LINK stop=%s rc=%d",
+ 				  bp.stage, ret);
+ 		publish = devm_device_add_group(hba->dev, &ylp_link_group);
+-		return ret ?: publish;
++		if (publish)
++			dev_warn(hba->dev, "ylp_link diagnostics unavailable: %d\n", publish);
++		return ret;
+ 	}
+ 	if (!hba->max_pwr_info.is_valid)
+ 		return 0;
+@@ -11687,6 +11723,13 @@ static int ylp_h8_change(struct ufs_hba *hba, bool resume)
+ 	WRITE_ONCE(bp.sleep_h8, true);
+ 	hba->pm_op_in_progress = true;
+ 	ret = resume ? ufshcd_uic_hibern8_exit(hba) : ufshcd_uic_hibern8_enter(hba);
++	/* The private IRQ completes the UIC command before checking errors.
++	 * Entry already drains the handler when disabling the interrupt.
++	 */
++	if (!ret && resume) {
++		synchronize_irq(hba->irq);
++		ret = atomic_read(&bp.fault);
++	}
+ 	hba->pm_op_in_progress = false;
+ 	if (!ret) {
+ 		if (resume) {
+@@ -11742,6 +11785,10 @@ static int ylp_park_h8(struct ufs_hba *hba)
+ 	/* DPM does not resume the device whose own suspend failed. */
+ 	restore = ylp_restore_h8(hba);
+ 	dev_err(hba->dev, "YLP H8 park failed rc=%d rollback=%d\n", ret, restore);
++	/* Keep runtime PM usable after a fully rolled back park. */
++	if (!restore && READ_ONCE(bp.runtime_h8) && !atomic_read(&bp.fault))
++		return ret == -EBUSY ? ret : -EAGAIN;
++
+ 	return restore ?: ret;
+ }
+ #endif
+@@ -12657,7 +12704,12 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
+ 	/* Released by ufshcd_async_scan(), or by out_release on failure. */
+ 	ufshcd_hold(hba);
+ 
+-	ufshcd_init_clk_scaling(hba);
++	err = ufshcd_init_clk_scaling(hba);
++	if (err) {
++		if (bp_owner(hba))
++			bp.stage = "clk-scaling";
++		goto out_release;
++	}
+ 
+ 	if (bp_owner(hba)) {
+ 		/* Do not acknowledge an inherited IS on the unowned IRQ.

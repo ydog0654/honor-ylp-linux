@@ -1,0 +1,4255 @@
+diff --git a/drivers/usb/dwc3/core.c b/drivers/usb/dwc3/core.c
+index a109adfb9f7f2ba5b56ef647ee9c46e331ae4401..81becb0cb0bf8536215b5093598f1f7991448713 100644
+--- a/drivers/usb/dwc3/core.c
++++ b/drivers/usb/dwc3/core.c
+@@ -598,6 +598,7 @@ int dwc3_event_buffers_setup(struct dwc3 *dwc)
+ 	/* Clear any stale event */
+ 	reg = dwc3_readl(dwc, DWC3_GEVNTCOUNT(0));
+ 	dwc3_writel(dwc, DWC3_GEVNTCOUNT(0), reg);
++	dwc->events_armed = true;
+ 	return 0;
+ }
+ 
+@@ -628,6 +629,7 @@ void dwc3_event_buffers_cleanup(struct dwc3 *dwc)
+ 	/* Clear any stale event */
+ 	reg = dwc3_readl(dwc, DWC3_GEVNTCOUNT(0));
+ 	dwc3_writel(dwc, DWC3_GEVNTCOUNT(0), reg);
++	dwc->events_armed = false;
+ }
+ 
+ static void dwc3_core_num_eps(struct dwc3 *dwc)
+@@ -1042,7 +1044,11 @@ int dwc3_core_exit(struct dwc3 *dwc)
+ 
+ 	if (dwc->phy_exit_error)
+ 		return dwc->phy_exit_error;
+-	dwc3_event_buffers_cleanup(dwc);
++	if (!dwc->block_runtime_gadget_irq || dwc->events_armed)
++		dwc3_event_buffers_cleanup(dwc);
++	if (dwc->block_runtime_gadget_irq && dwc->events_armed)
++		return -EBUSY;
++
+ 	ret = dwc3_phy_power_off(dwc);
+ 	if (!ret)
+ 		ret = dwc3_phy_exit(dwc);
+@@ -1051,7 +1057,7 @@ int dwc3_core_exit(struct dwc3 *dwc)
+ 		dev_err(dwc->dev, "PHY shutdown incomplete: %d\n", ret);
+ 		return ret;
+ 	}
+-	dwc->reconnect_pending = false;
++	WRITE_ONCE(dwc->reconnect_error, 0);
+ 	dwc3_clk_disable(dwc);
+ 	reset_control_assert(dwc->reset);
+ 	return 0;
+@@ -1695,7 +1701,9 @@ static int dwc3_core_init_mode(struct dwc3 *dwc)
+ 
+ 		if (dwc->usb2_phy)
+ 			otg_set_vbus(dwc->usb2_phy->otg, false);
+-		phy_set_mode(dwc->usb2_generic_phy[0], PHY_MODE_USB_DEVICE);
++		ret = phy_set_mode(dwc->usb2_generic_phy[0], PHY_MODE_USB_DEVICE);
++		if (ret)
++			return dev_err_probe(dev, ret, "failed to set USB2 device mode\n");
+ 		phy_set_mode(dwc->usb3_generic_phy[0], PHY_MODE_USB_DEVICE);
+ 
+ 		ret = dwc3_gadget_init(dwc);
+@@ -2548,18 +2556,61 @@ static int dwc3_probe(struct platform_device *pdev)
+ 	return dwc3_core_probe(&probe_data);
+ }
+ 
+-void dwc3_core_remove(struct dwc3 *dwc)
++int dwc3_core_remove(struct dwc3 *dwc)
+ {
+-	pm_runtime_get_sync(dwc->dev);
++	bool stopped = false;
++	int ret;
++
++	ret = pm_runtime_get_sync(dwc->dev);
++	if (dwc->block_runtime_gadget_irq) {
++		if (ret < 0 || dwc->phy_exit_error) {
++			/* Drain PM requests without issuing another resume. */
++			__pm_runtime_disable(dwc->dev, false);
++			ret = dwc->phy_exit_error ?: ret;
++			if ((!dwc->phy_exit_error && !pm_runtime_status_suspended(dwc->dev)) ||
++			    !dwc->gadget_irq_blocked || !dwc->gadget_paused ||
++			    dwc->events_armed ||
++			    dwc->run_stop_pending || dwc->ep0_start_pending ||
++			    dwc->pullups_connected || READ_ONCE(dwc->reconnect_error)) {
++				pm_runtime_enable(dwc->dev);
++				goto err_put;
++			}
++			dev_warn(dwc->dev, "removing halted gadget after PM error: %d\n",
++				 ret);
++			stopped = true;
++		} else {
++			if (dwc->gadget_irq_blocked) {
++				ret = -EIO;
++				goto err_put;
++			}
+ 
+-	dwc3_core_exit_mode(dwc);
++			/* Leave the disconnect notification to the UDC unbind. */
++			ret = dwc3_gadget_quiesce(dwc, false);
++			if (ret)
++				goto err_put;
++			dwc3_enable_susphy(dwc, true);
++			WRITE_ONCE(dwc->gadget_irq_blocked, true);
++			synchronize_irq(dwc->irq_gadget);
++			dwc3_event_buffers_cleanup(dwc);
++			if (dwc->events_armed) {
++				ret = -EBUSY;
++				goto err_put;
++			}
++		}
++	}
++
++	if (stopped)
++		dwc3_gadget_exit(dwc);
++	else
++		dwc3_core_exit_mode(dwc);
+ 	dwc3_debugfs_exit(dwc);
+ 
+-	dwc3_core_exit(dwc);
++	ret = stopped ? dwc->phy_exit_error : dwc3_core_exit(dwc);
+ 	dwc3_ulpi_exit(dwc);
+ 
+ 	pm_runtime_allow(dwc->dev);
+-	pm_runtime_disable(dwc->dev);
++	if (!stopped)
++		pm_runtime_disable(dwc->dev);
+ 	pm_runtime_dont_use_autosuspend(dwc->dev);
+ 	pm_runtime_put_noidle(dwc->dev);
+ 	/*
+@@ -2578,6 +2629,12 @@ void dwc3_core_remove(struct dwc3 *dwc)
+ 		cancel_work_sync(&dwc->vbus_draw_work);
+ 		power_supply_put(dwc->usb_psy);
+ 	}
++
++	return ret;
++
++err_put:
++	pm_runtime_put_noidle(dwc->dev);
++	return ret;
+ }
+ EXPORT_SYMBOL_GPL(dwc3_core_remove);
+ 
+@@ -2621,7 +2678,7 @@ static int dwc3_suspend_common(struct dwc3 *dwc, pm_message_t msg)
+ 
+ 	if (dwc->phy_exit_error)
+ 		return dwc->phy_exit_error;
+-	if (dwc->reconnect_pending)
++	if (READ_ONCE(dwc->reconnect_error))
+ 		return -EBUSY;
+ 
+ 	if (!pm_runtime_suspended(dwc->dev) && !PMSG_IS_AUTO(msg)) {
+@@ -2647,12 +2704,21 @@ static int dwc3_suspend_common(struct dwc3 *dwc, pm_message_t msg)
+ 			break;
+ 		}
+ 		ret = dwc3_gadget_suspend(dwc);
+-		if (ret)
++		if (ret) {
++			if (!PMSG_IS_AUTO(msg))
++				dwc3_enable_susphy(dwc, dwc->susphy_state);
+ 			return ret;
+-		/* Close only our side of the shared IRQ, then drain both halves. */
+-		if (!PMSG_IS_AUTO(msg))
++		}
++		/*
++		 * Close our side of the shared IRQ before draining both halves.
++		 * pm_runtime_suspended() is false during both transitions, even
++		 * when the wrapper clocks are already off or not yet restored.
++		 */
++		if (!PMSG_IS_AUTO(msg) || dwc->block_runtime_gadget_irq)
+ 			WRITE_ONCE(dwc->gadget_irq_blocked, true);
+ 		synchronize_irq(dwc->irq_gadget);
++		if (dwc->glue_ops && dwc->glue_ops->pre_gadget_phy_exit)
++			dwc->glue_ops->pre_gadget_phy_exit(dwc);
+ 		return dwc3_core_exit(dwc);
+ 	case DWC3_GCTL_PRTCAP_HOST:
+ 		if (!PMSG_IS_AUTO(msg) &&
+@@ -2711,7 +2777,7 @@ static int dwc3_resume_common(struct dwc3 *dwc, pm_message_t msg, int *reconnect
+ 		return dwc->phy_exit_error;
+ 	switch (dwc->current_dr_role) {
+ 	case DWC3_GCTL_PRTCAP_DEVICE:
+-		if (dwc->reconnect_pending)
++		if (READ_ONCE(dwc->reconnect_error))
+ 			goto reconnect_gadget;
+ 		ret = dwc3_core_init_for_resume(dwc);
+ 		if (ret)
+@@ -2722,7 +2788,6 @@ static int dwc3_resume_common(struct dwc3 *dwc, pm_message_t msg, int *reconnect
+ 		smp_store_release(&dwc->gadget_irq_blocked, false);
+ reconnect_gadget:
+ 		ret = dwc3_gadget_resume(dwc);
+-		dwc->reconnect_pending = !!ret;
+ 		if (reconnect)
+ 			*reconnect = ret;
+ 		if (ret)
+@@ -2824,8 +2889,11 @@ int dwc3_runtime_resume(struct dwc3 *dwc)
+ 	int reconnect = 0;
+ 
+ 	ret = dwc3_resume_common(dwc, PMSG_AUTO_RESUME, &reconnect);
+-	if (ret)
++	if (ret) {
++		if (dwc->glue_ops && dwc->glue_ops->core_resume_failed)
++			dwc->glue_ops->core_resume_failed(dwc);
+ 		return ret;
++	}
+ 
+ 	switch (dwc->current_dr_role) {
+ 	case DWC3_GCTL_PRTCAP_DEVICE:
+@@ -2910,17 +2978,17 @@ int dwc3_pm_resume(struct dwc3 *dwc)
+ 
+ 	pm_runtime_disable(dev);
+ 	ret = pm_runtime_set_active(dev);
+-	if (ret)
+-		goto out;
+-
+-	ret = dwc3_resume_common(dwc, PMSG_RESUME, &reconnect);
+-	if (ret)
++	if (!ret)
++		ret = dwc3_resume_common(dwc, PMSG_RESUME, &reconnect);
++	if (ret) {
++		if (dwc->glue_ops && dwc->glue_ops->core_resume_failed)
++			dwc->glue_ops->core_resume_failed(dwc);
+ 		pm_runtime_set_suspended(dev);
+-	else
+-		/* A failed soft connect leaves a powered, accessible core. */
++	} else {
++		/* A reconnect error leaves a live core. */
+ 		ret = reconnect;
++	}
+ 
+-out:
+ 	pm_runtime_enable(dev);
+ 
+ 	return ret;
+@@ -2944,6 +3012,10 @@ int dwc3_pm_prepare(struct dwc3 *dwc)
+ {
+ 	struct device *dev = dwc->dev;
+ 
++	/* The wrapper holds a runtime reference to the already live core. */
++	if (dwc->block_runtime_gadget_irq && READ_ONCE(dwc->reconnect_error))
++		return dwc3_gadget_resume(dwc);
++
+ 	/*
+ 	 * Indicate to the PM core that it may safely leave the device in
+ 	 * runtime suspend if runtime-suspended already in device mode.
+diff --git a/drivers/usb/dwc3/core.h b/drivers/usb/dwc3/core.h
+index ba750556e9b32435ebe1d02dd1882c6c97dd7c61..6b3afc76369bcb653f1c54d2af58289044cbf271 100644
+--- a/drivers/usb/dwc3/core.h
++++ b/drivers/usb/dwc3/core.h
+@@ -772,6 +772,8 @@ struct dwc3_ep {
+ #define DWC3_EP_DELAY_STOP             BIT(13)
+ #define DWC3_EP_RESOURCE_ALLOCATED	BIT(14)
+ #define DWC3_EP_PENDING_NOOP_START	BIT(15)
++#define DWC3_EP_START_PENDING		BIT(16)
++#define DWC3_EP_DISABLE_PENDING		BIT(17)
+ 
+ 	/* This last one is specific to EP0 */
+ #define DWC3_EP0_DIR_IN			BIT(31)
+@@ -1004,11 +1006,15 @@ struct dwc3_scratchpad_array {
+  * @pre_set_role: Notify glue of role switch notifications
+  * @pre_run_stop: Notify run stop enable/disable information to glue
+  * @sample_probe_reset: Sample glue registers before the device soft reset
++ * @core_resume_failed: Unwind glue after a failed core resume, before releasing suppliers
++ * @pre_gadget_phy_exit: Request link suspend after gadget IRQ drain, before PHY exit
+  */
+ struct dwc3_glue_ops {
+ 	void	(*pre_set_role)(struct dwc3 *dwc, enum usb_role role);
+ 	void	(*pre_run_stop)(struct dwc3 *dwc, bool is_on);
+ 	void	(*sample_probe_reset)(struct dwc3 *dwc);
++	void	(*core_resume_failed)(struct dwc3 *dwc);
++	void	(*pre_gadget_phy_exit)(struct dwc3 *dwc);
+ };
+ 
+ /**
+@@ -1021,6 +1027,7 @@ struct dwc3_glue_ops {
+  * @ep0_trb_addr: dma address of @ep0_trb
+  * @bounce_addr: dma address of @bounce
+  * @ep0_usb_req: dummy req used while handling STD USB requests
++ * @ep0_start_pending: control DMA ownership is uncertain after command timeout
+  * @ep0_in_setup: one control transfer is completed and enter setup phase
+  * @lock: for synchronizing
+  * @mutex: for mode switching
+@@ -1046,8 +1053,11 @@ struct dwc3_glue_ops {
+  * @ref_clk_per: reference clock period configuration
+  * @irq_gadget: peripheral controller's IRQ number
+  * @phy_exit_error: unknown PHY state after partial shutdown
+- * @reconnect_pending: core is live, retry only the gadget
+- * @gadget_irq_blocked: system sleep has fenced gadget event registers
++ * @reconnect_error: last reconnect failure with a live controller
++ * @gadget_paused: prevent recovery and pullup during suspend and removal
++ * @events_armed: event DMA address installed and not yet cleared after halt
++ * @gadget_irq_blocked: gadget event registers are inaccessible
++ * @block_runtime_gadget_irq: runtime suspend fully disconnects the gadget
+  * @otg_irq: IRQ number for OTG IRQs
+  * @current_otg_role: current role of operation while using the OTG block
+  * @desired_otg_role: desired role of operation while using the OTG block
+@@ -1131,7 +1141,8 @@ struct dwc3_glue_ops {
+  * @is_fpga: true when we are using the FPGA board
+  * @pending_events: true when we have pending IRQs to be handled
+  * @do_fifo_resize: true when txfifo resizing is enabled for dwc3 endpoints
+- * @pullups_connected: true when Run/Stop bit is set
++ * @pullups_connected: last confirmed Run/Stop state
++ * @run_stop_pending: RUN_STOP was issued but its status is not confirmed
+  * @setup_packet_pending: true when there's a Setup Packet in FIFO. Workaround
+  * @three_stage_setup: set if we perform a three phase setup
+  * @dis_start_transfer_quirk: set if start_transfer failure SW workaround is
+@@ -1284,8 +1295,15 @@ struct dwc3 {
+ 	u32			fladj;
+ 	u32			ref_clk_per;
+ 	u32			irq_gadget;
++	bool			ep0_start_pending;
++	bool			run_stop_pending;
++	bool			pullups_connected;
++	bool			softconnect;
++	bool			gadget_paused;
++	bool			events_armed;
+ 	bool			gadget_irq_blocked;
+-	bool			reconnect_pending;
++	bool			block_runtime_gadget_irq;
++	int			reconnect_error;
+ 	int			phy_exit_error;
+ 	u32			otg_irq;
+ 	u32			current_otg_role;
+@@ -1394,7 +1412,6 @@ struct dwc3 {
+ 	const char		*hsphy_interface;
+ 
+ 	unsigned		connected:1;
+-	unsigned		softconnect:1;
+ 	unsigned		delayed_status:1;
+ 	unsigned		ep0_bounced:1;
+ 	unsigned		ep0_expect_in:1;
+@@ -1404,7 +1421,6 @@ struct dwc3 {
+ 	unsigned		is_fpga:1;
+ 	unsigned		pending_events:1;
+ 	unsigned		do_fifo_resize:1;
+-	unsigned		pullups_connected:1;
+ 	unsigned		setup_packet_pending:1;
+ 	unsigned		three_stage_setup:1;
+ 	unsigned		dis_start_transfer_quirk:1;
+@@ -1753,9 +1769,15 @@ static inline void dwc3_otg_host_init(struct dwc3 *dwc)
+ 
+ /* power management interface */
+ #if !IS_ENABLED(CONFIG_USB_DWC3_HOST)
++int dwc3_gadget_quiesce(struct dwc3 *dwc, bool notify);
+ int dwc3_gadget_suspend(struct dwc3 *dwc);
+ int dwc3_gadget_resume(struct dwc3 *dwc);
+ #else
++static inline int dwc3_gadget_quiesce(struct dwc3 *dwc, bool notify)
++{
++	return 0;
++}
++
+ static inline int dwc3_gadget_suspend(struct dwc3 *dwc)
+ {
+ 	return 0;
+diff --git a/drivers/usb/dwc3/dwc3-qcom.c b/drivers/usb/dwc3/dwc3-qcom.c
+index 721cb98afc526c60722037c38f0d0e92ce7f1662..3f16e13d1dba420395650cb6ff47a945f01587d7 100644
+--- a/drivers/usb/dwc3/dwc3-qcom.c
++++ b/drivers/usb/dwc3/dwc3-qcom.c
+@@ -18,8 +18,10 @@
+ #include <linux/usb/of.h>
+ #include <linux/reset.h>
+ #include <linux/iopoll.h>
++#include <linux/jiffies.h>
+ #include <linux/usb/hcd.h>
+ #include <linux/usb.h>
++#include <linux/ylp_sleep.h>
+ #include <linux/ylp_stage.h>
+ #include "core.h"
+ #include "glue.h"
+@@ -39,6 +41,7 @@
+ 
+ #define PWR_EVNT_LPM_IN_L2_MASK			BIT(4)
+ #define PWR_EVNT_LPM_OUT_L2_MASK		BIT(5)
++#define YLP_PWR_EVNT_IRQ_MASK			0xf8
+ 
+ #define SDM845_QSCRATCH_BASE_OFFSET		0xf8800
+ #define SDM845_QSCRATCH_SIZE			0x400
+@@ -84,6 +87,8 @@ struct dwc3_qcom {
+ 	bool			is_suspended;
+ 	bool			pm_suspended;
+ 	bool			prepare_ref;
++	bool			ylp_gadget_l2;
++	bool			select_utmi_clk;
+ 	struct icc_path		*icc_path_ddr;
+ 	struct icc_path		*icc_path_apps;
+ 
+@@ -133,30 +138,40 @@ static void dwc3_qcom_vbus_override_enable(struct dwc3_qcom *qcom, bool enable)
+ 
+ static int dwc3_qcom_interconnect_enable(struct dwc3_qcom *qcom)
+ {
+-	int ret;
++	int ret, err;
+ 
+ 	ret = icc_enable(qcom->icc_path_ddr);
+ 	if (ret)
+ 		return ret;
+ 
+ 	ret = icc_enable(qcom->icc_path_apps);
+-	if (ret)
+-		icc_disable(qcom->icc_path_ddr);
++	if (ret) {
++		err = icc_disable(qcom->icc_path_ddr);
++		if (err) {
++			dev_err(qcom->dev, "failed to roll back DDR enable: %d\n", err);
++			if (qcom->ylp_gadget_l2)
++				ylp_resume_error(ret);
++		}
++	}
+ 
+ 	return ret;
+ }
+ 
+ static int dwc3_qcom_interconnect_disable(struct dwc3_qcom *qcom)
+ {
+-	int ret;
++	int ret, err;
+ 
+ 	ret = icc_disable(qcom->icc_path_ddr);
+ 	if (ret)
+ 		return ret;
+ 
+ 	ret = icc_disable(qcom->icc_path_apps);
+-	if (ret)
+-		icc_enable(qcom->icc_path_ddr);
++	/* YLP restores both paths on resume or leaves a failed core off. */
++	if (ret && !qcom->ylp_gadget_l2) {
++		err = icc_enable(qcom->icc_path_ddr);
++		if (err)
++			dev_err(qcom->dev, "failed to roll back DDR disable: %d\n", err);
++	}
+ 
+ 	return ret;
+ }
+@@ -343,6 +358,33 @@ static void dwc3_qcom_enable_interrupts(struct dwc3_qcom *qcom)
+ 		dwc3_qcom_enable_port_interrupts(&qcom->ports[i]);
+ }
+ 
++static void dwc3_qcom_pre_gadget_phy_exit(struct dwc3 *dwc)
++{
++	struct dwc3_qcom *qcom = to_dwc3_qcom(dwc);
++	void __iomem *status = qcom->qscratch_base + pwr_evnt_irq_stat_reg[0];
++	u32 val;
++	int ret;
++
++	if (!qcom->ylp_gadget_l2)
++		return;
++
++	/* Match the board firmware's gate, without changing its IRQ mask. */
++	if (!(readl(qcom->qscratch_base + YLP_PWR_EVNT_IRQ_MASK) & PWR_EVNT_LPM_IN_L2_MASK))
++		return;
++
++	/* W1C only the two L2 events. The next core init restores both quirks. */
++	writel(PWR_EVNT_LPM_IN_L2_MASK | PWR_EVNT_LPM_OUT_L2_MASK, status);
++	readl(status);
++	dwc3_qcom_setbits(dwc->regs, DWC3_GUSB2PHYCFG(0) - DWC3_GLOBALS_REGS_START,
++			  DWC3_GUSB2PHYCFG_SUSPHY | DWC3_GUSB2PHYCFG_ENBLSLPM);
++	ret = readl_poll_timeout(status, val, val & PWR_EVNT_LPM_IN_L2_MASK,
++				 0, jiffies_to_usecs(2));
++	writel(PWR_EVNT_LPM_IN_L2_MASK, status);
++	/* Like the vendor peripheral path, continue full teardown on timeout. */
++	if (ret)
++		dev_warn_ratelimited(qcom->dev, "HS-PHY L2 entry timed out (events=%#x)\n", val);
++}
++
+ static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup)
+ {
+ 	u32 val;
+@@ -351,7 +393,8 @@ static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup)
+ 	if (qcom->is_suspended)
+ 		return 0;
+ 
+-	for (i = 0; i < qcom->num_ports; i++) {
++	/* The YLP gadget has already acknowledged the event before PHY exit. */
++	for (i = 0; !qcom->ylp_gadget_l2 && i < qcom->num_ports; i++) {
+ 		val = readl(qcom->qscratch_base + pwr_evnt_irq_stat_reg[i]);
+ 		if (!(val & PWR_EVNT_LPM_IN_L2_MASK))
+ 			dev_err(qcom->dev, "port-%d HS-PHY not in L2\n", i + 1);
+@@ -374,7 +417,25 @@ static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup)
+ 
+ 	qcom->is_suspended = true;
+ 
+-	return 0;
++	/* Only the YLP peripheral callers unwind a failed bandwidth drop. */
++	return qcom->ylp_gadget_l2 ? ret : 0;
++}
++
++static void dwc3_qcom_select_utmi_clk(struct dwc3_qcom *qcom)
++{
++	/* Configure dwc3 to use UTMI clock as PIPE clock not present */
++	dwc3_qcom_setbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
++			  PIPE_UTMI_CLK_DIS);
++
++	usleep_range(100, 1000);
++
++	dwc3_qcom_setbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
++			  PIPE_UTMI_CLK_SEL | PIPE3_PHYSTATUS_SW);
++
++	usleep_range(100, 1000);
++
++	dwc3_qcom_clrbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
++			  PIPE_UTMI_CLK_DIS);
+ }
+ 
+ static int dwc3_qcom_resume(struct dwc3_qcom *qcom, bool wakeup)
+@@ -405,8 +466,22 @@ static int dwc3_qcom_resume(struct dwc3_qcom *qcom, bool wakeup)
+ 	if (qcom->pm_suspended)
+ 		dev_notice(qcom->dev, "YLP USB clocks and ICC ready\n");
+ 
++	/* QSCRATCH may retain all or only part of the PIPE clock setup. */
++	if (qcom->select_utmi_clk) {
++		u32 sel = PIPE_UTMI_CLK_SEL | PIPE3_PHYSTATUS_SW;
++		u32 cfg = readl(qcom->qscratch_base + QSCRATCH_GENERAL_CFG);
++
++		if ((cfg & (sel | PIPE_UTMI_CLK_DIS)) != sel)
++			dwc3_qcom_select_utmi_clk(qcom);
++	}
++
+ 	/* Clear existing events from PHY related to L2 in/out */
+ 	for (i = 0; i < qcom->num_ports; i++) {
++		if (qcom->ylp_gadget_l2) {
++			writel(PWR_EVNT_LPM_IN_L2_MASK | PWR_EVNT_LPM_OUT_L2_MASK,
++			       qcom->qscratch_base + pwr_evnt_irq_stat_reg[i]);
++			continue;
++		}
+ 		dwc3_qcom_setbits(qcom->qscratch_base,
+ 				  pwr_evnt_irq_stat_reg[i],
+ 				  PWR_EVNT_LPM_IN_L2_MASK | PWR_EVNT_LPM_OUT_L2_MASK);
+@@ -441,23 +516,6 @@ static irqreturn_t qcom_dwc3_resume_irq(int irq, void *data)
+ 	return IRQ_HANDLED;
+ }
+ 
+-static void dwc3_qcom_select_utmi_clk(struct dwc3_qcom *qcom)
+-{
+-	/* Configure dwc3 to use UTMI clock as PIPE clock not present */
+-	dwc3_qcom_setbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
+-			  PIPE_UTMI_CLK_DIS);
+-
+-	usleep_range(100, 1000);
+-
+-	dwc3_qcom_setbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
+-			  PIPE_UTMI_CLK_SEL | PIPE3_PHYSTATUS_SW);
+-
+-	usleep_range(100, 1000);
+-
+-	dwc3_qcom_clrbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
+-			  PIPE_UTMI_CLK_DIS);
+-}
+-
+ static int dwc3_qcom_request_irq(struct dwc3_qcom *qcom, int irq,
+ 				 const char *name)
+ {
+@@ -632,10 +690,28 @@ static void dwc3_qcom_sample_probe_reset(struct dwc3 *dwc)
+ 			    readl(qcom->qscratch_base + QSCRATCH_GENERAL_CFG));
+ }
+ 
++static void dwc3_qcom_core_resume_failed(struct dwc3 *dwc)
++{
++	struct dwc3_qcom *qcom = to_dwc3_qcom(dwc);
++	int ret;
++
++	if (!qcom->ylp_gadget_l2 || dwc->phy_exit_error || READ_ONCE(dwc->reconnect_error))
++		return;
++
++	/* Drain the IRQ before the PM core releases the domain and suppliers. */
++	WRITE_ONCE(dwc->gadget_irq_blocked, true);
++	synchronize_irq(dwc->irq_gadget);
++	ret = dwc3_qcom_suspend(qcom, false);
++	if (ret)
++		ylp_resume_error(ret);
++}
++
+ static struct dwc3_glue_ops dwc3_qcom_glue_ops = {
+ 	.pre_set_role	= dwc3_qcom_set_role_notifier,
+ 	.pre_run_stop	= dwc3_qcom_run_stop_notifier,
+ 	.sample_probe_reset = dwc3_qcom_sample_probe_reset,
++	.core_resume_failed = dwc3_qcom_core_resume_failed,
++	.pre_gadget_phy_exit = dwc3_qcom_pre_gadget_phy_exit,
+ };
+ 
+ static int dwc3_qcom_probe(struct platform_device *pdev)
+@@ -646,7 +722,6 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
+ 	struct resource		res;
+ 	struct resource		*r;
+ 	int			ret;
+-	bool			ignore_pipe_clk;
+ 	bool			wakeup_source;
+ 
+ 	qcom = devm_kzalloc_obj(&pdev->dev, *qcom);
+@@ -709,12 +784,15 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
+ 	 * Disable pipe_clk requirement if specified. Used when dwc3
+ 	 * operates without SSPHY and only HS/FS/LS modes are supported.
+ 	 */
+-	ignore_pipe_clk = device_property_read_bool(dev,
+-				"qcom,select-utmi-as-pipe-clk");
+-	if (ignore_pipe_clk)
++	qcom->select_utmi_clk =
++		device_property_read_bool(dev, "qcom,select-utmi-as-pipe-clk");
++	if (qcom->select_utmi_clk)
+ 		dwc3_qcom_select_utmi_clk(qcom);
+ 
+ 	qcom->mode = usb_get_dr_mode(dev);
++	qcom->ylp_gadget_l2 = qcom->mode == USB_DR_MODE_PERIPHERAL &&
++			       qcom->num_ports == 1 &&
++			       of_machine_is_compatible("honor,ylp-w00");
+ 
+ 	if (qcom->mode == USB_DR_MODE_HOST) {
+ 		qcom->current_role = USB_ROLE_HOST;
+@@ -729,6 +807,8 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
+ 			qcom->current_role = USB_ROLE_DEVICE;
+ 	}
+ 
++	/* YLP only allows runtime suspend after the gadget is offline. */
++	qcom->dwc.block_runtime_gadget_irq = qcom->ylp_gadget_l2;
+ 	qcom->dwc.glue_ops = &dwc3_qcom_glue_ops;
+ 
+ 	qcom->dwc.dev = dev;
+@@ -754,7 +834,10 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
+ 	return 0;
+ 
+ remove_core:
+-	dwc3_core_remove(&qcom->dwc);
++	if (dwc3_core_remove(&qcom->dwc) && qcom->ylp_gadget_l2) {
++		dev_err(dev, "incomplete core cleanup after ICC setup failure\n");
++		return ret;
++	}
+ clk_disable:
+ 	clk_bulk_disable_unprepare(qcom->num_clocks, qcom->clks);
+ 
+@@ -765,17 +848,26 @@ static void dwc3_qcom_remove(struct platform_device *pdev)
+ {
+ 	struct dwc3 *dwc = platform_get_drvdata(pdev);
+ 	struct dwc3_qcom *qcom = to_dwc3_qcom(dwc);
++	int ret;
+ 
+-	if (pm_runtime_resume_and_get(qcom->dev) < 0)
++	if (!qcom->ylp_gadget_l2 && pm_runtime_resume_and_get(qcom->dev) < 0)
+ 		return;
+ 
+-	dwc3_core_remove(&qcom->dwc);
+-	clk_bulk_disable_unprepare(qcom->num_clocks, qcom->clks);
++	ret = dwc3_core_remove(dwc);
++	if (ret && qcom->ylp_gadget_l2) {
++		dev_err(qcom->dev, "incomplete gadget teardown: %d\n", ret);
++		return;
++	}
++	if (!qcom->is_suspended)
++		clk_bulk_disable_unprepare(qcom->num_clocks, qcom->clks);
+ 	dwc3_qcom_interconnect_exit(qcom);
+ 
+-	pm_runtime_put_noidle(qcom->dev);
++	if (!qcom->ylp_gadget_l2)
++		pm_runtime_put_noidle(qcom->dev);
+ }
+ 
++static int dwc3_qcom_pm_resume(struct device *dev);
++
+ static int dwc3_qcom_pm_suspend(struct device *dev)
+ {
+ 	struct dwc3 *dwc = dev_get_drvdata(dev);
+@@ -792,12 +884,20 @@ static int dwc3_qcom_pm_suspend(struct device *dev)
+ 		return ret;
+ 
+ 	ret = dwc3_qcom_suspend(qcom, wakeup);
+-	if (ret)
+-		return ret;
+-
+ 	qcom->pm_suspended = true;
++	/* A failing suspend callback gets no matching resume from the PM core. */
++	if (ret) {
++		int restore = dwc3_qcom_pm_resume(dev);
++
++		if (restore) {
++			ylp_resume_error(restore);
++			dev_err(dev, "failed to restore USB after ICC suspend error: %d\n",
++				restore);
++			return -EIO;
++		}
++	}
+ 
+-	return 0;
++	return ret;
+ }
+ 
+ static int dwc3_qcom_pm_resume(struct device *dev)
+@@ -850,15 +950,22 @@ static int dwc3_qcom_prepare(struct device *dev)
+ 
+ 	/* Never issue a second disconnect against a clock-gated wrapper. */
+ 	if (of_machine_is_compatible("honor,ylp-w00")) {
+-		ret = pm_runtime_resume_and_get(dev);
+-		if (ret < 0)
++		/* A fresh resume already tried the gadget. Only retry on a later get. */
++		ret = pm_runtime_get_sync(dev);
++		if (ret >= 0 && READ_ONCE(dwc->reconnect_error))
++			ret = ret ? dwc3_pm_prepare(dwc) : READ_ONCE(dwc->reconnect_error);
++		if (ret < 0) {
++			pm_runtime_put_noidle(dev);
+ 			return ret;
++		}
+ 		qcom->prepare_ref = true;
+ 		return 0;
+ 	}
+ 	return dwc3_pm_prepare(dwc);
+ }
+ 
++static int dwc3_qcom_runtime_resume(struct device *dev);
++
+ static int dwc3_qcom_runtime_suspend(struct device *dev)
+ {
+ 	struct dwc3 *dwc = dev_get_drvdata(dev);
+@@ -876,7 +983,18 @@ static int dwc3_qcom_runtime_suspend(struct device *dev)
+ 	if (ret)
+ 		return ret;
+ 
+-	return dwc3_qcom_suspend(qcom, true);
++	ret = dwc3_qcom_suspend(qcom, true);
++	if (!ret)
++		return 0;
++
++	/* Runtime PM leaves the device active on a suspend error. */
++	if (dwc3_qcom_runtime_resume(dev) || READ_ONCE(dwc->reconnect_error)) {
++		dev_err(dev, "failed to restore USB after ICC runtime suspend error\n");
++		return -EIO;
++	}
++
++	/* A complete rollback must not poison runtime PM. */
++	return -EAGAIN;
+ }
+ 
+ static int dwc3_qcom_runtime_resume(struct device *dev)
+@@ -890,7 +1008,17 @@ static int dwc3_qcom_runtime_resume(struct device *dev)
+ 		return ret;
+ 
+ 	qcom->pm_suspended = false;
+-	return dwc3_runtime_resume(&qcom->dwc);
++	ret = dwc3_runtime_resume(dwc);
++	/*
++	 * genpd stops the device on a failed power callback. A reconnect
++	 * error belongs to the gadget, whose core and IRQ are already live.
++	 * Keep it for prepare, suspend rollback or the next UDC operation.
++	 */
++	if (qcom->ylp_gadget_l2 && ret && !dwc->phy_exit_error &&
++	    ret == READ_ONCE(dwc->reconnect_error))
++		return 0;
++
++	return ret;
+ }
+ 
+ static int dwc3_qcom_runtime_idle(struct device *dev)
+diff --git a/drivers/usb/dwc3/ep0.c b/drivers/usb/dwc3/ep0.c
+index cf5a47b71efc81c2b99d415bd0f2c00426cbe053..72b5a0bd3d251a34f66930c090c57d98ae6c0ca3 100644
+--- a/drivers/usb/dwc3/ep0.c
++++ b/drivers/usb/dwc3/ep0.c
+@@ -27,8 +27,9 @@
+ #include "gadget.h"
+ #include "io.h"
+ 
++static int dwc3_ep0_start_control_status(struct dwc3_ep *dep);
+ static void __dwc3_ep0_do_control_status(struct dwc3 *dwc, struct dwc3_ep *dep);
+-static void __dwc3_ep0_do_control_data(struct dwc3 *dwc,
++static int __dwc3_ep0_do_control_data(struct dwc3 *dwc,
+ 		struct dwc3_ep *dep, struct dwc3_request *req);
+ static int dwc3_ep0_delegate_req(struct dwc3 *dwc,
+ 				 struct usb_ctrlrequest *ctrl);
+@@ -86,10 +87,27 @@ static int dwc3_ep0_start_trans(struct dwc3_ep *dep)
+ 	return 0;
+ }
+ 
++static void dwc3_ep0_start_failed(struct dwc3 *dwc, int ret)
++{
++	struct dwc3_request *req = next_request(&dwc->eps[0]->pending_list);
++
++	if (req && req->request.status == -EINPROGRESS)
++		req->request.status = ret;
++	if (ret != -ETIMEDOUT) {
++		dwc3_ep0_stall_and_restart(dwc);
++		return;
++	}
++
++	dwc->ep0_start_pending = true;
++	if (dwc->err_state == DWC3_ERR_NONE)
++		dwc3_schedule_err_recovery(dwc);
++}
++
+ static int __dwc3_gadget_ep0_queue(struct dwc3_ep *dep,
+ 		struct dwc3_request *req)
+ {
+ 	struct dwc3		*dwc = dep->dwc;
++	int ret;
+ 
+ 	req->request.actual	= 0;
+ 	req->request.status	= -EINPROGRESS;
+@@ -117,7 +135,9 @@ static int __dwc3_gadget_ep0_queue(struct dwc3_ep *dep,
+ 			return 0;
+ 		}
+ 
+-		__dwc3_ep0_do_control_data(dwc, dwc->eps[direction], req);
++		ret = __dwc3_ep0_do_control_data(dwc, dwc->eps[direction], req);
++		if (ret)
++			goto reject;
+ 
+ 		dep->flags &= ~(DWC3_EP_PENDING_REQUEST |
+ 				DWC3_EP0_DIR_IN);
+@@ -134,11 +154,17 @@ static int __dwc3_gadget_ep0_queue(struct dwc3_ep *dep,
+ 
+ 		direction = !dwc->ep0_expect_in;
+ 		dwc->delayed_status = false;
+-		usb_gadget_set_state(dwc->gadget, USB_STATE_CONFIGURED);
+-
+-		if (dwc->ep0state == EP0_STATUS_PHASE)
+-			__dwc3_ep0_do_control_status(dwc, dwc->eps[direction]);
++		if (dwc->ep0state == EP0_STATUS_PHASE) {
++			ret = dwc3_ep0_start_control_status(dwc->eps[direction]);
++			if (ret == -ETIMEDOUT) {
++				dwc3_ep0_start_failed(dwc, ret);
++				return 0;
++			}
++			if (ret)
++				goto reject;
++		}
+ 
++		usb_gadget_set_state(dwc->gadget, USB_STATE_CONFIGURED);
+ 		return 0;
+ 	}
+ 
+@@ -180,12 +206,21 @@ static int __dwc3_gadget_ep0_queue(struct dwc3_ep *dep,
+ 		direction = dwc->ep0_expect_in;
+ 		dwc->ep0state = EP0_DATA_PHASE;
+ 
+-		__dwc3_ep0_do_control_data(dwc, dwc->eps[direction], req);
++		ret = __dwc3_ep0_do_control_data(dwc, dwc->eps[direction], req);
++		if (ret)
++			goto reject;
+ 
+ 		dep->flags &= ~DWC3_EP0_DIR_IN;
+ 	}
+ 
+ 	return 0;
++
++reject:
++	dwc3_gadget_del_and_unmap_request(dep, req, ret);
++	req->status = DWC3_REQUEST_STATUS_COMPLETED;
++	if (dwc->ep0state == EP0_STATUS_PHASE)
++		dwc3_ep0_stall_and_restart(dwc);
++	return ret;
+ }
+ 
+ int dwc3_gadget_ep0_queue(struct usb_ep *ep, struct usb_request *request,
+@@ -205,7 +240,7 @@ int dwc3_gadget_ep0_queue(struct usb_ep *ep, struct usb_request *request,
+ 		goto out;
+ 	}
+ 
+-	if (!dep->endpoint.desc || !dwc->pullups_connected || !dwc->connected) {
++	if (!dep->endpoint.desc || !dwc3_gadget_can_queue(dwc)) {
+ 		dev_err(dwc->dev, "%s: can't queue to disabled endpoint\n",
+ 				dep->name);
+ 		ret = -ESHUTDOWN;
+@@ -226,7 +261,17 @@ int dwc3_gadget_ep0_queue(struct usb_ep *ep, struct usb_request *request,
+ 	return ret;
+ }
+ 
+-void dwc3_ep0_stall_and_restart(struct dwc3 *dwc)
++static int dwc3_ep0_rearm(struct dwc3 *dwc)
++{
++	int ret;
++
++	ret = dwc3_ep0_out_start(dwc);
++	if (ret && dwc->err_state == DWC3_ERR_NONE)
++		dwc3_schedule_err_recovery(dwc);
++	return ret;
++}
++
++int dwc3_ep0_stall_and_restart(struct dwc3 *dwc)
+ {
+ 	struct dwc3_ep		*dep;
+ 
+@@ -255,7 +300,7 @@ void dwc3_ep0_stall_and_restart(struct dwc3 *dwc)
+ 	dwc->eps[0]->trb_enqueue = 0;
+ 	dwc->eps[1]->trb_enqueue = 0;
+ 	dwc->ep0state = EP0_SETUP_PHASE;
+-	dwc3_ep0_out_start(dwc);
++	return dwc3_ep0_rearm(dwc);
+ }
+ 
+ int __dwc3_gadget_ep0_set_halt(struct usb_ep *ep, int value)
+@@ -263,9 +308,7 @@ int __dwc3_gadget_ep0_set_halt(struct usb_ep *ep, int value)
+ 	struct dwc3_ep			*dep = to_dwc3_ep(ep);
+ 	struct dwc3			*dwc = dep->dwc;
+ 
+-	dwc3_ep0_stall_and_restart(dwc);
+-
+-	return 0;
++	return dwc3_ep0_stall_and_restart(dwc);
+ }
+ 
+ int dwc3_gadget_ep0_set_halt(struct usb_ep *ep, int value)
+@@ -286,20 +329,22 @@ int dwc3_gadget_ep0_set_halt(struct usb_ep *ep, int value)
+ 	return ret;
+ }
+ 
+-void dwc3_ep0_out_start(struct dwc3 *dwc)
++int dwc3_ep0_out_start(struct dwc3 *dwc)
+ {
+ 	struct dwc3_ep			*dep;
+ 	int				ret;
+ 	int                             i;
+ 
+-	complete(&dwc->ep0_in_setup);
+-
+ 	dep = dwc->eps[0];
+ 	dwc3_ep0_prepare_one_trb(dep, dwc->ep0_trb_addr, 8,
+ 			DWC3_TRBCTL_CONTROL_SETUP, false);
+ 	ret = dwc3_ep0_start_trans(dep);
+-	if (ret < 0)
++	if (ret < 0) {
+ 		dev_err(dwc->dev, "ep0 out start transfer failed: %d\n", ret);
++		return ret;
++	}
++
++	complete(&dwc->ep0_in_setup);
+ 
+ 	for (i = 2; i < DWC3_ENDPOINTS_NUM; i++) {
+ 		struct dwc3_ep *dwc3_ep;
+@@ -317,6 +362,8 @@ void dwc3_ep0_out_start(struct dwc3 *dwc)
+ 		else
+ 			dwc3_remove_requests(dwc, dwc3_ep, -ESHUTDOWN, false);
+ 	}
++
++	return 0;
+ }
+ 
+ static struct dwc3_ep *dwc3_wIndex_to_dep(struct dwc3 *dwc, __le16 wIndex_le)
+@@ -660,7 +707,9 @@ static int dwc3_ep0_set_config(struct dwc3 *dwc, struct usb_ctrlrequest *ctrl)
+ 		return -EINVAL;
+ 
+ 	case USB_STATE_ADDRESS:
+-		dwc3_gadget_start_config(dwc, 2);
++		ret = dwc3_gadget_start_config(dwc, 2);
++		if (ret)
++			return ret;
+ 		dwc3_gadget_clear_tx_fifos(dwc);
+ 
+ 		ret = dwc3_ep0_delegate_req(dwc, ctrl);
+@@ -962,7 +1011,7 @@ static void dwc3_ep0_complete_status(struct dwc3 *dwc,
+ 		dwc->setup_packet_pending = true;
+ 
+ 	dwc->ep0state = EP0_SETUP_PHASE;
+-	dwc3_ep0_out_start(dwc);
++	dwc3_ep0_rearm(dwc);
+ }
+ 
+ static void dwc3_ep0_xfer_complete(struct dwc3 *dwc,
+@@ -991,7 +1040,7 @@ static void dwc3_ep0_xfer_complete(struct dwc3 *dwc,
+ 	}
+ }
+ 
+-static void __dwc3_ep0_do_control_data(struct dwc3 *dwc,
++static int __dwc3_ep0_do_control_data(struct dwc3 *dwc,
+ 		struct dwc3_ep *dep, struct dwc3_request *req)
+ {
+ 	unsigned int		trb_length = 0;
+@@ -1014,7 +1063,7 @@ static void __dwc3_ep0_do_control_data(struct dwc3 *dwc,
+ 		ret = usb_gadget_map_request_by_dev(dwc->sysdev,
+ 				&req->request, dep->number);
+ 		if (ret)
+-			return;
++			return ret;
+ 
+ 		maxpacket = dep->endpoint.maxpacket;
+ 		rem = req->request.length % maxpacket;
+@@ -1040,7 +1089,7 @@ static void __dwc3_ep0_do_control_data(struct dwc3 *dwc,
+ 		ret = usb_gadget_map_request_by_dev(dwc->sysdev,
+ 				&req->request, dep->number);
+ 		if (ret)
+-			return;
++			return ret;
+ 
+ 		/* prepare normal TRB */
+ 		dwc3_ep0_prepare_one_trb(dep, req->request.dma,
+@@ -1062,7 +1111,7 @@ static void __dwc3_ep0_do_control_data(struct dwc3 *dwc,
+ 		ret = usb_gadget_map_request_by_dev(dwc->sysdev,
+ 				&req->request, dep->number);
+ 		if (ret)
+-			return;
++			return ret;
+ 
+ 		dwc3_ep0_prepare_one_trb(dep, req->request.dma,
+ 				req->request.length, DWC3_TRBCTL_CONTROL_DATA,
+@@ -1073,9 +1122,18 @@ static void __dwc3_ep0_do_control_data(struct dwc3 *dwc,
+ 		ret = dwc3_ep0_start_trans(dep);
+ 	}
+ 
+-	if (ret < 0)
+-		dev_err(dwc->dev,
+-			"ep0 data phase start transfer failed: %d\n", ret);
++	if (ret == -ETIMEDOUT) {
++		/* The controller may own the buffer. Complete it after halt. */
++		dev_err(dwc->dev, "ep0 data phase start transfer timed out\n");
++		dwc3_ep0_start_failed(dwc, ret);
++		return 0;
++	}
++	if (ret) {
++		dep->trb_enqueue = 0;
++		dwc->ep0_bounced = false;
++	}
++
++	return ret;
+ }
+ 
+ static int dwc3_ep0_start_control_status(struct dwc3_ep *dep)
+@@ -1095,9 +1153,11 @@ static void __dwc3_ep0_do_control_status(struct dwc3 *dwc, struct dwc3_ep *dep)
+ 	int	ret;
+ 
+ 	ret = dwc3_ep0_start_control_status(dep);
+-	if (ret)
++	if (ret) {
+ 		dev_err(dwc->dev,
+ 			"ep0 status phase start transfer failed: %d\n", ret);
++		dwc3_ep0_start_failed(dwc, ret);
++	}
+ }
+ 
+ static void dwc3_ep0_do_control_status(struct dwc3 *dwc,
+@@ -1214,6 +1274,9 @@ void dwc3_ep0_interrupt(struct dwc3 *dwc,
+ 	struct dwc3_ep	*dep = dwc->eps[event->endpoint_number];
+ 	u8		cmd;
+ 
++	if (dwc->ep0_start_pending)
++		return;
++
+ 	switch (event->endpoint_event) {
+ 	case DWC3_DEPEVT_XFERCOMPLETE:
+ 		dwc3_ep0_xfer_complete(dwc, event);
+diff --git a/drivers/usb/dwc3/gadget.c b/drivers/usb/dwc3/gadget.c
+index 4e1cb0ee5f9cd969d4109b403c2929e0dfc8aaab..ad7e5f151b05b7d0641ae0be478ea992d2422e2f 100644
+--- a/drivers/usb/dwc3/gadget.c
++++ b/drivers/usb/dwc3/gadget.c
+@@ -144,6 +144,9 @@ static void dwc3_ep0_reset_state(struct dwc3 *dwc)
+ {
+ 	unsigned int	dir;
+ 
++	if (dwc->ep0_start_pending)
++		return;
++
+ 	if (dwc->ep0state != EP0_SETUP_PHASE) {
+ 		dir = !!dwc->ep0_expect_in;
+ 		if (dwc->ep0state == EP0_DATA_PHASE)
+@@ -191,7 +194,7 @@ static void dwc3_ep_inc_deq(struct dwc3_ep *dep)
+ 	dwc3_ep_inc_trb(&dep->trb_dequeue);
+ }
+ 
+-static void dwc3_gadget_del_and_unmap_request(struct dwc3_ep *dep,
++void dwc3_gadget_del_and_unmap_request(struct dwc3_ep *dep,
+ 		struct dwc3_request *req, int status)
+ {
+ 	struct dwc3			*dwc = dep->dwc;
+@@ -203,7 +206,7 @@ static void dwc3_gadget_del_and_unmap_request(struct dwc3_ep *dep,
+ 	if (req->request.status == -EINPROGRESS)
+ 		req->request.status = status;
+ 
+-	if (req->trb)
++	if (req->trb || dep->number > 1)
+ 		usb_gadget_unmap_request_by_dev(dwc->sysdev,
+ 				&req->request, req->direction);
+ 
+@@ -1042,6 +1045,10 @@ void dwc3_remove_requests(struct dwc3 *dwc, struct dwc3_ep *dep, int status,
+ {
+ 	struct dwc3_request		*req;
+ 
++	/* START timed out without a usable transfer index. Wait for halt. */
++	if (dep->flags & DWC3_EP_START_PENDING)
++		return;
++
+ 	dwc3_stop_active_transfer(dep, false, interrupt);
+ 
+ 	/* If endxfer is delayed, avoid unmapping requests */
+@@ -1205,7 +1212,12 @@ static int dwc3_gadget_ep_disable(struct usb_ep *ep)
+ 		return 0;
+ 
+ 	spin_lock_irqsave(&dwc->lock, flags);
+-	ret = __dwc3_gadget_ep_disable(dep);
++	if (dep->flags & DWC3_EP_START_PENDING) {
++		dep->flags |= DWC3_EP_DISABLE_PENDING;
++		ret = -EBUSY;
++	} else {
++		ret = __dwc3_gadget_ep_disable(dep);
++	}
+ 	spin_unlock_irqrestore(&dwc->lock, flags);
+ 
+ 	return ret;
+@@ -1609,6 +1621,12 @@ static int dwc3_prepare_trbs_linear(struct dwc3_ep *dep,
+ 	return dwc3_prepare_last_sg(dep, req, req->request.length, 0);
+ }
+ 
++static bool dwc3_ep_maps_on_queue(struct dwc3_ep *dep)
++{
++	return !dep->stream_capable &&
++		(dep->type == USB_ENDPOINT_XFER_BULK || dep->type == USB_ENDPOINT_XFER_INT);
++}
++
+ /*
+  * dwc3_prepare_trbs - setup TRBs from requests
+  * @dep: endpoint for which requests are being prepared
+@@ -1659,10 +1677,12 @@ static int dwc3_prepare_trbs(struct dwc3_ep *dep)
+ 	list_for_each_entry_safe(req, n, &dep->pending_list, list) {
+ 		struct dwc3	*dwc = dep->dwc;
+ 
+-		ret = usb_gadget_map_request_by_dev(dwc->sysdev, &req->request,
+-						    dep->direction);
+-		if (ret)
+-			return ret;
++		if (!dwc3_ep_maps_on_queue(dep)) {
++			ret = usb_gadget_map_request_by_dev(dwc->sysdev, &req->request,
++							    dep->direction);
++			if (ret)
++				return ret;
++		}
+ 
+ 		req->start_sg		= req->request.sg;
+ 		req->num_pending_sgs	= req->request.num_mapped_sgs;
+@@ -1692,8 +1712,39 @@ static int dwc3_prepare_trbs(struct dwc3_ep *dep)
+ }
+ 
+ static void dwc3_gadget_ep_cleanup_cancelled_requests(struct dwc3_ep *dep);
++static void dwc3_gadget_ep_skip_trbs(struct dwc3_ep *dep, struct dwc3_request *req);
++
++static int dwc3_gadget_start_failed(struct dwc3_ep *dep, struct dwc3_request *queued,
++				    int status)
++{
++	struct dwc3_request *req, *tmp;
++
++	if (status == -ETIMEDOUT) {
++		/* Without a command reply the controller may own the TRBs. */
++		dep->flags |= DWC3_EP_START_PENDING;
++		list_for_each_entry(req, &dep->started_list, list)
++			req->request.status = status;
++		dwc3_schedule_err_recovery(dep->dwc);
++		return queued ? 0 : status;
++	}
++
++	/* A rejected START owns no TRBs. Do not complete within queue. */
++	if (queued) {
++		dwc3_gadget_ep_skip_trbs(dep, queued);
++		dwc3_gadget_del_and_unmap_request(dep, queued, status);
++		queued->status = DWC3_REQUEST_STATUS_COMPLETED;
++	} else {
++		list_for_each_entry_safe(req, tmp, &dep->started_list, list) {
++			req->request.status = status;
++			dwc3_gadget_move_cancelled_request(req, DWC3_REQUEST_STATUS_DEQUEUED);
++		}
++		dwc3_gadget_ep_cleanup_cancelled_requests(dep);
++	}
+ 
+-static int __dwc3_gadget_kick_transfer(struct dwc3_ep *dep)
++	return status;
++}
++
++static int __dwc3_gadget_kick_transfer(struct dwc3_ep *dep, struct dwc3_request *queued)
+ {
+ 	struct dwc3_gadget_ep_cmd_params params;
+ 	struct dwc3_request		*req;
+@@ -1746,6 +1797,9 @@ static int __dwc3_gadget_kick_transfer(struct dwc3_ep *dep)
+ 	if (ret < 0) {
+ 		struct dwc3_request *tmp;
+ 
++		if (starting && dwc3_ep_maps_on_queue(dep))
++			return dwc3_gadget_start_failed(dep, queued, ret);
++
+ 		if (ret == -EAGAIN)
+ 			return ret;
+ 
+@@ -1776,8 +1830,6 @@ static int __dwc3_gadget_get_frame(struct dwc3 *dwc)
+ 	return DWC3_DSTS_SOFFN(reg);
+ }
+ 
+-static void dwc3_schedule_err_recovery(struct dwc3 *dwc);
+-
+ /**
+  * __dwc3_stop_active_transfer - stop the current active transfer
+  * @dep: isoc endpoint
+@@ -1947,7 +1999,7 @@ static int dwc3_gadget_start_isoc_quirk(struct dwc3_ep *dep)
+ 	dep->start_cmd_status = 0;
+ 	dep->combo_num = 0;
+ 
+-	return __dwc3_gadget_kick_transfer(dep);
++	return __dwc3_gadget_kick_transfer(dep, NULL);
+ }
+ 
+ static int __dwc3_gadget_start_isoc(struct dwc3_ep *dep)
+@@ -2000,7 +2052,7 @@ static int __dwc3_gadget_start_isoc(struct dwc3_ep *dep)
+ 
+ 		dep->frame_number = DWC3_ALIGN_FRAME(dep, future_interval);
+ 
+-		ret = __dwc3_gadget_kick_transfer(dep);
++		ret = __dwc3_gadget_kick_transfer(dep, NULL);
+ 		if (ret != -EAGAIN)
+ 			break;
+ 	}
+@@ -2021,7 +2073,7 @@ static int __dwc3_gadget_ep_queue(struct dwc3_ep *dep, struct dwc3_request *req)
+ 	struct dwc3		*dwc = dep->dwc;
+ 
+ 	if (!(dep->flags & DWC3_EP_ENABLED) || !dep->endpoint.desc ||
+-	    !dwc->pullups_connected || !dwc->connected) {
++	    !dwc3_gadget_can_queue(dwc)) {
+ 		dev_dbg(dwc->dev, "%s: can't queue to disabled endpoint\n",
+ 				dep->name);
+ 		return -ESHUTDOWN;
+@@ -2036,6 +2088,19 @@ static int __dwc3_gadget_ep_queue(struct dwc3_ep *dep, struct dwc3_request *req)
+ 				dep->name, &req->request))
+ 		return -EINVAL;
+ 
++	if (dep->flags & DWC3_EP_START_PENDING)
++		return -EBUSY;
++
++	/* Report mapping errors before accepting even a deferred request. */
++	if (dwc3_ep_maps_on_queue(dep)) {
++		int ret;
++
++		ret = usb_gadget_map_request_by_dev(dwc->sysdev, &req->request,
++						    dep->direction);
++		if (ret)
++			return ret;
++	}
++
+ 	pm_runtime_get(dwc->dev);
+ 
+ 	req->request.actual	= 0;
+@@ -2078,7 +2143,20 @@ static int __dwc3_gadget_ep_queue(struct dwc3_ep *dep, struct dwc3_request *req)
+ 		}
+ 	}
+ 
+-	__dwc3_gadget_kick_transfer(dep);
++	if (dwc3_ep_maps_on_queue(dep)) {
++		/*
++		 * A completion can requeue while the event handler is still
++		 * retiring the previous batch. Let that handler start the
++		 * backlog, so a synchronous START only owns this request.
++		 */
++		if (!(dep->flags & DWC3_EP_TRANSFER_STARTED) &&
++		    (!list_empty(&dep->started_list) || next_request(&dep->pending_list) != req))
++			return 0;
++
++		return __dwc3_gadget_kick_transfer(dep, req);
++	}
++
++	__dwc3_gadget_kick_transfer(dep, NULL);
+ 
+ 	return 0;
+ }
+@@ -2182,6 +2260,11 @@ static int dwc3_gadget_ep_dequeue(struct usb_ep *ep,
+ 
+ 	spin_lock_irqsave(&dwc->lock, flags);
+ 
++	if (dep->flags & DWC3_EP_START_PENDING) {
++		ret = -EBUSY;
++		goto out;
++	}
++
+ 	list_for_each_entry(r, &dep->cancelled_list, list) {
+ 		if (r == req)
+ 			goto out;
+@@ -2198,6 +2281,8 @@ static int dwc3_gadget_ep_dequeue(struct usb_ep *ep,
+ 			 */
+ 			if (dep->number > 1)
+ 				dwc3_gadget_giveback(dep, req, -ECONNRESET);
++			else if (dwc->ep0_start_pending)
++				ret = -EBUSY;
+ 			else
+ 				dwc3_ep0_reset_state(dwc);
+ 			goto out;
+@@ -2242,6 +2327,9 @@ int __dwc3_gadget_ep_set_halt(struct dwc3_ep *dep, int value, int protocol)
+ 	struct dwc3_request			*tmp;
+ 	int					ret;
+ 
++	if (dep->flags & DWC3_EP_START_PENDING)
++		return -EBUSY;
++
+ 	if (usb_endpoint_xfer_isoc(dep->endpoint.desc)) {
+ 		dev_err(dwc->dev, "%s is of Isochronous type\n", dep->name);
+ 		return -EINVAL;
+@@ -2313,7 +2401,7 @@ int __dwc3_gadget_ep_set_halt(struct dwc3_ep *dep, int value, int protocol)
+ 
+ 		if ((dep->flags & DWC3_EP_DELAY_START) &&
+ 		    !usb_endpoint_xfer_isoc(dep->endpoint.desc))
+-			__dwc3_gadget_kick_transfer(dep);
++			__dwc3_gadget_kick_transfer(dep, NULL);
+ 
+ 		dep->flags &= ~DWC3_EP_DELAY_START;
+ 	}
+@@ -2680,9 +2768,10 @@ static int dwc3_gadget_run_stop(struct dwc3 *dwc, int is_on)
+ 	u32			reg;
+ 	u32			timeout = 2000;
+ 	u32			saved_config = 0;
++	unsigned long		flags;
+ 
+ 	if (pm_runtime_suspended(dwc->dev))
+-		return 0;
++		return -EHOSTDOWN;
+ 
+ 	/*
+ 	 * When operating in USB 2.0 speeds (HS/FS), ensure that
+@@ -2723,13 +2812,14 @@ static int dwc3_gadget_run_stop(struct dwc3 *dwc, int is_on)
+ 		reg |= DWC3_DCTL_RUN_STOP;
+ 
+ 		__dwc3_gadget_set_speed(dwc);
+-		dwc->pullups_connected = true;
+ 	} else {
+ 		reg &= ~DWC3_DCTL_RUN_STOP;
+-
+-		dwc->pullups_connected = false;
+ 	}
+ 
++	spin_lock_irqsave(&dwc->lock, flags);
++	dwc->run_stop_pending = true;
++	spin_unlock_irqrestore(&dwc->lock, flags);
++
+ 	dwc3_pre_run_stop(dwc, is_on);
+ 	dwc3_gadget_dctl_write_safe(dwc, reg);
+ 
+@@ -2737,7 +2827,9 @@ static int dwc3_gadget_run_stop(struct dwc3 *dwc, int is_on)
+ 		usleep_range(1000, 2000);
+ 		reg = dwc3_readl(dwc, DWC3_DSTS);
+ 		reg &= DWC3_DSTS_DEVCTRLHLT;
+-	} while (--timeout && !(!is_on ^ !reg));
++		if (!!reg != !!is_on)
++			break;
++	} while (--timeout);
+ 
+ 	if (saved_config) {
+ 		reg = dwc3_readl(dwc, DWC3_GUSB2PHYCFG(0));
+@@ -2748,6 +2840,11 @@ static int dwc3_gadget_run_stop(struct dwc3 *dwc, int is_on)
+ 	if (!timeout)
+ 		return -ETIMEDOUT;
+ 
++	spin_lock_irqsave(&dwc->lock, flags);
++	dwc->pullups_connected = is_on;
++	dwc->run_stop_pending = false;
++	spin_unlock_irqrestore(&dwc->lock, flags);
++
+ 	return 0;
+ }
+ 
+@@ -2755,13 +2852,34 @@ static void dwc3_gadget_disable_irq(struct dwc3 *dwc);
+ static void __dwc3_gadget_stop(struct dwc3 *dwc);
+ static int __dwc3_gadget_start(struct dwc3 *dwc);
+ 
++static void dwc3_gadget_retire_pending_starts(struct dwc3 *dwc)
++{
++	unsigned int i;
++
++	for (i = 2; i < dwc->num_eps; i++) {
++		struct dwc3_ep *dep = dwc->eps[i];
++
++		if (!dep || !(dep->flags & DWC3_EP_START_PENDING))
++			continue;
++		dep->flags &= ~DWC3_EP_START_PENDING;
++		dwc3_remove_requests(dwc, dep, -ESHUTDOWN, false);
++		if (dep->flags & DWC3_EP_DISABLE_PENDING) {
++			dep->flags &= ~DWC3_EP_DISABLE_PENDING;
++			spin_unlock(&dwc->lock);
++			usb_ep_disable(&dep->endpoint);
++			spin_lock(&dwc->lock);
++		}
++	}
++}
++
+ static int dwc3_gadget_soft_disconnect(struct dwc3 *dwc)
+ {
+ 	unsigned long flags;
++	bool wait_for_setup;
+ 	int ret;
+ 
+ 	spin_lock_irqsave(&dwc->lock, flags);
+-	if (!dwc->pullups_connected) {
++	if (!dwc->pullups_connected && !dwc->run_stop_pending) {
+ 		spin_unlock_irqrestore(&dwc->lock, flags);
+ 		return 0;
+ 	}
+@@ -2783,6 +2901,11 @@ static int dwc3_gadget_soft_disconnect(struct dwc3 *dwc)
+ 	 * bit.
+ 	 */
+ 	dwc3_stop_active_transfers(dwc);
++
++	/* Do not lose an EP0 completion between the test and reinit. */
++	wait_for_setup = !dwc->ep0_start_pending && dwc->ep0state != EP0_SETUP_PHASE;
++	if (wait_for_setup)
++		reinit_completion(&dwc->ep0_in_setup);
+ 	spin_unlock_irqrestore(&dwc->lock, flags);
+ 
+ 	/*
+@@ -2792,9 +2915,7 @@ static int dwc3_gadget_soft_disconnect(struct dwc3 *dwc)
+ 	 * stall the transfer, and move back to the SETUP phase, so that any
+ 	 * pending endxfers can be executed.
+ 	 */
+-	if (dwc->ep0state != EP0_SETUP_PHASE) {
+-		reinit_completion(&dwc->ep0_in_setup);
+-
++	if (wait_for_setup) {
+ 		ret = wait_for_completion_timeout(&dwc->ep0_in_setup,
+ 				msecs_to_jiffies(DWC3_PULL_UP_TIMEOUT));
+ 		if (ret == 0) {
+@@ -2813,6 +2934,8 @@ static int dwc3_gadget_soft_disconnect(struct dwc3 *dwc)
+ 	 * DSTS.DEVCTLHLT.
+ 	 */
+ 	ret = dwc3_gadget_run_stop(dwc, false);
++	if (ret)
++		return ret;
+ 
+ 	/*
+ 	 * Stop the gadget after controller is halted, so that if needed, the
+@@ -2821,6 +2944,15 @@ static int dwc3_gadget_soft_disconnect(struct dwc3 *dwc)
+ 	 * gadget stop.
+ 	 */
+ 	spin_lock_irqsave(&dwc->lock, flags);
++	dwc3_gadget_retire_pending_starts(dwc);
++	if (dwc->ep0_start_pending) {
++		/* DEVCTRLHLT now permits releasing the pending control request. */
++		dwc->ep0_start_pending = false;
++		dwc->eps[0]->trb_enqueue = 0;
++		dwc->eps[1]->trb_enqueue = 0;
++		dwc->ep0state = EP0_SETUP_PHASE;
++		dwc3_stop_active_transfers(dwc);
++	}
+ 	__dwc3_gadget_stop(dwc);
+ 	spin_unlock_irqrestore(&dwc->lock, flags);
+ 
+@@ -2833,6 +2965,12 @@ static int dwc3_gadget_soft_connect(struct dwc3 *dwc)
+ {
+ 	int ret;
+ 
++	if (dwc->run_stop_pending) {
++		ret = dwc3_gadget_soft_disconnect(dwc);
++		if (ret)
++			return ret;
++	}
++
+ 	/*
+ 	 * In the Synopsys DWC_usb31 1.90a programming guide section
+ 	 * 4.1.9, it specifies that for a reconnect after a
+@@ -2848,7 +2986,11 @@ static int dwc3_gadget_soft_connect(struct dwc3 *dwc)
+ 	if (ret)
+ 		return ret;
+ 
+-	return dwc3_gadget_run_stop(dwc, true);
++	ret = dwc3_gadget_run_stop(dwc, true);
++	if (ret && dwc3_gadget_soft_disconnect(dwc))
++		dev_err(dwc->dev, "failed to halt after RUN error\n");
++
++	return ret;
+ }
+ 
+ static int dwc3_gadget_pullup(struct usb_gadget *g, int is_on)
+@@ -2858,45 +3000,45 @@ static int dwc3_gadget_pullup(struct usb_gadget *g, int is_on)
+ 
+ 	is_on = !!is_on;
+ 
+-	dwc->softconnect = is_on;
+-
+-	/*
+-	 * Avoid issuing a runtime resume if the device is already in the
+-	 * suspended state during gadget disconnect.  DWC3 gadget was already
+-	 * halted/stopped during runtime suspend.
+-	 */
++	/* A suspended controller was already halted by runtime PM. */
+ 	if (!is_on) {
++		mutex_lock(&dwc->connect_mutex);
++		WRITE_ONCE(dwc->softconnect, false);
++		if (dwc->gadget_paused && dwc->gadget_irq_blocked &&
++		    !dwc->pullups_connected && !dwc->run_stop_pending) {
++			mutex_unlock(&dwc->connect_mutex);
++			return 0;
++		}
++		mutex_unlock(&dwc->connect_mutex);
+ 		pm_runtime_barrier(dwc->dev);
+-		if (pm_runtime_suspended(dwc->dev))
++		if (pm_runtime_suspended(dwc->dev) && !dwc->run_stop_pending)
+ 			return 0;
+ 	}
+ 
+-	/*
+-	 * Check the return value for successful resume, or error.  For a
+-	 * successful resume, the DWC3 runtime PM resume routine will handle
+-	 * the run stop sequence, so avoid duplicate operations here.
+-	 */
+-	ret = pm_runtime_get_sync(dwc->dev);
+-	if (!ret || ret < 0) {
+-		pm_runtime_put(dwc->dev);
+-		if (ret < 0)
+-			pm_runtime_set_suspended(dwc->dev);
++	/* Let runtime PM restore the core before starting a new connection. */
++	ret = pm_runtime_resume_and_get(dwc->dev);
++	if (ret < 0)
+ 		return ret;
+-	}
+-
+-	if (dwc->pullups_connected == is_on) {
+-		pm_runtime_put(dwc->dev);
+-		return 0;
+-	}
+ 
+ 	synchronize_irq(dwc->irq_gadget);
+-
+-	/* Serialize against dwc3_err_recovery_work() */
+ 	mutex_lock(&dwc->connect_mutex);
+-	if (!is_on)
+-		ret = dwc3_gadget_soft_disconnect(dwc);
+-	else
+-		ret = dwc3_gadget_soft_connect(dwc);
++	if (is_on && dwc->gadget_paused) {
++		ret = -EHOSTDOWN;
++		goto out;
++	}
++
++	WRITE_ONCE(dwc->softconnect, is_on);
++	if (dwc->run_stop_pending || dwc->pullups_connected != is_on) {
++		if (is_on)
++			ret = dwc3_gadget_soft_connect(dwc);
++		else
++			ret = dwc3_gadget_soft_disconnect(dwc);
++	}
++	if (!ret)
++		WRITE_ONCE(dwc->reconnect_error, 0);
++	else if (is_on)
++		WRITE_ONCE(dwc->softconnect, false);
++out:
+ 	mutex_unlock(&dwc->connect_mutex);
+ 
+ 	pm_runtime_put(dwc->dev);
+@@ -3069,7 +3211,12 @@ static int __dwc3_gadget_start(struct dwc3 *dwc)
+ 	dwc->ep0_bounced = false;
+ 	dwc->link_state = DWC3_LINK_STATE_SS_DIS;
+ 	dwc->delayed_status = false;
+-	dwc3_ep0_out_start(dwc);
++	ret = dwc3_ep0_out_start(dwc);
++	if (ret) {
++		dwc->ep0state = EP0_UNCONNECTED;
++		__dwc3_gadget_ep_disable(dwc->eps[1]);
++		goto err1;
++	}
+ 
+ 	dwc3_gadget_enable_irq(dwc);
+ 	dwc3_enable_susphy(dwc, true);
+@@ -3269,14 +3416,42 @@ static int dwc3_gadget_check_config(struct usb_gadget *g)
+ 	return 0;
+ }
+ 
++/* Close the producer under the event lock before draining outside both locks. */
++static void dwc3_gadget_cancel_recovery(struct dwc3 *dwc)
++{
++	unsigned long flags;
++
++	if (!cancel_work_sync(&dwc->err_recovery_work))
++		return;
++
++	spin_lock_irqsave(&dwc->lock, flags);
++	if (dwc->err_state == DWC3_ERR_RECOVERY)
++		dwc->err_state = DWC3_ERR_NONE;
++	spin_unlock_irqrestore(&dwc->lock, flags);
++	pm_runtime_put(dwc->dev);
++}
++
++static void dwc3_gadget_pause_recovery(struct dwc3 *dwc, bool pause)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&dwc->lock, flags);
++	dwc->gadget_paused = pause;
++	spin_unlock_irqrestore(&dwc->lock, flags);
++}
++
+ static void dwc3_gadget_async_callbacks(struct usb_gadget *g, bool enable)
+ {
+ 	struct dwc3		*dwc = gadget_to_dwc(g);
+ 	unsigned long		flags;
+ 
++	mutex_lock(&dwc->connect_mutex);
+ 	spin_lock_irqsave(&dwc->lock, flags);
+ 	dwc->async_callbacks = enable;
+ 	spin_unlock_irqrestore(&dwc->lock, flags);
++	mutex_unlock(&dwc->connect_mutex);
++	if (!enable)
++		dwc3_gadget_cancel_recovery(dwc);
+ }
+ 
+ static const struct usb_gadget_ops dwc3_gadget_ops = {
+@@ -3353,8 +3528,6 @@ static int dwc3_gadget_init_in_endpoint(struct dwc3_ep *dep)
+ 
+ 	dep->endpoint.max_streams = 16;
+ 	dep->endpoint.ops = &dwc3_gadget_ep_ops;
+-	list_add_tail(&dep->endpoint.ep_list,
+-			&dwc->gadget->ep_list);
+ 	dep->endpoint.caps.type_iso = true;
+ 	dep->endpoint.caps.type_bulk = true;
+ 	dep->endpoint.caps.type_int = true;
+@@ -3400,8 +3573,6 @@ static int dwc3_gadget_init_out_endpoint(struct dwc3_ep *dep)
+ 	usb_ep_set_maxpacket_limit(&dep->endpoint, size);
+ 	dep->endpoint.max_streams = 16;
+ 	dep->endpoint.ops = &dwc3_gadget_ep_ops;
+-	list_add_tail(&dep->endpoint.ep_list,
+-			&dwc->gadget->ep_list);
+ 	dep->endpoint.caps.type_iso = true;
+ 	dep->endpoint.caps.type_bulk = true;
+ 	dep->endpoint.caps.type_int = true;
+@@ -3467,7 +3638,6 @@ static int dwc3_gadget_init_endpoint(struct dwc3 *dwc, u8 epnum)
+ 	dep->dwc = dwc;
+ 	dep->number = epnum;
+ 	dep->direction = direction;
+-	dwc->eps[epnum] = dep;
+ 	dep->combo_num = 0;
+ 	dep->start_cmd_status = 0;
+ 
+@@ -3488,8 +3658,10 @@ static int dwc3_gadget_init_endpoint(struct dwc3 *dwc, u8 epnum)
+ 	else
+ 		ret = dwc3_gadget_init_out_endpoint(dep);
+ 
+-	if (ret)
++	if (ret) {
++		kfree(dep);
+ 		return ret;
++	}
+ 
+ 	dep->endpoint.caps.dir_in = direction;
+ 	dep->endpoint.caps.dir_out = !direction;
+@@ -3499,6 +3671,10 @@ static int dwc3_gadget_init_endpoint(struct dwc3 *dwc, u8 epnum)
+ 	INIT_LIST_HEAD(&dep->cancelled_list);
+ 	INIT_DELAYED_WORK(&dep->nostream_work, dwc3_nostream_work);
+ 
++	dwc->eps[epnum] = dep;
++	if (num)
++		list_add_tail(&dep->endpoint.ep_list, &dwc->gadget->ep_list);
++
+ 	dwc3_debugfs_create_endpoint_dir(dep);
+ 
+ 	return 0;
+@@ -3569,6 +3745,9 @@ static void dwc3_gadget_free_endpoints(struct dwc3 *dwc)
+ 		dep = dwc->eps[epnum];
+ 		if (!dep)
+ 			continue;
++		dwc3_debugfs_remove_endpoint_dir(dep);
++		cancel_delayed_work_sync(&dep->nostream_work);
++
+ 		/*
+ 		 * Physical endpoints 0 and 1 are special; they form the
+ 		 * bi-directional USB endpoint 0.
+@@ -3583,8 +3762,7 @@ static void dwc3_gadget_free_endpoints(struct dwc3 *dwc)
+ 			list_del(&dep->endpoint.ep_list);
+ 		}
+ 
+-		dwc3_debugfs_remove_endpoint_dir(dep);
+-		cancel_delayed_work_sync(&dep->nostream_work);
++		dwc->eps[epnum] = NULL;
+ 		kfree(dep);
+ 	}
+ }
+@@ -3761,8 +3939,7 @@ static bool dwc3_gadget_ep_should_continue(struct dwc3_ep *dep)
+ 	struct dwc3_request	*req;
+ 	struct dwc3		*dwc = dep->dwc;
+ 
+-	if (!dep->endpoint.desc || !dwc->pullups_connected ||
+-	    !dwc->connected)
++	if (!dep->endpoint.desc || !dwc3_gadget_can_queue(dwc))
+ 		return false;
+ 
+ 	if (!list_empty(&dep->pending_list))
+@@ -3804,7 +3981,7 @@ static bool dwc3_gadget_endpoint_trbs_complete(struct dwc3_ep *dep,
+ 		(list_empty(&dep->pending_list) || status == -EXDEV))
+ 		dwc3_stop_active_transfer(dep, false, true);
+ 	else if (dwc3_gadget_ep_should_continue(dep))
+-		if (__dwc3_gadget_kick_transfer(dep) == 0)
++		if (__dwc3_gadget_kick_transfer(dep, NULL) == 0)
+ 			no_started_trb = false;
+ 
+ out:
+@@ -3950,7 +4127,7 @@ static void dwc3_gadget_endpoint_command_complete(struct dwc3_ep *dep,
+ 	if ((dep->flags & DWC3_EP_DELAY_START) &&
+ 	    (dep->flags & DWC3_EP_ENABLED) &&
+ 	    !usb_endpoint_xfer_isoc(dep->endpoint.desc))
+-		__dwc3_gadget_kick_transfer(dep);
++		__dwc3_gadget_kick_transfer(dep, NULL);
+ 
+ 	dep->flags &= ~DWC3_EP_DELAY_START;
+ }
+@@ -3993,6 +4170,9 @@ static void dwc3_endpoint_interrupt(struct dwc3 *dwc,
+ 		return;
+ 	}
+ 
++	if (dep->flags & DWC3_EP_START_PENDING)
++		return;
++
+ 	if (!(dep->flags & DWC3_EP_ENABLED)) {
+ 		if ((epnum > 1) && !(dep->flags & DWC3_EP_TRANSFER_STARTED))
+ 			return;
+@@ -4725,10 +4905,22 @@ static irqreturn_t dwc3_thread_interrupt(int irq, void *_evt)
+ 	return ret;
+ }
+ 
+-static void dwc3_schedule_err_recovery(struct dwc3 *dwc)
++static bool dwc3_gadget_may_recover(struct dwc3 *dwc)
++{
++	return !dwc->gadget_paused && !READ_ONCE(dwc->gadget_irq_blocked) &&
++	       dwc->async_callbacks && READ_ONCE(dwc->softconnect);
++}
++
++void dwc3_schedule_err_recovery(struct dwc3 *dwc)
+ {
++	if (!dwc3_gadget_may_recover(dwc) || dwc->err_state != DWC3_ERR_NONE)
++		return;
++
++	/* Pin the live controller. A worker must never wait for its own suspend. */
+ 	dwc->err_state = DWC3_ERR_RECOVERY;
+-	schedule_work(&dwc->err_recovery_work);
++	pm_runtime_get_noresume(dwc->dev);
++	if (!schedule_work(&dwc->err_recovery_work))
++		pm_runtime_put_noidle(dwc->dev);
+ }
+ 
+ static irqreturn_t dwc3_check_event_buf(struct dwc3_event_buffer *evt)
+@@ -4848,51 +5040,39 @@ static void dwc3_err_recovery_work(struct work_struct *work)
+ {
+ 	struct dwc3 *dwc = container_of(work, struct dwc3, err_recovery_work);
+ 	unsigned long flags;
+-	int ret;
++	int ret = 0;
++	u32 count;
+ 
+-	/* serializes against dwc3_gadget_pullup() */
+ 	mutex_lock(&dwc->connect_mutex);
++	if (!dwc3_gadget_may_recover(dwc) || !dwc->gadget_driver ||
++	    (!dwc->pullups_connected && !dwc->run_stop_pending))
++		goto out;
+ 
+ 	ret = dwc3_gadget_soft_disconnect(dwc);
+-
+-	dwc3_disconnect_gadget_sleepable(dwc);
+-
+ 	if (ret)
+-		goto err_unrecoverable;
+-
+-	if (dwc->softconnect) {
+-		u32 count;
+-		/*
+-		 * Wait irq to finish before soft_connect resets evt->lpos and
+-		 * the event buffer registers to avoid racing with
+-		 * dwc3_process_event_buf().
+-		 */
+-		synchronize_irq(dwc->irq_gadget);
+-
+-		spin_lock_irqsave(&dwc->lock, flags);
+-		count = ++dwc->err_recovery_count;
+-		spin_unlock_irqrestore(&dwc->lock, flags);
++		goto out;
++	dwc3_disconnect_gadget_sleepable(dwc);
+ 
+-		if (count > DWC3_ERR_RECOVERY_MAX)
+-			goto err_unrecoverable;
++	/* Drain the old event buffer before soft_connect resets its position. */
++	synchronize_irq(dwc->irq_gadget);
++	spin_lock_irqsave(&dwc->lock, flags);
++	count = ++dwc->err_recovery_count;
++	spin_unlock_irqrestore(&dwc->lock, flags);
+ 
++	if (count > DWC3_ERR_RECOVERY_MAX)
++		ret = -EIO;
++	else
+ 		ret = dwc3_gadget_soft_connect(dwc);
+-		if (ret)
+-			goto err_unrecoverable;
+-	}
+-	mutex_unlock(&dwc->connect_mutex);
+ 
+-	spin_lock_irqsave(&dwc->lock, flags);
+-	dwc->err_state = DWC3_ERR_NONE;
+-	spin_unlock_irqrestore(&dwc->lock, flags);
+-	return;
++out:
++	if (ret)
++		dev_err(dwc->dev, "unable to recover the controller: %d\n", ret);
+ 
+-err_unrecoverable:
+-	dev_err(dwc->dev, "Unable to recover the controller\n");
+-	mutex_unlock(&dwc->connect_mutex);
+ 	spin_lock_irqsave(&dwc->lock, flags);
+-	dwc->err_state = DWC3_ERR_UNRECOVERABLE;
++	dwc->err_state = ret ? DWC3_ERR_UNRECOVERABLE : DWC3_ERR_NONE;
+ 	spin_unlock_irqrestore(&dwc->lock, flags);
++	mutex_unlock(&dwc->connect_mutex);
++	pm_runtime_put(dwc->dev);
+ }
+ 
+ /**
+@@ -4939,6 +5119,7 @@ int dwc3_gadget_init(struct dwc3 *dwc)
+ 	}
+ 
+ 	init_completion(&dwc->ep0_in_setup);
++	dwc->gadget_paused = false;
+ 	INIT_WORK(&dwc->err_recovery_work, dwc3_err_recovery_work);
+ 	dwc->gadget = kzalloc_obj(struct usb_gadget);
+ 	if (!dwc->gadget) {
+@@ -4998,7 +5179,7 @@ int dwc3_gadget_init(struct dwc3 *dwc)
+ 	ret = usb_add_gadget(dwc->gadget);
+ 	if (ret) {
+ 		dev_err(dwc->dev, "failed to add gadget: %d\n", ret);
+-		goto err5;
++		goto err4;
+ 	}
+ 	if (stage_probe)
+ 		ylp_stage_mark(YLP_STAGE_UDC_REGISTERED);
+@@ -5014,9 +5195,8 @@ int dwc3_gadget_init(struct dwc3 *dwc)
+ 
+ 	return 0;
+ 
+-err5:
+-	dwc3_gadget_free_endpoints(dwc);
+ err4:
++	dwc3_gadget_free_endpoints(dwc);
+ 	usb_put_gadget(dwc->gadget);
+ 	dwc->gadget = NULL;
+ err3:
+@@ -5042,11 +5222,16 @@ void dwc3_gadget_exit(struct dwc3 *dwc)
+ 	if (!dwc->gadget)
+ 		return;
+ 
+-	cancel_work_sync(&dwc->err_recovery_work);
+-	dwc3_enable_susphy(dwc, true);
++	mutex_lock(&dwc->connect_mutex);
++	dwc3_gadget_pause_recovery(dwc, true);
++	mutex_unlock(&dwc->connect_mutex);
++	dwc3_gadget_cancel_recovery(dwc);
++	if (!dwc->gadget_irq_blocked)
++		dwc3_enable_susphy(dwc, true);
+ 	usb_del_gadget(dwc->gadget);
+ 	dwc3_gadget_free_endpoints(dwc);
+ 	usb_put_gadget(dwc->gadget);
++	dwc->gadget = NULL;
+ 	dma_free_coherent(dwc->sysdev, DWC3_BOUNCE_SIZE, dwc->bounce,
+ 			  dwc->bounce_addr);
+ 	kfree(dwc->setup_buf);
+@@ -5055,30 +5240,38 @@ void dwc3_gadget_exit(struct dwc3 *dwc)
+ }
+ EXPORT_SYMBOL_GPL(dwc3_gadget_exit);
+ 
+-int dwc3_gadget_suspend(struct dwc3 *dwc)
++int dwc3_gadget_quiesce(struct dwc3 *dwc, bool notify)
+ {
+ 	int ret;
+ 
++	mutex_lock(&dwc->connect_mutex);
++	dwc3_gadget_pause_recovery(dwc, true);
+ 	ret = dwc3_gadget_soft_disconnect(dwc);
+-	/*
+-	 * Attempt to reset the controller's state. Likely no
+-	 * communication can be established until the host
+-	 * performs a port reset.
+-	 */
+-	if (ret && dwc->softconnect) {
+-		dwc3_gadget_soft_connect(dwc);
+-		return -EAGAIN;
+-	}
++	if (ret)
++		dwc3_gadget_pause_recovery(dwc, false);
++	else if (notify)
++		dwc3_disconnect_gadget_sleepable(dwc);
++	mutex_unlock(&dwc->connect_mutex);
+ 
+-	dwc3_disconnect_gadget_sleepable(dwc);
++	if (!ret)
++		dwc3_gadget_cancel_recovery(dwc);
++	return ret;
++}
+ 
+-	return 0;
++int dwc3_gadget_suspend(struct dwc3 *dwc)
++{
++	return dwc3_gadget_quiesce(dwc, true);
+ }
+ 
+ int dwc3_gadget_resume(struct dwc3 *dwc)
+ {
+-	if (!dwc->gadget_driver || !dwc->softconnect)
+-		return 0;
++	int ret = 0;
+ 
+-	return dwc3_gadget_soft_connect(dwc);
++	mutex_lock(&dwc->connect_mutex);
++	dwc3_gadget_pause_recovery(dwc, false);
++	if (dwc->gadget_driver && dwc->softconnect)
++		ret = dwc3_gadget_soft_connect(dwc);
++	WRITE_ONCE(dwc->reconnect_error, ret);
++	mutex_unlock(&dwc->connect_mutex);
++	return ret;
+ }
+diff --git a/drivers/usb/dwc3/gadget.h b/drivers/usb/dwc3/gadget.h
+index 45f113b3c146c5e208003fd3a3f0dcb47d3b4ead..e2e94161592037bfd3fcacfc13b59999d1c140de 100644
+--- a/drivers/usb/dwc3/gadget.h
++++ b/drivers/usb/dwc3/gadget.h
+@@ -104,14 +104,23 @@ static inline void dwc3_gadget_move_cancelled_request(struct dwc3_request *req,
+ 	list_move_tail(&req->list, &dep->cancelled_list);
+ }
+ 
++/* Connect and SETUP IRQs can precede the first DEVCTRLHLT poll. */
++static inline bool dwc3_gadget_can_queue(struct dwc3 *dwc)
++{
++	return dwc->connected && (dwc->pullups_connected || dwc->run_stop_pending);
++}
++
++void dwc3_gadget_del_and_unmap_request(struct dwc3_ep *dep,
++				       struct dwc3_request *req, int status);
+ void dwc3_gadget_giveback(struct dwc3_ep *dep, struct dwc3_request *req,
+ 		int status);
+ 
+ void dwc3_ep0_interrupt(struct dwc3 *dwc,
+ 		const struct dwc3_event_depevt *event);
+-void dwc3_ep0_out_start(struct dwc3 *dwc);
++int dwc3_ep0_out_start(struct dwc3 *dwc);
++void dwc3_schedule_err_recovery(struct dwc3 *dwc);
+ void dwc3_ep0_end_control_data(struct dwc3 *dwc, struct dwc3_ep *dep);
+-void dwc3_ep0_stall_and_restart(struct dwc3 *dwc);
++int dwc3_ep0_stall_and_restart(struct dwc3 *dwc);
+ int __dwc3_gadget_ep0_set_halt(struct usb_ep *ep, int value);
+ int dwc3_gadget_ep0_set_halt(struct usb_ep *ep, int value);
+ int dwc3_gadget_ep0_queue(struct usb_ep *ep, struct usb_request *request,
+diff --git a/drivers/usb/dwc3/glue.h b/drivers/usb/dwc3/glue.h
+index 6b11061ca2dba08e4b9aed489c13a3bb0d7657f6..5e0af79e8601323b13c315ea0ce6f9d305df0cbd 100644
+--- a/drivers/usb/dwc3/glue.h
++++ b/drivers/usb/dwc3/glue.h
+@@ -63,8 +63,10 @@ int dwc3_core_probe(const struct dwc3_probe_data *data);
+  * Cleans up resources and disables the dwc3 core driver. This should be called
+  * during driver removal or when the glue layer needs to shut down the
+  * controller completely.
++ *
++ * Return: 0 on success, or a negative error if teardown is incomplete.
+  */
+-void dwc3_core_remove(struct dwc3 *dwc);
++int dwc3_core_remove(struct dwc3 *dwc);
+ 
+ /*
+  * The following callbacks are provided for glue drivers to call from their
+diff --git a/drivers/usb/gadget/composite.c b/drivers/usb/gadget/composite.c
+index de677685069a22a64152a6ba198e1d1d9fb66b91..e929221eab4e63d497bc25dbb90e3d32fd6204dc 100644
+--- a/drivers/usb/gadget/composite.c
++++ b/drivers/usb/gadget/composite.c
+@@ -944,8 +944,7 @@ static void reset_config(struct usb_composite_dev *cdev)
+ 	cdev->delayed_status = 0;
+ }
+ 
+-static int set_config(struct usb_composite_dev *cdev,
+-		const struct usb_ctrlrequest *ctrl, unsigned number)
++static int set_config(struct usb_composite_dev *cdev, unsigned int number)
+ {
+ 	struct usb_gadget	*gadget = cdev->gadget;
+ 	struct usb_configuration *c = NULL, *iter;
+@@ -969,7 +968,7 @@ static int set_config(struct usb_composite_dev *cdev,
+ 			break;
+ 		}
+ 		if (result < 0)
+-			goto done;
++			return result;
+ 	} else { /* Zero configuration value - need to reset the config */
+ 		if (cdev->config)
+ 			reset_config(cdev);
+@@ -983,7 +982,6 @@ static int set_config(struct usb_composite_dev *cdev,
+ 	if (!c)
+ 		goto done;
+ 
+-	usb_gadget_set_state(gadget, USB_STATE_CONFIGURED);
+ 	cdev->config = c;
+ 
+ 	/* Initialize all interfaces by setting them to altsetting zero. */
+@@ -1045,11 +1043,12 @@ static int set_config(struct usb_composite_dev *cdev,
+ 	else
+ 		power = min(power, 900U);
+ 
+-	if (USB_CONFIG_ATT_WAKEUP & c->bmAttributes)
+-		usb_gadget_set_remote_wakeup(gadget, 1);
+-	else
+-		usb_gadget_set_remote_wakeup(gadget, 0);
+ done:
++	c = cdev->config;
++	usb_gadget_set_remote_wakeup(gadget, c && (c->bmAttributes & USB_CONFIG_ATT_WAKEUP));
++	if (!c && READ_ONCE(gadget->state) == USB_STATE_CONFIGURED)
++		usb_gadget_set_state(gadget, USB_STATE_ADDRESS);
++
+ 	if (power > USB_SELF_POWER_VBUS_MAX_DRAW ||
+ 	    (c && !(c->bmAttributes & USB_CONFIG_ATT_SELFPOWER)))
+ 		usb_gadget_clear_selfpowered(gadget);
+@@ -1593,6 +1592,47 @@ static int composite_ep0_queue(struct usb_composite_dev *cdev,
+ 	return ret;
+ }
+ 
++static void composite_config_complete(struct usb_ep *ep, struct usb_request *req)
++{
++	struct usb_composite_dev *cdev = req->context;
++	unsigned long flags;
++
++	composite_setup_complete(ep, req);
++	if (!req->status || req->status == -ESHUTDOWN)
++		return;
++
++	/* The UDC can fail to start the status stage after queueing it. */
++	spin_lock_irqsave(&cdev->lock, flags);
++	if (cdev->config)
++		set_config(cdev, 0);
++	spin_unlock_irqrestore(&cdev->lock, flags);
++}
++
++/* Called with cdev->lock held and the zero-length status request prepared. */
++static int composite_setup_config(struct usb_composite_dev *cdev, unsigned int number)
++{
++	int ret;
++
++	ret = set_config(cdev, number);
++	if (ret < 0)
++		return ret;
++
++	if (ret != USB_GADGET_DELAYED_STATUS) {
++		if (number)
++			cdev->req->complete = composite_config_complete;
++		ret = composite_ep0_queue(cdev, cdev->req, GFP_ATOMIC);
++		if (ret < 0) {
++			if (number)
++				set_config(cdev, 0);
++			return ret;
++		}
++	}
++
++	if (number)
++		usb_gadget_set_state(cdev->gadget, USB_STATE_CONFIGURED);
++	return ret;
++}
++
+ static int count_ext_compat(struct usb_configuration *c)
+ {
+ 	int i, res;
+@@ -1898,9 +1938,9 @@ composite_setup(struct usb_gadget *gadget, const struct usb_ctrlrequest *ctrl)
+ 				VDBG(cdev, "HNP inactive\n");
+ 		}
+ 		spin_lock(&cdev->lock);
+-		value = set_config(cdev, ctrl, w_value);
++		value = composite_setup_config(cdev, w_value);
+ 		spin_unlock(&cdev->lock);
+-		break;
++		goto done;
+ 	case USB_REQ_GET_CONFIGURATION:
+ 		if (ctrl->bRequestType != USB_DIR_IN)
+ 			goto unknown;
+diff --git a/drivers/usb/gadget/function/f_acm.c b/drivers/usb/gadget/function/f_acm.c
+index c628d02bfb1df4ad42616b7109e83bacac1858be..26d8fdb47ca1e2da1f4b82b995b27f63c54f38e7 100644
+--- a/drivers/usb/gadget/function/f_acm.c
++++ b/drivers/usb/gadget/function/f_acm.c
+@@ -57,8 +57,6 @@ struct f_acm {
+ 	struct usb_ep			*notify;
+ 	struct usb_request		*notify_req;
+ 
+-	struct usb_cdc_line_coding	port_line_coding;	/* 8-N-1 etc */
+-
+ 	/* SetControlLineState request -- CDC 1.1 section 6.2.14 (INPUT) */
+ 	u16				port_handshake_bits;
+ 	/* SerialState notification -- CDC 1.1 section 6.3.5 (OUTPUT) */
+@@ -309,7 +307,7 @@ static void acm_complete_set_line_coding(struct usb_ep *ep,
+ 	}
+ 
+ 	/* normal completion */
+-	if (req->actual != sizeof(acm->port_line_coding)) {
++	if (req->actual != sizeof(acm->port.port_line_coding)) {
+ 		dev_dbg(&cdev->gadget->dev, "acm ttyGS%d short resp, len %d\n",
+ 			acm->port_num, req->actual);
+ 		usb_ep_set_halt(ep);
+@@ -323,7 +321,7 @@ static void acm_complete_set_line_coding(struct usb_ep *ep,
+ 		 * the order of 9600-8-N-1 ... most of which means
+ 		 * nothing unless we control a real RS232 line.
+ 		 */
+-		acm->port_line_coding = *value;
++		acm->port.port_line_coding = *value;
+ 	}
+ }
+ 
+@@ -369,7 +367,7 @@ static int acm_setup(struct usb_function *f, const struct usb_ctrlrequest *ctrl)
+ 
+ 		value = min_t(unsigned, w_length,
+ 				sizeof(struct usb_cdc_line_coding));
+-		memcpy(req->buf, &acm->port_line_coding, value);
++		memcpy(req->buf, &acm->port.port_line_coding, value);
+ 		break;
+ 
+ 	/* SET_CONTROL_LINE_STATE ... save what the host sent */
+@@ -425,6 +423,7 @@ static int acm_set_alt(struct usb_function *f, unsigned intf, unsigned alt)
+ {
+ 	struct f_acm		*acm = func_to_acm(f);
+ 	struct usb_composite_dev *cdev = f->config->cdev;
++	int ret;
+ 
+ 	/* we know alt == 0, so this is an activation or a reset */
+ 
+@@ -432,17 +431,21 @@ static int acm_set_alt(struct usb_function *f, unsigned intf, unsigned alt)
+ 		if (acm->notify->enabled) {
+ 			dev_vdbg(&cdev->gadget->dev,
+ 					"reset acm control interface %d\n", intf);
+-			usb_ep_disable(acm->notify);
++			ret = usb_ep_disable(acm->notify);
++			if (ret)
++				return ret;
+ 		}
+ 
+-		if (!acm->notify->desc)
+-			if (config_ep_by_speed(cdev->gadget, f, acm->notify))
+-				return -EINVAL;
++		if (!acm->notify->desc) {
++			ret = config_ep_by_speed(cdev->gadget, f, acm->notify);
++			if (ret)
++				return ret;
++		}
+ 
+-		usb_ep_enable(acm->notify);
++		return usb_ep_enable(acm->notify);
+ 
+ 	} else if (intf == acm->data_id) {
+-		if (acm->notify->enabled) {
++		if (acm->port.ioport) {
+ 			dev_dbg(&cdev->gadget->dev,
+ 				"reset acm ttyGS%d\n", acm->port_num);
+ 			gserial_disconnect(&acm->port);
+@@ -450,21 +453,19 @@ static int acm_set_alt(struct usb_function *f, unsigned intf, unsigned alt)
+ 		if (!acm->port.in->desc || !acm->port.out->desc) {
+ 			dev_dbg(&cdev->gadget->dev,
+ 				"activate acm ttyGS%d\n", acm->port_num);
+-			if (config_ep_by_speed(cdev->gadget, f,
+-					       acm->port.in) ||
+-			    config_ep_by_speed(cdev->gadget, f,
+-					       acm->port.out)) {
++			ret = config_ep_by_speed(cdev->gadget, f, acm->port.in);
++			if (!ret)
++				ret = config_ep_by_speed(cdev->gadget, f, acm->port.out);
++			if (ret) {
+ 				acm->port.in->desc = NULL;
+ 				acm->port.out->desc = NULL;
+-				return -EINVAL;
++				return ret;
+ 			}
+ 		}
+-		gserial_connect(&acm->port, acm->port_num);
+-
+-	} else
+-		return -EINVAL;
++		return gserial_connect(&acm->port, acm->port_num);
++	}
+ 
+-	return 0;
++	return -EINVAL;
+ }
+ 
+ static void acm_disable(struct usb_function *f)
+diff --git a/drivers/usb/gadget/function/f_ncm.c b/drivers/usb/gadget/function/f_ncm.c
+index 5b28b871b0f3b94a5622e57f05d549d518ffbdb6..0ff683cd65d36f87cdeaade85575033e56131122 100644
+--- a/drivers/usb/gadget/function/f_ncm.c
++++ b/drivers/usb/gadget/function/f_ncm.c
+@@ -63,10 +63,11 @@ struct f_ncm {
+ 	bool				is_crc;
+ 	u32				ndp_sign;
+ 
+-	/*
+-	 * for notification, it is accessed from both
+-	 * callback and ethernet open/close
+-	 */
++	/* One class request can be outstanding on ep0. */
++	u8				pending_command;
++	u16				pending_value;
++
++	/* Protect notifications, negotiated framing and the partial NTB. */
+ 	spinlock_t			lock;
+ 
+ 	struct net_device		*netdev;
+@@ -517,8 +518,23 @@ static inline unsigned get_ncm(__le16 **p, unsigned size)
+ 
+ /*-------------------------------------------------------------------------*/
+ 
++/* Called with ncm->lock held. A running timeout rechecks the current NTB. */
++static void ncm_purge_tx(struct f_ncm *ncm)
++{
++	hrtimer_try_to_cancel(&ncm->task_timer);
++	if (ncm->skb_tx_data) {
++		DEV_STATS_ADD(ncm->netdev, tx_dropped, gether_tx_stats(ncm->skb_tx_data)->packets);
++		dev_kfree_skb_any(ncm->skb_tx_data);
++		ncm->skb_tx_data = NULL;
++	}
++	dev_kfree_skb_any(ncm->skb_tx_ndp);
++	ncm->skb_tx_ndp = NULL;
++	ncm->ndp_dgram_count = 0;
++}
++
+ static inline void ncm_reset_values(struct f_ncm *ncm)
+ {
++	ncm->pending_command = 0;
+ 	ncm->parser_opts = &ndp16_opts;
+ 	ncm->is_crc = false;
+ 	ncm->ndp_sign = ncm->parser_opts->ndp_sign;
+@@ -541,13 +557,17 @@ static void ncm_do_notify(struct f_ncm *ncm)
+ 	struct usb_composite_dev	*cdev = ncm->port.func.config->cdev;
+ 	__le32				*data;
+ 	int				status;
++	bool retry = true;
++	u8 pending;
+ 
+ 	/* notification already in flight? */
+ 	if (atomic_read(&ncm->notify_count))
+ 		return;
+ 
++again:
+ 	event = req->buf;
+-	switch (ncm->notify_state) {
++	pending = ncm->notify_state;
++	switch (pending) {
+ 	case NCM_NOTIFY_NONE:
+ 		return;
+ 
+@@ -595,6 +615,13 @@ static void ncm_do_notify(struct f_ncm *ncm)
+ 	spin_lock(&ncm->lock);
+ 	if (status < 0) {
+ 		atomic_dec(&ncm->notify_count);
++		/* Keep a newer link update received while the lock was dropped. */
++		if (ncm->notify_state != NCM_NOTIFY_SPEED)
++			ncm->notify_state = pending;
++		if (retry && (status == -EAGAIN || status == -ENOMEM)) {
++			retry = false;
++			goto again;
++		}
+ 		DBG(cdev, "notify --> %d\n", status);
+ 	}
+ }
+@@ -646,6 +673,44 @@ static void ncm_notify_complete(struct usb_ep *ep, struct usb_request *req)
+ 	spin_unlock(&ncm->lock);
+ }
+ 
++static void ncm_update_complete(struct usb_ep *ep, struct usb_request *req)
++{
++	struct usb_function *f = req->context;
++	struct f_ncm *ncm = func_to_ncm(f);
++	const struct ndp_parser_opts *opts;
++	u16 value;
++	u8 command;
++
++	req->context = NULL;
++	guard(spinlock)(&ncm->lock);
++	value = ncm->pending_value;
++	command = ncm->pending_command;
++	ncm->pending_command = 0;
++	if (req->status)
++		return;
++
++	switch (command) {
++	case USB_CDC_SET_ETHERNET_PACKET_FILTER:
++		WRITE_ONCE(ncm->port.cdc_filter, value);
++		return;
++	case USB_CDC_SET_NTB_FORMAT:
++		opts = value ? &ndp32_opts : &ndp16_opts;
++		if (opts != ncm->parser_opts)
++			ncm_purge_tx(ncm);
++		ncm->parser_opts = opts;
++		break;
++	case USB_CDC_SET_CRC_MODE:
++		if (ncm->is_crc != value)
++			ncm_purge_tx(ncm);
++		ncm->is_crc = value;
++		break;
++	default:
++		return;
++	}
++	ncm->ndp_sign = ncm->parser_opts->ndp_sign |
++		(ncm->is_crc ? NCM_NDP_HDR_CRC : 0);
++}
++
+ static void ncm_ep0out_complete(struct usb_ep *ep, struct usb_request *req)
+ {
+ 	/* now for SET_NTB_INPUT_SIZE only */
+@@ -655,7 +720,10 @@ static void ncm_ep0out_complete(struct usb_ep *ep, struct usb_request *req)
+ 	struct usb_composite_dev *cdev = f->config->cdev;
+ 
+ 	req->context = NULL;
+-	if (req->status || req->actual != req->length) {
++	if (req->status)
++		return;
++
++	if (req->actual != req->length) {
+ 		DBG(cdev, "Bad control-OUT transfer\n");
+ 		goto invalid;
+ 	}
+@@ -667,7 +735,12 @@ static void ncm_ep0out_complete(struct usb_ep *ep, struct usb_request *req)
+ 		goto invalid;
+ 	}
+ 
+-	ncm->port.fixed_in_len = in_size;
++	spin_lock(&ncm->lock);
++	if (ncm->port.fixed_in_len != in_size) {
++		ncm_purge_tx(ncm);
++		WRITE_ONCE(ncm->port.fixed_in_len, in_size);
++	}
++	spin_unlock(&ncm->lock);
+ 	VDBG(cdev, "Set NTB INPUT SIZE %d\n", in_size);
+ 	return;
+ 
+@@ -700,12 +773,6 @@ static int ncm_setup(struct usb_function *f, const struct usb_ctrlrequest *ctrl)
+ 		if (w_length != 0 || w_index != ncm->ctrl_id)
+ 			goto invalid;
+ 		DBG(cdev, "packet filter %02x\n", w_value);
+-		/*
+-		 * REVISIT locking of cdc_filter.  This assumes the UDC
+-		 * driver won't have a concurrent packet TX irq running on
+-		 * another CPU; or that if it does, this write is atomic...
+-		 */
+-		ncm->port.cdc_filter = w_value;
+ 		value = 0;
+ 		break;
+ 	/*
+@@ -770,20 +837,8 @@ static int ncm_setup(struct usb_function *f, const struct usb_ctrlrequest *ctrl)
+ 	case ((USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE) << 8)
+ 		| USB_CDC_SET_NTB_FORMAT:
+ 	{
+-		if (w_length != 0 || w_index != ncm->ctrl_id)
+-			goto invalid;
+-		switch (w_value) {
+-		case 0x0000:
+-			ncm->parser_opts = &ndp16_opts;
+-			DBG(cdev, "NCM16 selected\n");
+-			break;
+-		case 0x0001:
+-			ncm->parser_opts = &ndp32_opts;
+-			DBG(cdev, "NCM32 selected\n");
+-			break;
+-		default:
++		if (w_length || w_index != ncm->ctrl_id || w_value > 1)
+ 			goto invalid;
+-		}
+ 		value = 0;
+ 		break;
+ 	}
+@@ -804,20 +859,8 @@ static int ncm_setup(struct usb_function *f, const struct usb_ctrlrequest *ctrl)
+ 	case ((USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE) << 8)
+ 		| USB_CDC_SET_CRC_MODE:
+ 	{
+-		if (w_length != 0 || w_index != ncm->ctrl_id)
+-			goto invalid;
+-		switch (w_value) {
+-		case 0x0000:
+-			ncm->is_crc = false;
+-			DBG(cdev, "non-CRC mode selected\n");
+-			break;
+-		case 0x0001:
+-			ncm->is_crc = true;
+-			DBG(cdev, "CRC mode selected\n");
+-			break;
+-		default:
++		if (w_length || w_index != ncm->ctrl_id || w_value > 1)
+ 			goto invalid;
+-		}
+ 		value = 0;
+ 		break;
+ 	}
+@@ -834,21 +877,34 @@ static int ncm_setup(struct usb_function *f, const struct usb_ctrlrequest *ctrl)
+ 			ctrl->bRequestType, ctrl->bRequest,
+ 			w_value, w_index, w_length);
+ 	}
+-	ncm->ndp_sign = ncm->parser_opts->ndp_sign |
+-		(ncm->is_crc ? NCM_NDP_HDR_CRC : 0);
+ 
+ 	/* respond with data transfer or status phase? */
+ 	if (value >= 0) {
+ 		DBG(cdev, "ncm req%02x.%02x v%04x i%04x l%d\n",
+ 			ctrl->bRequestType, ctrl->bRequest,
+ 			w_value, w_index, w_length);
++		/* Commit no-data SET requests only after a successful status stage. */
++		if (!value && !(ctrl->bRequestType & USB_DIR_IN)) {
++			spin_lock(&ncm->lock);
++			ncm->pending_command = ctrl->bRequest;
++			ncm->pending_value = w_value;
++			spin_unlock(&ncm->lock);
++			req->context = f;
++			req->complete = ncm_update_complete;
++		}
+ 		req->zero = 0;
+ 		req->length = value;
+ 		value = usb_ep_queue(cdev->gadget->ep0, req, GFP_ATOMIC);
+-		if (value < 0)
++		if (value < 0) {
++			if (req->context == f) {
++				spin_lock(&ncm->lock);
++				ncm->pending_command = 0;
++				spin_unlock(&ncm->lock);
++				req->context = NULL;
++			}
+ 			ERROR(cdev, "ncm req %02x.%02x response err %d\n",
+-					ctrl->bRequestType, ctrl->bRequest,
+-					value);
++			      ctrl->bRequestType, ctrl->bRequest, value);
++		}
+ 	}
+ 
+ 	/* device either stalls (value < 0) or reports success */
+@@ -856,10 +912,23 @@ static int ncm_setup(struct usb_function *f, const struct usb_ctrlrequest *ctrl)
+ }
+ 
+ 
++static void ncm_disconnect(struct f_ncm *ncm)
++{
++	if (ncm->netdev)
++		gether_disconnect(&ncm->port);
++
++	spin_lock(&ncm->lock);
++	ncm_purge_tx(ncm);
++	WRITE_ONCE(ncm->netdev, NULL);
++	ncm_reset_values(ncm);
++	spin_unlock(&ncm->lock);
++}
++
+ static int ncm_set_alt(struct usb_function *f, unsigned intf, unsigned alt)
+ {
+ 	struct f_ncm		*ncm = func_to_ncm(f);
+ 	struct usb_composite_dev *cdev = f->config->cdev;
++	int ret;
+ 
+ 	/* Control interface has only altsetting 0 */
+ 	if (intf == ncm->ctrl_id) {
+@@ -867,44 +936,48 @@ static int ncm_set_alt(struct usb_function *f, unsigned intf, unsigned alt)
+ 			goto fail;
+ 
+ 		DBG(cdev, "reset ncm control %d\n", intf);
+-		usb_ep_disable(ncm->notify);
++		ret = usb_ep_disable(ncm->notify);
++		if (ret)
++			return ret;
+ 
+-		if (!(ncm->notify->desc)) {
++		if (!ncm->notify->desc) {
+ 			DBG(cdev, "init ncm ctrl %d\n", intf);
+-			if (config_ep_by_speed(cdev->gadget, f, ncm->notify))
+-				goto fail;
++			ret = config_ep_by_speed(cdev->gadget, f, ncm->notify);
++			if (ret)
++				return ret;
+ 		}
+-		usb_ep_enable(ncm->notify);
++		ret = usb_ep_enable(ncm->notify);
++		if (ret)
++			return ret;
++
++		/* Reselecting the control interface cancels pending events. */
++		spin_lock(&ncm->lock);
++		if (ncm->netdev)
++			ncm_notify(ncm);
++		spin_unlock(&ncm->lock);
+ 
+ 	/* Data interface has two altsettings, 0 and 1 */
+ 	} else if (intf == ncm->data_id) {
+ 		if (alt > 1)
+ 			goto fail;
+ 
+-		if (ncm->netdev) {
+-			DBG(cdev, "reset ncm\n");
+-			ncm->netdev = NULL;
+-			gether_disconnect(&ncm->port);
+-			ncm_reset_values(ncm);
+-		}
++		if (ncm->netdev)
++			ncm_disconnect(ncm);
+ 
+-		/*
+-		 * CDC Network only sends data in non-default altsettings.
+-		 * Changing altsettings resets filters, statistics, etc.
+-		 */
+ 		if (alt == 1) {
+-			struct net_device	*net;
++			struct f_ncm_opts *opts = container_of(f->fi, struct f_ncm_opts, func_inst);
++			struct net_device *net;
+ 
+ 			if (!ncm->port.in_ep->desc ||
+ 			    !ncm->port.out_ep->desc) {
+ 				DBG(cdev, "init ncm\n");
+-				if (config_ep_by_speed(cdev->gadget, f,
+-						       ncm->port.in_ep) ||
+-				    config_ep_by_speed(cdev->gadget, f,
+-						       ncm->port.out_ep)) {
++				ret = config_ep_by_speed(cdev->gadget, f, ncm->port.in_ep);
++				if (!ret)
++					ret = config_ep_by_speed(cdev->gadget, f, ncm->port.out_ep);
++				if (ret) {
+ 					ncm->port.in_ep->desc = NULL;
+ 					ncm->port.out_ep->desc = NULL;
+-					goto fail;
++					return ret;
+ 				}
+ 			}
+ 
+@@ -914,12 +987,14 @@ static int ncm_set_alt(struct usb_function *f, unsigned intf, unsigned alt)
+ 			 */
+ 			ncm->port.is_zlp_ok =
+ 				gadget_is_zlp_supported(cdev->gadget);
+-			ncm->port.cdc_filter = DEFAULT_FILTER;
+ 			DBG(cdev, "activate ncm\n");
++			/* RX and TX can run before gether_connect returns. */
++			WRITE_ONCE(ncm->netdev, opts->net);
+ 			net = gether_connect(&ncm->port);
+-			if (IS_ERR(net))
++			if (IS_ERR(net)) {
++				WRITE_ONCE(ncm->netdev, NULL);
+ 				return PTR_ERR(net);
+-			ncm->netdev = net;
++			}
+ 		}
+ 	} else
+ 		goto fail;
+@@ -939,7 +1014,8 @@ static int ncm_get_alt(struct usb_function *f, unsigned intf)
+ 
+ 	if (intf == ncm->ctrl_id)
+ 		return 0;
+-	return ncm->port.in_ep->enabled ? 1 : 0;
++	/* Local netdev close can temporarily disable the endpoints. */
++	return !!READ_ONCE(ncm->netdev);
+ }
+ 
+ static struct sk_buff *package_for_tx(struct f_ncm *ncm)
+@@ -979,11 +1055,8 @@ static struct sk_buff *package_for_tx(struct f_ncm *ncm)
+ 	put_unaligned_le16(new_len, ntb_iter);
+ 
+ 	/* Merge the skbs */
+-	swap(skb2, ncm->skb_tx_data);
+-	if (ncm->skb_tx_data) {
+-		dev_consume_skb_any(ncm->skb_tx_data);
+-		ncm->skb_tx_data = NULL;
+-	}
++	skb2 = ncm->skb_tx_data;
++	ncm->skb_tx_data = NULL;
+ 
+ 	/* Insert NDP alignment. */
+ 	skb_put_zero(skb2, ndp_pad);
+@@ -1003,8 +1076,9 @@ static struct sk_buff *ncm_wrap_ntb(struct gether *port,
+ 				    struct sk_buff *skb)
+ {
+ 	struct f_ncm	*ncm = func_to_ncm(&port->func);
+-	struct sk_buff	*skb2 = NULL;
++	struct sk_buff *skb2 = NULL;
+ 
++	guard(spinlock)(&ncm->lock);
+ 	if (skb) {
+ 		int		ncb_len = 0;
+ 		__le16		*ntb_data;
+@@ -1017,18 +1091,7 @@ static struct sk_buff *ncm_wrap_ntb(struct gether *port,
+ 		const int div = le16_to_cpu(ntb_parameters.wNdpInDivisor);
+ 		const int rem = le16_to_cpu(ntb_parameters.wNdpInPayloadRemainder);
+ 		const int dgram_idx_len = 2 * 2 * opts->dgram_item_len;
+-
+-		/* Add the CRC if required up front */
+-		if (ncm->is_crc) {
+-			uint32_t	crc;
+-			__le16		*crc_pos;
+-
+-			crc = ~crc32_le(~0,
+-					skb->data,
+-					skb->len);
+-			crc_pos = skb_put(skb, sizeof(uint32_t));
+-			put_unaligned_le32(crc, crc_pos);
+-		}
++		unsigned int dgram_len = skb->len + (ncm->is_crc ? sizeof(u32) : 0);
+ 
+ 		/* If the new skb is too big for the current NCM NTB then
+ 		 * set the current stored skb to be sent now and clear it
+@@ -1038,12 +1101,10 @@ static struct sk_buff *ncm_wrap_ntb(struct gether *port,
+ 		if (ncm->skb_tx_data
+ 		    && (ncm->ndp_dgram_count >= TX_MAX_NUM_DPE
+ 		    || (ncm->skb_tx_data->len +
+-		    div + rem + skb->len +
++		    div + rem + dgram_len +
+ 		    ncm->skb_tx_ndp->len + ndp_align + (2 * dgram_idx_len))
+ 		    > max_size)) {
+ 			skb2 = package_for_tx(ncm);
+-			if (!skb2)
+-				goto err;
+ 		}
+ 
+ 		if (!ncm->skb_tx_data) {
+@@ -1057,6 +1118,7 @@ static struct sk_buff *ncm_wrap_ntb(struct gether *port,
+ 				goto err;
+ 
+ 			ncm->skb_tx_data->dev = ncm->netdev;
++			*gether_tx_stats(ncm->skb_tx_data) = (struct gether_tx_stats){};
+ 			ntb_data = skb_put_zero(ncm->skb_tx_data, ncb_len);
+ 			/* dwSignature */
+ 			put_unaligned_le32(opts->nth_sign, ntb_data);
+@@ -1076,8 +1138,7 @@ static struct sk_buff *ncm_wrap_ntb(struct gether *port,
+ 				goto err;
+ 
+ 			ncm->skb_tx_ndp->dev = ncm->netdev;
+-			ntb_ndp = skb_put(ncm->skb_tx_ndp, opts->ndp_size);
+-			memset(ntb_ndp, 0, ncb_len);
++			ntb_ndp = skb_put_zero(ncm->skb_tx_ndp, opts->ndp_size);
+ 			/* dwSignature */
+ 			put_unaligned_le32(ncm->ndp_sign, ntb_ndp);
+ 			ntb_ndp += 2;
+@@ -1102,42 +1163,37 @@ static struct sk_buff *ncm_wrap_ntb(struct gether *port,
+ 		/* (d)wDatagramIndex */
+ 		put_ncm(&ntb_ndp, opts->dgram_item_len, ncb_len);
+ 		/* (d)wDatagramLength */
+-		put_ncm(&ntb_ndp, opts->dgram_item_len, skb->len);
++		put_ncm(&ntb_ndp, opts->dgram_item_len, dgram_len);
+ 		ncm->ndp_dgram_count++;
+ 
+ 		/* Add the new data to the skb */
+ 		skb_put_zero(ncm->skb_tx_data, dgram_pad);
+ 		skb_put_data(ncm->skb_tx_data, skb->data, skb->len);
+-		dev_consume_skb_any(skb);
+-		skb = NULL;
++		if (ncm->is_crc) {
++			u32 crc = ~crc32_le(~0, skb->data, skb->len);
+ 
+-	} else if (ncm->skb_tx_data) {
++			put_unaligned_le32(crc, skb_put(ncm->skb_tx_data, sizeof(crc)));
++		}
++		gether_tx_stats(ncm->skb_tx_data)->bytes += skb->len;
++		gether_tx_stats(ncm->skb_tx_data)->packets++;
++		dev_consume_skb_any(skb);
++	} else if (ncm->skb_tx_data && !hrtimer_is_queued(&ncm->task_timer)) {
+ 		/* If we get here ncm_wrap_ntb() was called with NULL skb,
+ 		 * because eth_start_xmit() was called with NULL skb by
+ 		 * ncm_tx_timeout() - hence, this is our signal to flush/send.
+ 		 */
+ 		skb2 = package_for_tx(ncm);
+-		if (!skb2)
+-			goto err;
+ 	}
+ 
+ 	return skb2;
+ 
+ err:
+-	ncm->netdev->stats.tx_dropped++;
+-
+-	if (skb)
+-		dev_kfree_skb_any(skb);
+-	if (ncm->skb_tx_data) {
+-		dev_kfree_skb_any(ncm->skb_tx_data);
+-		ncm->skb_tx_data = NULL;
+-	}
+-	if (ncm->skb_tx_ndp) {
+-		dev_kfree_skb_any(ncm->skb_tx_ndp);
+-		ncm->skb_tx_ndp = NULL;
+-	}
++	DEV_STATS_INC(ncm->netdev, tx_dropped);
++	dev_kfree_skb_any(skb);
++	ncm_purge_tx(ncm);
+ 
+-	return NULL;
++	/* The previous NTB is independent of the failed new allocation. */
++	return skb2;
+ }
+ 
+ /*
+@@ -1161,8 +1217,12 @@ static enum hrtimer_restart ncm_tx_timeout(struct hrtimer *data)
+ 		 */
+ 		ret = netdev->netdev_ops->ndo_start_xmit(NULL, netdev);
+ 		if (ret == NETDEV_TX_BUSY) {
+-			hrtimer_forward_now(data, TX_TIMEOUT_NSECS);
+-			return HRTIMER_RESTART;
++			unsigned long flags;
++
++			spin_lock_irqsave(&ncm->lock, flags);
++			if (ncm->skb_tx_data && !hrtimer_is_queued(data))
++				hrtimer_start(data, TX_TIMEOUT_NSECS, HRTIMER_MODE_REL_SOFT);
++			spin_unlock_irqrestore(&ncm->lock, flags);
+ 		}
+ 	}
+ 	return HRTIMER_NORESTART;
+@@ -1185,13 +1245,19 @@ static int ncm_unwrap_ntb(struct gether *port,
+ 	int		ret = -EINVAL;
+ 	unsigned	ntb_max = le32_to_cpu(ntb_parameters.dwNtbOutMaxSize);
+ 	unsigned	frame_max;
+-	const struct ndp_parser_opts *opts = ncm->parser_opts;
+-	unsigned	crc_len = ncm->is_crc ? sizeof(uint32_t) : 0;
++	const struct ndp_parser_opts *opts;
++	unsigned int crc_len;
++	u32 ndp_sign;
+ 	int		dgram_counter;
+ 	int		to_process = skb->len;
+ 	struct f_ncm_opts *ncm_opts;
+ 
+ 	ncm_opts = container_of(port->func.fi, struct f_ncm_opts, func_inst);
++	spin_lock(&ncm->lock);
++	opts = ncm->parser_opts;
++	crc_len = ncm->is_crc ? sizeof(u32) : 0;
++	ndp_sign = ncm->ndp_sign;
++	spin_unlock(&ncm->lock);
+ 	frame_max = ncm_opts->max_segment_size;
+ 
+ parse_ntb:
+@@ -1275,7 +1341,7 @@ static int ncm_unwrap_ntb(struct gether *port,
+ 		 * dwSignature
+ 		 */
+ 		tmp = (__le16 *)(ntb_ptr + ndp_index);
+-		if (get_unaligned_le32(tmp) != ncm->ndp_sign) {
++		if (get_unaligned_le32(tmp) != ndp_sign) {
+ 			INFO(port->func.config->cdev, "Wrong NDP SIGN\n");
+ 			goto err;
+ 		}
+@@ -1323,13 +1389,13 @@ static int ncm_unwrap_ntb(struct gether *port,
+ 			 * ethernet hdr + crc or larger than max frame size
+ 			 */
+ 			if ((dg_len < 14 + crc_len) ||
+-					(dg_len > frame_max) ||
++					(dg_len > frame_max + crc_len) ||
+ 					(dg_len > block_len - index)) {
+ 				INFO(port->func.config->cdev,
+ 				     "Bad dgram length: %#X\n", dg_len);
+ 				goto err;
+ 			}
+-			if (ncm->is_crc) {
++			if (crc_len) {
+ 				uint32_t crc, crc2;
+ 
+ 				crc = get_unaligned_le32(ntb_ptr +
+@@ -1361,12 +1427,12 @@ static int ncm_unwrap_ntb(struct gether *port,
+ 			 */
+ 			skb2 = netdev_alloc_skb_ip_align(ncm->netdev,
+ 							 dg_len - crc_len);
+-			if (skb2 == NULL)
+-				goto err;
+-			skb_put_data(skb2, ntb_ptr + index,
+-				     dg_len - crc_len);
+-
+-			skb_queue_tail(list, skb2);
++			if (skb2) {
++				skb_put_data(skb2, ntb_ptr + index, dg_len - crc_len);
++				skb_queue_tail(list, skb2);
++			} else {
++				DEV_STATS_INC(ncm->netdev, rx_dropped);
++			}
+ 
+ 			ndp_len -= 2 * (opts->dgram_item_len * 2);
+ 
+@@ -1409,10 +1475,7 @@ static void ncm_disable(struct usb_function *f)
+ 
+ 	DBG(cdev, "ncm deactivated\n");
+ 
+-	if (ncm->netdev) {
+-		ncm->netdev = NULL;
+-		gether_disconnect(&ncm->port);
+-	}
++	ncm_disconnect(ncm);
+ 
+ 	if (ncm->notify->enabled) {
+ 		usb_ep_disable(ncm->notify);
+@@ -1460,6 +1523,7 @@ static void ncm_close(struct gether *geth)
+ 
+ 	spin_lock(&ncm->lock);
+ 	ncm->is_open = false;
++	ncm_purge_tx(ncm);
+ 	ncm_notify(ncm);
+ 	spin_unlock(&ncm->lock);
+ }
+diff --git a/drivers/usb/gadget/function/u_ether.c b/drivers/usb/gadget/function/u_ether.c
+index 2a9ae598e61266b3585ad34cb2b6a0117f3e0b43..149aae5f67f2dcf242fbf6d5235de1f4d66591bd 100644
+--- a/drivers/usb/gadget/function/u_ether.c
++++ b/drivers/usb/gadget/function/u_ether.c
+@@ -62,7 +62,7 @@ struct eth_dev {
+ 	struct net_device	*net;
+ 	struct usb_gadget	*gadget;
+ 
+-	spinlock_t		req_lock;	/* guard {rx,tx}_reqs */
++	spinlock_t		req_lock;	/* request pools and port publication */
+ 	struct list_head	tx_reqs, rx_reqs;
+ 	atomic_t		tx_qlen;
+ 
+@@ -70,11 +70,8 @@ struct eth_dev {
+ 
+ 	unsigned		qmult;
+ 
+-	unsigned		header_len;
+-	struct sk_buff		*(*wrap)(struct gether *, struct sk_buff *skb);
+-	int			(*unwrap)(struct gether *,
+-						struct sk_buff *skb,
+-						struct sk_buff_head *list);
++	unsigned int		rx_generation;
++	bool			rearm;
+ 
+ 	struct work_struct	work;
+ 
+@@ -142,31 +139,51 @@ static void defer_kevent(struct eth_dev *dev, int flag)
+ 		netdev_dbg(dev->net, "kevent %d scheduled\n", flag);
+ }
+ 
++/* Also handles a completion which was already running during disconnect. */
++static bool eth_recycle(struct eth_dev *dev, struct usb_ep *ep, struct usb_request *req,
++			struct list_head *pool)
++{
++	bool active;
++
++	spin_lock(&dev->req_lock);
++	active = dev->port_usb && (ep == dev->port_usb->in_ep || ep == dev->port_usb->out_ep);
++	if (active)
++		list_add(&req->list, pool);
++	spin_unlock(&dev->req_lock);
++
++	if (!active)
++		usb_ep_free_request(ep, req);
++	return active;
++}
++
+ static void rx_complete(struct usb_ep *ep, struct usb_request *req);
+ 
+-static int
+-rx_submit(struct eth_dev *dev, struct usb_request *req, gfp_t gfp_flags)
++static int rx_submit(struct eth_dev *dev, gfp_t gfp_flags)
+ {
++	struct usb_request *req;
+ 	struct usb_gadget *g;
+-	struct sk_buff	*skb;
+-	int		retval = -ENOMEM;
+-	size_t		size = 0;
+-	struct usb_ep	*out;
+-	unsigned long	flags;
++	struct sk_buff *skb;
++	struct usb_ep *out;
++	unsigned int generation;
++	unsigned long flags;
++	size_t size = 0;
++	int retval;
+ 
+ 	spin_lock_irqsave(&dev->lock, flags);
+-	g = dev->gadget;
+-	if (dev->port_usb)
+-		out = dev->port_usb->out_ep;
+-	else
+-		out = NULL;
+-
+-	if (!out)
+-	{
++	if (!dev->port_usb || !netif_running(dev->net)) {
+ 		spin_unlock_irqrestore(&dev->lock, flags);
+ 		return -ENOTCONN;
+ 	}
+ 
++	/* Only take a request out of its pool once the skb is ready. */
++	if (list_empty(&dev->rx_reqs)) {
++		spin_unlock_irqrestore(&dev->lock, flags);
++		return -ENODATA;
++	}
++	generation = dev->rx_generation;
++	out = dev->port_usb->out_ep;
++	g = dev->gadget;
++
+ 	/* Padding up to RX_EXTRA handles minor disagreements with host.
+ 	 * Normally we use the USB "terminate on short read" convention;
+ 	 * so allow up to (N*maxpacket), since that memory is normally
+@@ -192,15 +209,25 @@ rx_submit(struct eth_dev *dev, struct usb_request *req, gfp_t gfp_flags)
+ 	spin_unlock_irqrestore(&dev->lock, flags);
+ 
+ 	skb = __netdev_alloc_skb(dev->net, size + NET_IP_ALIGN, gfp_flags);
+-	if (skb == NULL) {
+-		netdev_dbg(dev->net, "no rx skb\n");
+-		goto enomem;
++	if (!skb)
++		return -ENOMEM;
++
++	spin_lock_irqsave(&dev->lock, flags);
++	if (!dev->port_usb || generation != dev->rx_generation || !netif_running(dev->net)) {
++		retval = -ENOTCONN;
++		goto out;
+ 	}
+ 
+-	/* Some platforms perform better when IP packets are aligned,
+-	 * but on at least one, checksumming fails otherwise.  Note:
+-	 * RNDIS headers involve variable numbers of LE32 values.
+-	 */
++	spin_lock(&dev->req_lock);
++	if (list_empty(&dev->rx_reqs)) {
++		spin_unlock(&dev->req_lock);
++		retval = -ENODATA;
++		goto out;
++	}
++	req = list_first_entry(&dev->rx_reqs, struct usb_request, list);
++	list_del_init(&req->list);
++	spin_unlock(&dev->req_lock);
++
+ 	if (likely(!dev->no_skb_reserve))
+ 		skb_reserve(skb, NET_IP_ALIGN);
+ 
+@@ -209,18 +236,13 @@ rx_submit(struct eth_dev *dev, struct usb_request *req, gfp_t gfp_flags)
+ 	req->complete = rx_complete;
+ 	req->context = skb;
+ 
+-	retval = usb_ep_queue(out, req, gfp_flags);
+-	if (retval == -ENOMEM)
+-enomem:
+-		defer_kevent(dev, WORK_RX_MEMORY);
+-	if (retval) {
+-		netdev_dbg(dev->net, "rx submit --> %d\n", retval);
+-		if (skb)
+-			dev_kfree_skb_any(skb);
+-		spin_lock_irqsave(&dev->req_lock, flags);
+-		list_add(&req->list, &dev->rx_reqs);
+-		spin_unlock_irqrestore(&dev->req_lock, flags);
+-	}
++	retval = usb_ep_queue(out, req, GFP_ATOMIC);
++	if (retval)
++		eth_recycle(dev, out, req, &dev->rx_reqs);
++out:
++	spin_unlock_irqrestore(&dev->lock, flags);
++	if (retval)
++		dev_kfree_skb_any(skb);
+ 	return retval;
+ }
+ 
+@@ -229,6 +251,8 @@ static void rx_complete(struct usb_ep *ep, struct usb_request *req)
+ 	struct sk_buff	*skb = req->context, *skb2;
+ 	struct eth_dev	*dev = ep->driver_data;
+ 	int		status = req->status;
++	unsigned long	flags;
++	bool		refill = true;
+ 
+ 	switch (status) {
+ 
+@@ -236,22 +260,16 @@ static void rx_complete(struct usb_ep *ep, struct usb_request *req)
+ 	case 0:
+ 		skb_put(skb, req->actual);
+ 
+-		if (dev->unwrap) {
+-			unsigned long	flags;
+-
+-			spin_lock_irqsave(&dev->lock, flags);
+-			if (dev->port_usb) {
+-				status = dev->unwrap(dev->port_usb,
+-							skb,
+-							&dev->rx_frames);
+-			} else {
+-				dev_kfree_skb_any(skb);
+-				status = -ENOTCONN;
+-			}
++		spin_lock_irqsave(&dev->lock, flags);
++		if (!dev->port_usb || ep != dev->port_usb->out_ep) {
+ 			spin_unlock_irqrestore(&dev->lock, flags);
+-		} else {
+-			skb_queue_tail(&dev->rx_frames, skb);
++			goto quiesce;
+ 		}
++		if (dev->port_usb->unwrap)
++			status = dev->port_usb->unwrap(dev->port_usb, skb, &dev->rx_frames);
++		else
++			skb_queue_tail(&dev->rx_frames, skb);
++		spin_unlock_irqrestore(&dev->lock, flags);
+ 		skb = NULL;
+ 
+ 		skb2 = skb_dequeue(&dev->rx_frames);
+@@ -265,9 +283,9 @@ static void rx_complete(struct usb_ep *ep, struct usb_request *req)
+ 				dev_kfree_skb_any(skb2);
+ 				goto next_frame;
+ 			}
+-			skb2->protocol = eth_type_trans(skb2, dev->net);
+ 			dev->net->stats.rx_packets++;
+ 			dev->net->stats.rx_bytes += skb2->len;
++			skb2->protocol = eth_type_trans(skb2, dev->net);
+ 
+ 			/* no buffer copies needed, unless hardware can't
+ 			 * use skb buffers.
+@@ -289,8 +307,8 @@ static void rx_complete(struct usb_ep *ep, struct usb_request *req)
+ 		netdev_dbg(dev->net, "rx %s reset\n", ep->name);
+ 		defer_kevent(dev, WORK_RX_MEMORY);
+ quiesce:
+-		dev_kfree_skb_any(skb);
+-		goto clean;
++		refill = false;
++		break;
+ 
+ 	/* data overrun */
+ 	case -EOVERFLOW:
+@@ -305,15 +323,12 @@ static void rx_complete(struct usb_ep *ep, struct usb_request *req)
+ 
+ 	if (skb)
+ 		dev_kfree_skb_any(skb);
+-	if (!netif_running(dev->net)) {
+-clean:
+-		spin_lock(&dev->req_lock);
+-		list_add(&req->list, &dev->rx_reqs);
+-		spin_unlock(&dev->req_lock);
+-		req = NULL;
+-	}
+-	if (req)
+-		rx_submit(dev, req, GFP_ATOMIC);
++	if (!eth_recycle(dev, ep, req, &dev->rx_reqs) || !refill)
++		return;
++
++	status = rx_submit(dev, GFP_ATOMIC);
++	if (status && status != -ENOTCONN && status != -ENODATA && status != -ESHUTDOWN)
++		defer_kevent(dev, WORK_RX_MEMORY);
+ }
+ 
+ static int prealloc(struct list_head *list, struct usb_ep *ep, unsigned n)
+@@ -355,6 +370,21 @@ static int prealloc(struct list_head *list, struct usb_ep *ep, unsigned n)
+ 	return 0;
+ }
+ 
++static void free_requests(struct eth_dev *dev, struct usb_ep *ep, struct list_head *pool)
++{
++	struct usb_request *req, *tmp;
++	LIST_HEAD(free);
++
++	spin_lock(&dev->req_lock);
++	list_splice_init(pool, &free);
++	spin_unlock(&dev->req_lock);
++
++	list_for_each_entry_safe(req, tmp, &free, list) {
++		list_del(&req->list);
++		usb_ep_free_request(ep, req);
++	}
++}
++
+ static int alloc_requests(struct eth_dev *dev, struct gether *link, unsigned n)
+ {
+ 	int	status;
+@@ -374,35 +404,32 @@ static int alloc_requests(struct eth_dev *dev, struct gether *link, unsigned n)
+ 	return status;
+ }
+ 
+-static void rx_fill(struct eth_dev *dev, gfp_t gfp_flags)
++static int rx_fill(struct eth_dev *dev, gfp_t gfp_flags)
+ {
+-	struct usb_request	*req;
+-	unsigned long		flags;
+-
+-	/* fill unused rxq slots with some skb */
+-	spin_lock_irqsave(&dev->req_lock, flags);
+-	while (!list_empty(&dev->rx_reqs)) {
+-		req = list_first_entry(&dev->rx_reqs, struct usb_request, list);
+-		list_del_init(&req->list);
+-		spin_unlock_irqrestore(&dev->req_lock, flags);
++	bool queued = false;
++	int ret;
+ 
+-		if (rx_submit(dev, req, gfp_flags) < 0) {
+-			defer_kevent(dev, WORK_RX_MEMORY);
+-			return;
+-		}
++	while (!(ret = rx_submit(dev, gfp_flags)))
++		queued = true;
+ 
+-		spin_lock_irqsave(&dev->req_lock, flags);
+-	}
+-	spin_unlock_irqrestore(&dev->req_lock, flags);
++	if (ret == -ENODATA || ret == -ENOTCONN)
++		return 0;
++	if (!queued)
++		return ret;
++	if (ret == -ENOMEM && !gfpflags_allow_blocking(gfp_flags))
++		defer_kevent(dev, WORK_RX_MEMORY);
++	return 0;
+ }
+ 
+ static void eth_work(struct work_struct *work)
+ {
+ 	struct eth_dev	*dev = container_of(work, struct eth_dev, work);
+ 
+-	if (test_and_clear_bit(WORK_RX_MEMORY, &dev->todo)) {
+-		if (netif_running(dev->net))
+-			rx_fill(dev, GFP_KERNEL);
++	if (test_and_clear_bit(WORK_RX_MEMORY, &dev->todo) && netif_running(dev->net)) {
++		int ret = rx_fill(dev, GFP_KERNEL);
++
++		if (ret)
++			netdev_err(dev->net, "failed to refill RX queue: %d\n", ret);
+ 	}
+ 
+ 	if (dev->todo)
+@@ -411,30 +438,30 @@ static void eth_work(struct work_struct *work)
+ 
+ static void tx_complete(struct usb_ep *ep, struct usb_request *req)
+ {
+-	struct sk_buff	*skb = req->context;
+-	struct eth_dev	*dev = ep->driver_data;
++	struct sk_buff *skb = req->context;
++	struct eth_dev *dev = ep->driver_data;
++	struct gether_tx_stats *stats = gether_tx_stats(skb);
+ 
+ 	switch (req->status) {
+ 	default:
+ 		dev->net->stats.tx_errors++;
+ 		netdev_vdbg(dev->net, "tx err %d\n", req->status);
+-		fallthrough;
+-	case -ECONNRESET:		/* unlink */
+-	case -ESHUTDOWN:		/* disconnect etc */
++		dev_kfree_skb_any(skb);
++		break;
++	case -ECONNRESET:
++	case -ESHUTDOWN:
++		DEV_STATS_ADD(dev->net, tx_dropped, stats->packets);
+ 		dev_kfree_skb_any(skb);
+ 		break;
+ 	case 0:
+-		dev->net->stats.tx_bytes += skb->len;
++		dev->net->stats.tx_packets += stats->packets;
++		dev->net->stats.tx_bytes += stats->bytes;
+ 		dev_consume_skb_any(skb);
+ 	}
+-	dev->net->stats.tx_packets++;
+-
+-	spin_lock(&dev->req_lock);
+-	list_add(&req->list, &dev->tx_reqs);
+-	spin_unlock(&dev->req_lock);
+ 
+ 	atomic_dec(&dev->tx_qlen);
+-	if (netif_carrier_ok(dev->net))
++	if (eth_recycle(dev, ep, req, &dev->tx_reqs) &&
++	    netif_carrier_ok(dev->net) && netif_running(dev->net))
+ 		netif_wake_queue(dev->net);
+ }
+ 
+@@ -461,39 +488,37 @@ static netdev_tx_t eth_start_xmit(struct sk_buff *skb,
+ 					struct net_device *net)
+ {
+ 	struct eth_dev		*dev = netdev_priv(net);
+-	int			length = 0;
++	unsigned int		payload = skb ? skb->len : 0;
++	unsigned int		packets = 1;
++	int			length;
+ 	int			retval;
+ 	struct usb_request	*req = NULL;
+ 	unsigned long		flags;
+ 	struct usb_ep		*in;
++	struct gether		*link;
+ 	u16			cdc_filter;
+ 
++	/* Keep the same endpoint and framing through submission. */
+ 	spin_lock_irqsave(&dev->lock, flags);
+-	if (dev->port_usb) {
+-		in = dev->port_usb->in_ep;
+-		cdc_filter = dev->port_usb->cdc_filter;
+-	} else {
+-		in = NULL;
+-		cdc_filter = 0;
++	link = dev->port_usb;
++	if (!link || !netif_carrier_ok(net) || (!skb && !link->supports_multi_frame)) {
++		if (skb) {
++			DEV_STATS_INC(net, tx_dropped);
++			dev_kfree_skb_any(skb);
++		}
++		goto done;
+ 	}
+ 
+-	if (dev->port_usb && dev->port_usb->is_suspend) {
++	if (link->is_suspend) {
+ 		netdev_dbg(dev->net, "Port suspended. Triggering wakeup\n");
+ 		netif_stop_queue(net);
+ 		spin_unlock_irqrestore(&dev->lock, flags);
+-		ether_wakeup_host(dev->port_usb);
++		ether_wakeup_host(link);
+ 		return NETDEV_TX_BUSY;
+ 	}
+ 
+-	spin_unlock_irqrestore(&dev->lock, flags);
+-
+-	if (!in) {
+-		if (skb)
+-			dev_kfree_skb_any(skb);
+-		return NETDEV_TX_OK;
+-	}
+-
+-	/* apply outgoing CDC or RNDIS filters */
++	in = link->in_ep;
++	cdc_filter = READ_ONCE(link->cdc_filter);
+ 	if (skb && !is_promisc(cdc_filter)) {
+ 		u8		*dest = skb->data;
+ 
+@@ -509,20 +534,16 @@ static netdev_tx_t eth_start_xmit(struct sk_buff *skb,
+ 				type = USB_CDC_PACKET_TYPE_ALL_MULTICAST;
+ 			if (!(cdc_filter & type)) {
+ 				dev_kfree_skb_any(skb);
+-				return NETDEV_TX_OK;
++				goto done;
+ 			}
+ 		}
+ 		/* ignores USB_CDC_PACKET_TYPE_DIRECTED */
+ 	}
+ 
+-	spin_lock_irqsave(&dev->req_lock, flags);
+-	/*
+-	 * this freelist can be empty if an interrupt triggered disconnect()
+-	 * and reconfigured the gadget (shutting down this queue) after the
+-	 * network stack decided to xmit but before we got the spinlock.
+-	 */
++	spin_lock(&dev->req_lock);
+ 	if (list_empty(&dev->tx_reqs)) {
+-		spin_unlock_irqrestore(&dev->req_lock, flags);
++		spin_unlock(&dev->req_lock);
++		spin_unlock_irqrestore(&dev->lock, flags);
+ 		return NETDEV_TX_BUSY;
+ 	}
+ 
+@@ -532,39 +553,34 @@ static netdev_tx_t eth_start_xmit(struct sk_buff *skb,
+ 	/* temporarily stop TX queue when the freelist empties */
+ 	if (list_empty(&dev->tx_reqs))
+ 		netif_stop_queue(net);
+-	spin_unlock_irqrestore(&dev->req_lock, flags);
+-
+-	/* no buffer copies needed, unless the network stack did it
+-	 * or the hardware can't use skb buffers.
+-	 * or there's not enough space for extra headers we need
+-	 */
+-	if (dev->wrap) {
+-		unsigned long	flags;
++	spin_unlock(&dev->req_lock);
+ 
+-		spin_lock_irqsave(&dev->lock, flags);
+-		if (dev->port_usb)
+-			skb = dev->wrap(dev->port_usb, skb);
+-		spin_unlock_irqrestore(&dev->lock, flags);
++	if (link->wrap) {
++		skb = link->wrap(link, skb);
+ 		if (!skb) {
+ 			/* Multi frame CDC protocols may store the frame for
+ 			 * later which is not a dropped frame.
+ 			 */
+-			if (dev->port_usb &&
+-					dev->port_usb->supports_multi_frame)
++			if (link->supports_multi_frame)
+ 				goto multiframe;
+ 			goto drop;
+ 		}
+ 	}
+ 
++	if (link->supports_multi_frame) {
++		packets = gether_tx_stats(skb)->packets;
++	} else {
++		gether_tx_stats(skb)->bytes = payload;
++		gether_tx_stats(skb)->packets = 1;
++	}
++
+ 	length = skb->len;
+ 	req->buf = skb->data;
+ 	req->context = skb;
+ 	req->complete = tx_complete;
+ 
+ 	/* NCM requires no zlp if transfer is dwNtbInMaxSize */
+-	if (dev->port_usb &&
+-	    dev->port_usb->is_fixed &&
+-	    length == dev->port_usb->fixed_in_len &&
++	if (link->is_fixed && length == READ_ONCE(link->fixed_in_len) &&
+ 	    (length % in->maxpacket) == 0)
+ 		req->zero = 0;
+ 	else
+@@ -579,57 +595,88 @@ static netdev_tx_t eth_start_xmit(struct sk_buff *skb,
+ 
+ 	req->length = length;
+ 
++	atomic_inc(&dev->tx_qlen);
+ 	retval = usb_ep_queue(in, req, GFP_ATOMIC);
+-	switch (retval) {
+-	default:
+-		netdev_dbg(dev->net, "tx queue err %d\n", retval);
+-		break;
+-	case 0:
++	if (!retval) {
+ 		netif_trans_update(net);
+-		atomic_inc(&dev->tx_qlen);
++		goto done;
+ 	}
+ 
+-	if (retval) {
+-		dev_kfree_skb_any(skb);
++	atomic_dec(&dev->tx_qlen);
++	netdev_dbg(dev->net, "tx queue err %d\n", retval);
++	dev_kfree_skb_any(skb);
+ drop:
+-		dev->net->stats.tx_dropped++;
++	DEV_STATS_ADD(dev->net, tx_dropped, packets);
+ multiframe:
+-		spin_lock_irqsave(&dev->req_lock, flags);
+-		if (list_empty(&dev->tx_reqs))
+-			netif_start_queue(net);
+-		list_add(&req->list, &dev->tx_reqs);
+-		spin_unlock_irqrestore(&dev->req_lock, flags);
+-	}
++	spin_lock(&dev->req_lock);
++	if (list_empty(&dev->tx_reqs))
++		netif_start_queue(net);
++	list_add(&req->list, &dev->tx_reqs);
++	spin_unlock(&dev->req_lock);
++done:
++	spin_unlock_irqrestore(&dev->lock, flags);
+ 	return NETDEV_TX_OK;
+ }
+ 
+ /*-------------------------------------------------------------------------*/
+ 
+-static void eth_start(struct eth_dev *dev, gfp_t gfp_flags)
++/* dev->lock held. Keep the descriptors across disable and failed enable. */
++static int eth_rearm(struct gether *link)
+ {
+-	netdev_dbg(dev->net, "%s\n", __func__);
+-
+-	/* fill the rx queue */
+-	rx_fill(dev, gfp_flags);
+-
+-	/* and open the tx floodgates */
+-	atomic_set(&dev->tx_qlen, 0);
+-	netif_wake_queue(dev->net);
++	const struct usb_endpoint_descriptor *in = link->in_ep->desc;
++	const struct usb_endpoint_descriptor *out = link->out_ep->desc;
++	int tx, rx;
++
++	tx = usb_ep_disable(link->in_ep);
++	rx = usb_ep_disable(link->out_ep);
++	link->in_ep->desc = in;
++	link->out_ep->desc = out;
++	if (tx || rx)
++		return tx ?: rx;
++
++	tx = usb_ep_enable(link->in_ep);
++	if (tx)
++		return tx;
++
++	rx = usb_ep_enable(link->out_ep);
++	if (rx) {
++		tx = usb_ep_disable(link->in_ep);
++		link->in_ep->desc = in;
++	}
++	return tx ?: rx;
+ }
+ 
+ static int eth_open(struct net_device *net)
+ {
+-	struct eth_dev	*dev = netdev_priv(net);
+-	struct gether	*link;
++	struct eth_dev *dev = netdev_priv(net);
++	struct gether *link;
++	int ret;
+ 
+-	netdev_dbg(dev->net, "%s\n", __func__);
+-	if (netif_carrier_ok(dev->net))
+-		eth_start(dev, GFP_KERNEL);
++	spin_lock_irq(&dev->lock);
++	if (dev->rearm) {
++		ret = eth_rearm(dev->port_usb);
++		if (ret) {
++			spin_unlock_irq(&dev->lock);
++			return ret;
++		}
++	}
++	spin_unlock_irq(&dev->lock);
++
++	ret = rx_fill(dev, GFP_KERNEL);
++	if (ret)
++		return ret;
+ 
+ 	spin_lock_irq(&dev->lock);
+ 	link = dev->port_usb;
+-	if (link && link->open)
+-		link->open(link);
++	if (dev->rearm) {
++		dev->rearm = false;
++		netif_carrier_on(net);
++	}
++	if (link && netif_carrier_ok(net)) {
++		if (link->open)
++			link->open(link);
++		netif_wake_queue(net);
++	}
+ 	spin_unlock_irq(&dev->lock);
+ 
+ 	return 0;
+@@ -639,6 +686,7 @@ static int eth_stop(struct net_device *net)
+ {
+ 	struct eth_dev	*dev = netdev_priv(net);
+ 	unsigned long	flags;
++	int		ret = 0;
+ 
+ 	netdev_vdbg(dev->net, "%s\n", __func__);
+ 	netif_stop_queue(net);
+@@ -651,36 +699,23 @@ static int eth_stop(struct net_device *net)
+ 	spin_lock_irqsave(&dev->lock, flags);
+ 	if (dev->port_usb) {
+ 		struct gether	*link = dev->port_usb;
+-		const struct usb_endpoint_descriptor *in;
+-		const struct usb_endpoint_descriptor *out;
+ 
++		dev->rx_generation++;
+ 		if (link->close)
+ 			link->close(link);
+ 
+-		/* NOTE:  we have no abort-queue primitive we could use
+-		 * to cancel all pending I/O.  Instead, we disable then
+-		 * reenable the endpoints ... this idiom may leave toggle
+-		 * wrong, but that's a self-correcting error.
+-		 *
+-		 * REVISIT:  we *COULD* just let the transfers complete at
+-		 * their own pace; the network stack can handle old packets.
+-		 * For the moment we leave this here, since it works.
+-		 */
+-		in = link->in_ep->desc;
+-		out = link->out_ep->desc;
+-		usb_ep_disable(link->in_ep);
+-		usb_ep_disable(link->out_ep);
+-		if (netif_carrier_ok(net)) {
+-			netdev_dbg(dev->net, "host still using in/out endpoints\n");
+-			link->in_ep->desc = in;
+-			link->out_ep->desc = out;
+-			usb_ep_enable(link->in_ep);
+-			usb_ep_enable(link->out_ep);
++		/* The USB host can keep this interface selected across close. */
++		ret = eth_rearm(link);
++		if (ret) {
++			/* ndo_stop has no error consumer. Retry on the next open. */
++			dev->rearm = true;
++			netif_carrier_off(net);
++			netdev_err(net, "cannot re-enable USB endpoints: %d\n", ret);
+ 		}
+ 	}
+ 	spin_unlock_irqrestore(&dev->lock, flags);
+ 
+-	return 0;
++	return ret;
+ }
+ 
+ /*-------------------------------------------------------------------------*/
+@@ -1142,67 +1177,63 @@ EXPORT_SYMBOL_GPL(gether_cleanup);
+  */
+ struct net_device *gether_connect(struct gether *link)
+ {
+-	struct eth_dev		*dev = link->ioport;
+-	int			result = 0;
++	struct eth_dev *dev = link->ioport;
++	int result;
+ 
+ 	if (!dev)
+ 		return ERR_PTR(-EINVAL);
++	if (link->in_ep->enabled || link->out_ep->enabled)
++		return ERR_PTR(-EBUSY);
+ 
+ 	link->in_ep->driver_data = dev;
+ 	result = usb_ep_enable(link->in_ep);
+-	if (result != 0) {
+-		netdev_dbg(dev->net, "enable %s --> %d\n",
+-			   link->in_ep->name, result);
+-		goto fail0;
+-	}
++	if (result)
++		return ERR_PTR(result);
+ 
+ 	link->out_ep->driver_data = dev;
+ 	result = usb_ep_enable(link->out_ep);
+-	if (result != 0) {
+-		netdev_dbg(dev->net, "enable %s --> %d\n",
+-			   link->out_ep->name, result);
+-		goto fail1;
++	if (result)
++		goto disable_in;
++
++	result = alloc_requests(dev, link, qlen(dev->gadget, dev->qmult));
++	if (result) {
++		free_requests(dev, link->in_ep, &dev->tx_reqs);
++		free_requests(dev, link->out_ep, &dev->rx_reqs);
++		usb_ep_disable(link->out_ep);
++		goto disable_in;
+ 	}
+ 
+-	if (result == 0)
+-		result = alloc_requests(dev, link, qlen(dev->gadget,
+-					dev->qmult));
+-
+-	if (result == 0) {
+-		dev->zlp = link->is_zlp_ok;
+-		dev->no_skb_reserve = gadget_avoids_skb_reserve(dev->gadget);
+-		netdev_dbg(dev->net, "qlen %d\n", qlen(dev->gadget, dev->qmult));
+-
+-		dev->header_len = link->header_len;
+-		dev->unwrap = link->unwrap;
+-		dev->wrap = link->wrap;
+-
+-		spin_lock(&dev->lock);
+-		dev->port_usb = link;
+-		if (netif_running(dev->net)) {
+-			if (link->open)
+-				link->open(link);
+-		} else {
+-			if (link->close)
+-				link->close(link);
+-		}
+-		spin_unlock(&dev->lock);
++	spin_lock(&dev->lock);
++	dev->zlp = link->is_zlp_ok;
++	dev->no_skb_reserve = gadget_avoids_skb_reserve(dev->gadget);
++	spin_lock(&dev->req_lock);
++	dev->port_usb = link;
++	spin_unlock(&dev->req_lock);
++	spin_unlock(&dev->lock);
+ 
+-		netif_carrier_on(dev->net);
+-		if (netif_running(dev->net))
+-			eth_start(dev, GFP_ATOMIC);
++	/* Advertise carrier and notify the host only once RX can run. */
++	result = rx_fill(dev, GFP_ATOMIC);
++	if (result) {
++		gether_disconnect(link);
++		return ERR_PTR(result);
++	}
+ 
+-	/* on error, disable any endpoints  */
+-	} else {
+-		(void) usb_ep_disable(link->out_ep);
+-fail1:
+-		(void) usb_ep_disable(link->in_ep);
++	spin_lock(&dev->lock);
++	netif_carrier_on(dev->net);
++	if (netif_running(dev->net)) {
++		if (link->open)
++			link->open(link);
++		netif_wake_queue(dev->net);
++	} else if (link->close) {
++		link->close(link);
+ 	}
+-fail0:
+-	/* caller is responsible for cleanup on error */
+-	if (result < 0)
+-		return ERR_PTR(result);
++	spin_unlock(&dev->lock);
++
+ 	return dev->net;
++
++disable_in:
++	usb_ep_disable(link->in_ep);
++	return ERR_PTR(result);
+ }
+ EXPORT_SYMBOL_GPL(gether_connect);
+ 
+@@ -1214,14 +1245,12 @@ EXPORT_SYMBOL_GPL(gether_connect);
+  * This is called to deactivate endpoints and let the network layer know
+  * the connection went inactive ("no carrier").
+  *
+- * On return, the state is as if gether_connect() had never been called.
+- * The endpoints are inactive, and accordingly without active USB I/O.
+- * Pointers to endpoint descriptors and endpoint private data are nulled.
++ * Unpublish the link before stopping its endpoints. A completion which
++ * outlives disconnect must not put the old request back into an idle pool.
+  */
+ void gether_disconnect(struct gether *link)
+ {
+ 	struct eth_dev		*dev = link->ioport;
+-	struct usb_request	*req;
+ 
+ 	WARN_ON(!dev);
+ 	if (!dev)
+@@ -1230,47 +1259,25 @@ void gether_disconnect(struct gether *link)
+ 	netdev_dbg(dev->net, "%s\n", __func__);
+ 
+ 	spin_lock(&dev->lock);
++	spin_lock(&dev->req_lock);
+ 	dev->port_usb = NULL;
++	spin_unlock(&dev->req_lock);
++	dev->rx_generation++;
++	dev->rearm = false;
+ 	link->is_suspend = false;
+ 	spin_unlock(&dev->lock);
+ 
+ 	netif_stop_queue(dev->net);
+ 	netif_carrier_off(dev->net);
+ 
+-	/* disable endpoints, forcing (synchronous) completion
+-	 * of all pending i/o.  then free the request objects
+-	 * and forget about the endpoints.
+-	 */
+-	usb_ep_disable(link->in_ep);
+-	spin_lock(&dev->req_lock);
+-	while (!list_empty(&dev->tx_reqs)) {
+-		req = list_first_entry(&dev->tx_reqs, struct usb_request, list);
+-		list_del(&req->list);
+-
+-		spin_unlock(&dev->req_lock);
+-		usb_ep_free_request(link->in_ep, req);
+-		spin_lock(&dev->req_lock);
+-	}
+-	spin_unlock(&dev->req_lock);
+-	link->in_ep->desc = NULL;
+-
+-	usb_ep_disable(link->out_ep);
+-	spin_lock(&dev->req_lock);
+-	while (!list_empty(&dev->rx_reqs)) {
+-		req = list_first_entry(&dev->rx_reqs, struct usb_request, list);
+-		list_del(&req->list);
+-
+-		spin_unlock(&dev->req_lock);
+-		usb_ep_free_request(link->out_ep, req);
+-		spin_lock(&dev->req_lock);
+-	}
+-	spin_unlock(&dev->req_lock);
+-	link->out_ep->desc = NULL;
++	/* A late completion frees its own request once the port is gone. */
++	if (!usb_ep_disable(link->in_ep))
++		link->in_ep->desc = NULL;
++	free_requests(dev, link->in_ep, &dev->tx_reqs);
+ 
+-	/* finish forgetting about this USB link episode */
+-	dev->header_len = 0;
+-	dev->unwrap = NULL;
+-	dev->wrap = NULL;
++	if (!usb_ep_disable(link->out_ep))
++		link->out_ep->desc = NULL;
++	free_requests(dev, link->out_ep, &dev->rx_reqs);
+ }
+ EXPORT_SYMBOL_GPL(gether_disconnect);
+ 
+diff --git a/drivers/usb/gadget/function/u_ether.h b/drivers/usb/gadget/function/u_ether.h
+index c85a1cf3c115d2dbdd946b1d97bda9dab467490a..2618f1f7f8eacff8d484dea4f53c10f0b72aef57 100644
+--- a/drivers/usb/gadget/function/u_ether.h
++++ b/drivers/usb/gadget/function/u_ether.h
+@@ -36,6 +36,17 @@
+ 	module_param(host_addr, charp, S_IRUGO);			\
+ 	MODULE_PARM_DESC(host_addr, "Host Ethernet Address")
+ 
++/* Preserve Ethernet accounting while an NTB is owned by the UDC. */
++struct gether_tx_stats {
++	unsigned int packets;
++	unsigned int bytes;
++};
++
++static inline struct gether_tx_stats *gether_tx_stats(struct sk_buff *skb)
++{
++	return (void *)skb->cb;
++}
++
+ struct eth_dev;
+ 
+ /*
+diff --git a/drivers/usb/gadget/function/u_serial.c b/drivers/usb/gadget/function/u_serial.c
+index 0a304f508bc38434082e99dbd5418fdcad9fb3f3..9dab9fa6d2f190fcbf8a83ac1c00cd17f70a6a48 100644
+--- a/drivers/usb/gadget/function/u_serial.c
++++ b/drivers/usb/gadget/function/u_serial.c
+@@ -142,7 +142,6 @@ struct gs_port {
+ 	int write_allocated;
+ 	struct kfifo		port_write_buf;
+ 	wait_queue_head_t	drain_wait;	/* wait while writes drain */
+-	bool                    write_busy;
+ 	wait_queue_head_t	close_wait;
+ 	bool			suspended;	/* port suspended */
+ 	bool			start_delayed;	/* delay start when suspended */
+@@ -235,7 +234,7 @@ gs_send_packet(struct gs_port *port, char *packet, unsigned size)
+ 	if (len < size)
+ 		size = len;
+ 	if (size != 0)
+-		size = kfifo_out(&port->port_write_buf, packet, size);
++		size = kfifo_out_peek(&port->port_write_buf, packet, size);
+ 	return size;
+ }
+ 
+@@ -251,22 +250,18 @@ gs_send_packet(struct gs_port *port, char *packet, unsigned size)
+  * Context: caller owns port_lock; port_usb is non-null.
+  */
+ static int gs_start_tx(struct gs_port *port)
+-/*
+-__releases(&port->port_lock)
+-__acquires(&port->port_lock)
+-*/
+ {
+ 	struct list_head	*pool = &port->write_pool;
+ 	struct usb_ep		*in;
+ 	int			status = 0;
+ 	bool			do_tty_wake = false;
+ 
+-	if (!port->port_usb)
++	if (!port->port_usb || port->suspended)
+ 		return status;
+ 
+ 	in = port->port_usb->in;
+ 
+-	while (!port->write_busy && !list_empty(pool)) {
++	while (!list_empty(pool)) {
+ 		struct usb_request	*req;
+ 		int			len;
+ 
+@@ -279,28 +274,15 @@ __acquires(&port->port_lock)
+ 			wake_up_interruptible(&port->drain_wait);
+ 			break;
+ 		}
+-		do_tty_wake = true;
+-		port->icount.tx += len;
+ 
+ 		req->length = len;
+ 		list_del(&req->list);
+-		req->zero = kfifo_is_empty(&port->port_write_buf);
++		req->zero = len == kfifo_len(&port->port_write_buf);
+ 
+ 		pr_vdebug("ttyGS%d: tx len=%d, %3ph ...\n", port->port_num, len, req->buf);
+ 
+-		/* Drop lock while we call out of driver; completions
+-		 * could be issued while we do so.  Disconnection may
+-		 * happen too; maybe immediately before we queue this!
+-		 *
+-		 * NOTE that we may keep sending data for a while after
+-		 * the TTY closed (dev->ioport->port_tty is NULL).
+-		 */
+-		port->write_busy = true;
+-		spin_unlock(&port->port_lock);
++		/* usb_ep_queue cannot complete this request inline. */
+ 		status = usb_ep_queue(in, req, GFP_ATOMIC);
+-		spin_lock(&port->port_lock);
+-		port->write_busy = false;
+-
+ 		if (status) {
+ 			pr_debug("%s: %s %s err %d\n",
+ 					__func__, "queue", in->name, status);
+@@ -308,11 +290,9 @@ __acquires(&port->port_lock)
+ 			break;
+ 		}
+ 
++		kfifo_skip_count(&port->port_write_buf, len);
+ 		port->write_started++;
+-
+-		/* abort immediately after disconnect */
+-		if (!port->port_usb)
+-			break;
++		do_tty_wake = true;
+ 	}
+ 
+ 	if (do_tty_wake)
+@@ -323,11 +303,7 @@ __acquires(&port->port_lock)
+ /*
+  * Context: caller owns port_lock, and port_usb is set
+  */
+-static unsigned gs_start_rx(struct gs_port *port)
+-/*
+-__releases(&port->port_lock)
+-__acquires(&port->port_lock)
+-*/
++static int gs_start_rx(struct gs_port *port)
+ {
+ 	struct list_head	*pool = &port->read_pool;
+ 	struct usb_ep		*out = port->port_usb->out;
+@@ -349,28 +325,20 @@ __acquires(&port->port_lock)
+ 		list_del(&req->list);
+ 		req->length = out->maxpacket;
+ 
+-		/* drop lock while we call out; the controller driver
+-		 * may need to call us back (e.g. for disconnect)
+-		 */
+-		spin_unlock(&port->port_lock);
+ 		status = usb_ep_queue(out, req, GFP_ATOMIC);
+-		spin_lock(&port->port_lock);
+-
+ 		if (status) {
+ 			pr_debug("%s: %s %s err %d\n",
+ 					__func__, "queue", out->name, status);
+ 			list_add(&req->list, pool);
+-			break;
++			return port->read_started ?: status;
+ 		}
+ 		port->read_started++;
+-
+-		/* abort immediately after disconnect */
+-		if (!port->port_usb)
+-			break;
+ 	}
+ 	return port->read_started;
+ }
+ 
++static int gs_resume_io(struct gs_port *port);
++
+ /*
+  * RX work takes data out of the RX queue and hands it up to the TTY
+  * layer until it refuses to take any more data (or is throttled back).
+@@ -432,9 +400,9 @@ static void gs_rx_push(struct work_struct *work)
+ 				size -= n;
+ 			}
+ 
+-			port->icount.rx += size;
+ 			count = tty_insert_flip_string(&port->port, packet,
+ 					size);
++			port->icount.rx += count;
+ 			if (count)
+ 				do_push = true;
+ 			if (count != size) {
+@@ -444,9 +412,9 @@ static void gs_rx_push(struct work_struct *work)
+ 					  port->port_num, count, req->actual);
+ 				break;
+ 			}
+-			port->n_read = 0;
+ 		}
+ 
++		port->n_read = 0;
+ 		list_move(&req->list, &port->read_pool);
+ 		port->read_started--;
+ 	}
+@@ -469,8 +437,19 @@ static void gs_rx_push(struct work_struct *work)
+ 		schedule_delayed_work(&port->push, 1);
+ 
+ 	/* If we're still connected, refill the USB RX queue. */
+-	if (!disconnect && port->port_usb)
+-		gs_start_rx(port);
++	if (!disconnect && port->port_usb && !port->suspended) {
++		int ret;
++
++		if (port->start_delayed)
++			ret = gs_resume_io(port);
++		else
++			ret = gs_start_rx(port);
++		if (ret >= 0 && tty && !kfifo_is_empty(&port->port_write_buf))
++			ret = gs_start_tx(port);
++		if (ret < 0)
++			pr_warn_ratelimited("ttyGS%d: I/O restart failed: %d\n",
++					    port->port_num, ret);
++	}
+ 
+ 	spin_unlock_irq(&port->port_lock);
+ }
+@@ -481,6 +460,11 @@ static void gs_read_complete(struct usb_ep *ep, struct usb_request *req)
+ 
+ 	/* Queue all received data until the tty layer is ready for it. */
+ 	spin_lock(&port->port_lock);
++	if (!port->port_usb || port->port_usb->out != ep) {
++		spin_unlock(&port->port_lock);
++		gs_free_req(ep, req);
++		return;
++	}
+ 	list_add_tail(&req->list, &port->read_queue);
+ 	schedule_delayed_work(&port->push, 0);
+ 	spin_unlock(&port->port_lock);
+@@ -491,8 +475,15 @@ static void gs_write_complete(struct usb_ep *ep, struct usb_request *req)
+ 	struct gs_port	*port = ep->driver_data;
+ 
+ 	spin_lock(&port->port_lock);
++	if (!port->port_usb || port->port_usb->in != ep) {
++		spin_unlock(&port->port_lock);
++		gs_free_req(ep, req);
++		return;
++	}
+ 	list_add(&req->list, &port->write_pool);
+ 	port->write_started--;
++	if (!req->status)
++		port->icount.tx += req->actual;
+ 
+ 	switch (req->status) {
+ 	default:
+@@ -502,7 +493,8 @@ static void gs_write_complete(struct usb_ep *ep, struct usb_request *req)
+ 		fallthrough;
+ 	case 0:
+ 		/* normal completion */
+-		gs_start_tx(port);
++		if (gs_start_tx(port) && !port->write_started)
++			schedule_delayed_work(&port->push, 0);
+ 		break;
+ 
+ 	case -ESHUTDOWN:
+@@ -566,7 +558,7 @@ static int gs_start_io(struct gs_port *port)
+ 	struct list_head	*head = &port->read_pool;
+ 	struct usb_ep		*ep = port->port_usb->out;
+ 	int			status;
+-	unsigned		started;
++	int			started;
+ 
+ 	/* Allocate RX and TX I/O buffers.  We can't easily do this much
+ 	 * earlier (with GFP_KERNEL) because the requests are coupled to
+@@ -587,11 +579,10 @@ static int gs_start_io(struct gs_port *port)
+ 	}
+ 
+ 	/* queue read requests */
+-	port->n_read = 0;
+ 	started = gs_start_rx(port);
+ 
+-	if (started) {
+-		gs_start_tx(port);
++	if (started > 0) {
++		status = gs_start_tx(port);
+ 		/* Unblock any pending writes into our circular buffer, in case
+ 		 * we didn't in gs_start_tx() */
+ 		tty_port_tty_wakeup(&port->port);
+@@ -602,12 +593,30 @@ static int gs_start_io(struct gs_port *port)
+ 			gs_free_requests(port->port_usb->in, &port->write_pool,
+ 				&port->write_allocated);
+ 		}
+-		status = -EIO;
++		status = started ?: -EIO;
+ 	}
+ 
+ 	return status;
+ }
+ 
++static int gs_resume_io(struct gs_port *port)
++{
++	struct gserial *gser = port->port_usb;
++	int ret;
++
++	if (port->port.count) {
++		ret = gs_start_io(port);
++		if (ret)
++			return ret;
++		if (gser->connect)
++			gser->connect(gser);
++	} else if (gser->disconnect) {
++		gser->disconnect(gser);
++	}
++	port->start_delayed = false;
++	return 0;
++}
++
+ static int gserial_wakeup_host(struct gserial *gser)
+ {
+ 	struct usb_function	*func = &gser->func;
+@@ -671,6 +680,7 @@ static int gs_open(struct tty_struct *tty, struct file *file)
+ {
+ 	int		port_num = tty->index;
+ 	struct gs_port	*port = tty->driver_data;
++	bool new_fifo = false;
+ 	int		status = 0;
+ 
+ 	mutex_lock(&ports[port_num].lock);
+@@ -683,6 +693,7 @@ static int gs_open(struct tty_struct *tty, struct file *file)
+ 
+ 	/* allocate circular buffer on first open */
+ 	if (!kfifo_initialized(&port->port_write_buf)) {
++		struct kfifo fifo = {};
+ 
+ 		spin_unlock_irq(&port->port_lock);
+ 
+@@ -691,15 +702,17 @@ static int gs_open(struct tty_struct *tty, struct file *file)
+ 		 * and close() can't happen, yet.
+ 		 */
+ 
+-		status = kfifo_alloc(&port->port_write_buf,
+-				     WRITE_BUF_SIZE, GFP_KERNEL);
++		status = kfifo_alloc(&fifo, WRITE_BUF_SIZE, GFP_KERNEL);
+ 		if (status) {
+ 			pr_debug("gs_open: ttyGS%d (%p,%p) no buffer\n",
+ 				 port_num, tty, file);
+ 			goto fail_unlock;
+ 		}
+ 
++		/* Only publish the buffer under the same lock as USB disconnect. */
+ 		spin_lock_irq(&port->port_lock);
++		port->port_write_buf = fifo;
++		new_fifo = true;
+ 	}
+ 
+ 	/* already open?  Great. */
+@@ -715,7 +728,15 @@ static int gs_open(struct tty_struct *tty, struct file *file)
+ 			struct gserial	*gser = port->port_usb;
+ 
+ 			pr_debug("gs_open: start ttyGS%d\n", port->port_num);
+-			gs_start_io(port);
++			status = gs_start_io(port);
++			if (status) {
++				port->port.tty = NULL;
++				port->port.count--;
++				if (new_fifo)
++					kfifo_free(&port->port_write_buf);
++				spin_unlock_irq(&port->port_lock);
++				goto fail_unlock;
++			}
+ 
+ 			if (gser->connect)
+ 				gser->connect(gser);
+@@ -806,7 +827,7 @@ static void gs_close(struct tty_struct *tty, struct file *file)
+ 	else
+ 		kfifo_reset(&port->port_write_buf);
+ 
+-	port->start_delayed = false;
++	port->start_delayed = port->suspended;
+ 	port->port.count = 0;
+ 	port->port.tty = NULL;
+ 
+@@ -822,32 +843,50 @@ static ssize_t gs_write(struct tty_struct *tty, const u8 *buf, size_t count)
+ {
+ 	struct gs_port	*port = tty->driver_data;
+ 	unsigned long	flags;
+-	int ret = 0;
+-	struct gserial  *gser = port->port_usb;
+-
+-	pr_vdebug("gs_write: ttyGS%d (%p) writing %zu bytes\n",
+-			port->port_num, tty, count);
++	struct gserial *gser;
++	int ret;
+ 
+ 	spin_lock_irqsave(&port->port_lock, flags);
++	gser = port->port_usb;
++	if (gser && !port->suspended) {
++		/* Keep earlier buffered writes independent of a new write. */
++		if (port->start_delayed)
++			ret = gs_resume_io(port);
++		else if (!kfifo_is_empty(&port->port_write_buf))
++			ret = gs_start_tx(port);
++		else
++			ret = 0;
++		if (ret)
++			goto error;
++	}
++
+ 	if (count)
+ 		count = kfifo_in(&port->port_write_buf, buf, count);
+ 
+ 	if (port->suspended) {
+ 		spin_unlock_irqrestore(&port->port_lock, flags);
+ 		ret = gserial_wakeup_host(gser);
++		if (ret)
++			pr_debug("ttyGS%d: write buffered until resume: %d\n", port->port_num, ret);
++		return count;
++	}
++
++	if (gser && count) {
++		ret = gs_start_tx(port);
+ 		if (ret) {
+-			pr_debug("ttyGS%d: Remote wakeup failed:%d\n", port->port_num, ret);
+-			return count;
++			/* Only the unsubmitted suffix of this write remains. */
++			count -= kfifo_len(&port->port_write_buf);
++			kfifo_reset(&port->port_write_buf);
++			if (!count)
++				goto error;
+ 		}
+-		spin_lock_irqsave(&port->port_lock, flags);
+ 	}
+-
+-	/* treat count == 0 as flush_chars() */
+-	if (port->port_usb)
+-		gs_start_tx(port);
+ 	spin_unlock_irqrestore(&port->port_lock, flags);
+-
+ 	return count;
++
++error:
++	spin_unlock_irqrestore(&port->port_lock, flags);
++	return ret;
+ }
+ 
+ static int gs_put_char(struct tty_struct *tty, u8 ch)
+@@ -871,11 +910,12 @@ static void gs_flush_chars(struct tty_struct *tty)
+ 	struct gs_port	*port = tty->driver_data;
+ 	unsigned long	flags;
+ 	int ret = 0;
+-	struct gserial  *gser = port->port_usb;
++	struct gserial *gser;
+ 
+ 	pr_vdebug("gs_flush_chars: (%d,%p)\n", port->port_num, tty);
+ 
+ 	spin_lock_irqsave(&port->port_lock, flags);
++	gser = port->port_usb;
+ 	if (port->suspended) {
+ 		spin_unlock_irqrestore(&port->port_lock, flags);
+ 		ret = gserial_wakeup_host(gser);
+@@ -1392,9 +1432,9 @@ int gserial_alloc_line_no_console(unsigned char *line_num)
+ 	int				port_num;
+ 
+ 	coding.dwDTERate = cpu_to_le32(9600);
+-	coding.bCharFormat = 8;
++	coding.bCharFormat = USB_CDC_1_STOP_BITS;
+ 	coding.bParityType = USB_CDC_NO_PARITY;
+-	coding.bDataBits = USB_CDC_1_STOP_BITS;
++	coding.bDataBits = 8;
+ 
+ 	for (port_num = 0; port_num < MAX_U_SERIAL_PORTS; port_num++) {
+ 		port = gs_port_alloc(port_num, &coding);
+@@ -1442,6 +1482,30 @@ int gserial_alloc_line(unsigned char *line_num)
+ }
+ EXPORT_SYMBOL_GPL(gserial_alloc_line);
+ 
++static void gs_disable_io(struct gserial *gser, struct gs_port *port)
++{
++	unsigned long flags;
++
++	/* disable endpoints, aborting down any active I/O */
++	usb_ep_disable(gser->out);
++	usb_ep_disable(gser->in);
++
++	/* finally, free any unused/unusable I/O buffers */
++	spin_lock_irqsave(&port->port_lock, flags);
++	if (port->port.count == 0)
++		kfifo_free(&port->port_write_buf);
++	gs_free_requests(gser->out, &port->read_pool, NULL);
++	gs_free_requests(gser->out, &port->read_queue, NULL);
++	gs_free_requests(gser->in, &port->write_pool, NULL);
++
++	port->read_allocated = port->read_started =
++		port->write_allocated = port->write_started = 0;
++
++	spin_unlock_irqrestore(&port->port_lock, flags);
++}
++
++/*-------------------------------------------------------------------------*/
++
+ /**
+  * gserial_connect - notify TTY I/O glue that USB link is active
+  * @gser: the function, set up with endpoints and descriptors
+@@ -1477,7 +1541,7 @@ int gserial_connect(struct gserial *gser, u8 port_num)
+ 		pr_err("serial line %d not allocated.\n", port_num);
+ 		return -EINVAL;
+ 	}
+-	if (port->port_usb) {
++	if (port->port_usb || gser->in->enabled || gser->out->enabled) {
+ 		pr_err("serial line %d is in use.\n", port_num);
+ 		return -EBUSY;
+ 	}
+@@ -1493,35 +1557,34 @@ int gserial_connect(struct gserial *gser, u8 port_num)
+ 		goto fail_out;
+ 	gser->out->driver_data = port;
+ 
+-	/* then tell the tty glue that I/O can work */
+-	spin_lock_irqsave(&port->port_lock, flags);
++	spin_lock_irqsave(&serial_port_lock, flags);
++	spin_lock(&port->port_lock);
+ 	gser->ioport = port;
+ 	port->port_usb = gser;
+-
+-	/* REVISIT unclear how best to handle this state...
+-	 * we don't really couple it with the Linux TTY.
+-	 */
+ 	gser->port_line_coding = port->port_line_coding;
+ 
+-	/* REVISIT if waiting on "carrier detect", signal. */
++	if (port->port.count)
++		status = gs_start_io(port);
++	if (!status)
++		status = gs_console_connect(port);
++	if (status) {
++		port->port_usb = NULL;
++		gser->ioport = NULL;
++		spin_unlock(&port->port_lock);
++		spin_unlock_irqrestore(&serial_port_lock, flags);
++		gs_disable_io(gser, port);
++		return status;
++	}
++	spin_unlock(&serial_port_lock);
+ 
+-	/* if it's already open, start I/O ... and notify the serial
+-	 * protocol about open/close status (connect/disconnect).
+-	 */
+ 	if (port->port.count) {
+-		pr_debug("gserial_connect: start ttyGS%d\n", port->port_num);
+-		gs_start_io(port);
+ 		if (gser->connect)
+ 			gser->connect(gser);
+-	} else {
+-		if (gser->disconnect)
+-			gser->disconnect(gser);
++	} else if (gser->disconnect) {
++		gser->disconnect(gser);
+ 	}
+-
+-	status = gs_console_connect(port);
+ 	spin_unlock_irqrestore(&port->port_lock, flags);
+-
+-	return status;
++	return 0;
+ 
+ fail_out:
+ 	usb_ep_disable(gser->in);
+@@ -1541,13 +1604,15 @@ EXPORT_SYMBOL_GPL(gserial_connect);
+  */
+ void gserial_disconnect(struct gserial *gser)
+ {
+-	struct gs_port	*port = gser->ioport;
++	struct gs_port	*port;
+ 	unsigned long	flags;
+ 
+-	if (!port)
+-		return;
+-
+ 	spin_lock_irqsave(&serial_port_lock, flags);
++	port = gser->ioport;
++	if (!port) {
++		spin_unlock_irqrestore(&serial_port_lock, flags);
++		return;
++	}
+ 
+ 	/* tell the TTY glue not to do I/O here any more */
+ 	spin_lock(&port->port_lock);
+@@ -1565,25 +1630,12 @@ void gserial_disconnect(struct gserial *gser)
+ 			tty_hangup(port->port.tty);
+ 	}
+ 	port->suspended = false;
++	port->start_delayed = false;
++	port->n_read = 0;
+ 	spin_unlock(&port->port_lock);
+ 	spin_unlock_irqrestore(&serial_port_lock, flags);
+ 
+-	/* disable endpoints, aborting down any active I/O */
+-	usb_ep_disable(gser->out);
+-	usb_ep_disable(gser->in);
+-
+-	/* finally, free any unused/unusable I/O buffers */
+-	spin_lock_irqsave(&port->port_lock, flags);
+-	if (port->port.count == 0)
+-		kfifo_free(&port->port_write_buf);
+-	gs_free_requests(gser->out, &port->read_pool, NULL);
+-	gs_free_requests(gser->out, &port->read_queue, NULL);
+-	gs_free_requests(gser->in, &port->write_pool, NULL);
+-
+-	port->read_allocated = port->read_started =
+-		port->write_allocated = port->write_started = 0;
+-
+-	spin_unlock_irqrestore(&port->port_lock, flags);
++	gs_disable_io(gser, port);
+ }
+ EXPORT_SYMBOL_GPL(gserial_disconnect);
+ 
+@@ -1600,18 +1652,22 @@ void gserial_suspend(struct gserial *gser)
+ 		return;
+ 	}
+ 
+-	if (port->write_busy || port->write_started) {
+-		/* Wakeup to host if there are ongoing transfers */
++	spin_lock(&port->port_lock);
++	if (port->write_started) {
++		spin_unlock(&port->port_lock);
+ 		spin_unlock_irqrestore(&serial_port_lock, flags);
+ 		if (!gserial_wakeup_host(gser))
+ 			return;
+ 		spin_lock_irqsave(&serial_port_lock, flags);
++		if (port != gser->ioport) {
++			spin_unlock_irqrestore(&serial_port_lock, flags);
++			return;
++		}
++		spin_lock(&port->port_lock);
+ 	}
+-
+-	spin_lock(&port->port_lock);
+ 	spin_unlock(&serial_port_lock);
+ 	port->suspended = true;
+-	port->start_delayed = true;
++	port->start_delayed = !!port->port.count;
+ 	spin_unlock_irqrestore(&port->port_lock, flags);
+ }
+ EXPORT_SYMBOL_GPL(gserial_suspend);
+@@ -1632,16 +1688,8 @@ void gserial_resume(struct gserial *gser)
+ 	spin_lock(&port->port_lock);
+ 	spin_unlock(&serial_port_lock);
+ 	port->suspended = false;
+-	if (!port->start_delayed) {
+-		spin_unlock_irqrestore(&port->port_lock, flags);
+-		return;
+-	}
+-
+-	pr_debug("delayed start ttyGS%d\n", port->port_num);
+-	gs_start_io(port);
+-	if (gser->connect)
+-		gser->connect(gser);
+-	port->start_delayed = false;
++	if (port->start_delayed && gs_resume_io(port))
++		schedule_delayed_work(&port->push, 0);
+ 	spin_unlock_irqrestore(&port->port_lock, flags);
+ }
+ EXPORT_SYMBOL_GPL(gserial_resume);
+diff --git a/drivers/usb/gadget/udc/core.c b/drivers/usb/gadget/udc/core.c
+index 577bc15f61a15bff5fe94893be9b971d002daa1c..03b14272dab0e765c5ece71ae6e31ad7bd36e7a8 100644
+--- a/drivers/usb/gadget/udc/core.c
++++ b/drivers/usb/gadget/udc/core.c
+@@ -784,8 +784,9 @@ static int usb_gadget_disconnect_locked(struct usb_gadget *gadget)
+ 	}
+ 
+ 	ret = gadget->ops->pullup(gadget, 0);
+-	if (!ret)
+-		gadget->connected = 0;
++	if (ret)
++		goto out;
++	gadget->connected = 0;
+ 
+ 	mutex_lock(&udc_lock);
+ 	if (gadget->udc->driver)
+@@ -894,6 +895,11 @@ int usb_gadget_activate(struct usb_gadget *gadget)
+ 	if (gadget->connected) {
+ 		gadget->connected = false;
+ 		ret = usb_gadget_connect_locked(gadget);
++		if (ret) {
++			/* Restore the pending connect request for a later activation. */
++			gadget->deactivated = true;
++			gadget->connected = true;
++		}
+ 	}
+ 
+ unlock:

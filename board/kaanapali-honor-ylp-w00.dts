@@ -8,7 +8,9 @@
 #include "honor-ylp-w00-reserved.dtsi"
 
 #include "honor-ylp-w00.dtsi"
+#include "honor-ylp-w00-refgen.dtsi"
 #include "honor-ylp-w00-interconnects.dtsi"
+#include "honor-ylp-w00-pm.dtsi"
 
 / {
 	/* Only the early-booted SoCCP participates in this configuration. */

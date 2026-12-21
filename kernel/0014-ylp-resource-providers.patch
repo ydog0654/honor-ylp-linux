@@ -1,0 +1,4709 @@
+diff --git a/drivers/base/regmap/regmap.c b/drivers/base/regmap/regmap.c
+index e01f24bc66fb22a57551a64b74586d5c4db34273..91e46f4e28b40a82764c9ba627b483af220c1b0a 100644
+--- a/drivers/base/regmap/regmap.c
++++ b/drivers/base/regmap/regmap.c
+@@ -1639,6 +1639,7 @@ static int _regmap_raw_write_impl(struct regmap *map, unsigned int reg,
+ 				  const void *val, size_t val_len, bool noinc)
+ {
+ 	struct regmap_range_node *range;
++	unsigned int cache_reg = reg;
+ 	unsigned long flags;
+ 	void *work_val = map->work_buf + map->format.reg_bytes +
+ 		map->format.pad_bytes;
+@@ -1709,6 +1710,7 @@ static int _regmap_raw_write_impl(struct regmap *map, unsigned int reg,
+ 			win_residue = range->window_len - win_offset;
+ 		}
+ 
++		cache_reg = reg;
+ 		ret = _regmap_select_page(map, &reg, range, noinc ? 1 : val_num);
+ 		if (ret != 0)
+ 			return ret;
+@@ -1813,8 +1815,10 @@ static int _regmap_raw_write_impl(struct regmap *map, unsigned int reg,
+ 	if (ret == -ENOTSUPP) {
+ 		len = map->format.reg_bytes + map->format.pad_bytes + val_len;
+ 		buf = kzalloc(len, GFP_KERNEL);
+-		if (!buf)
+-			return -ENOMEM;
++		if (!buf) {
++			ret = -ENOMEM;
++			goto out_drop_cache;
++		}
+ 
+ 		memcpy(buf, map->work_buf, map->format.reg_bytes);
+ 		memcpy(buf + map->format.reg_bytes + map->format.pad_bytes,
+@@ -1822,12 +1826,16 @@ static int _regmap_raw_write_impl(struct regmap *map, unsigned int reg,
+ 		ret = map->write(map->bus_context, buf, len);
+ 
+ 		kfree(buf);
+-	} else if (ret != 0 && !map->cache_bypass && map->format.parse_val) {
+-		/* regcache_drop_region() takes lock that we already have,
+-		 * thus call map->cache_ops->drop() directly
+-		 */
+-		if (map->cache_ops && map->cache_ops->drop)
+-			map->cache_ops->drop(map, reg, reg + 1);
++	}
++
++out_drop_cache:
++	if (ret && !map->cache_bypass && map->format.parse_val &&
++	    map->cache_ops && map->cache_ops->drop) {
++		size_t count = noinc ? 1 : val_len / map->format.val_bytes;
++
++		/* Already locked. Drop the inclusive range of logical registers. */
++		map->cache_ops->drop(map, cache_reg,
++				     cache_reg + regmap_get_offset(map, count - 1));
+ 	}
+ 
+ 	trace_regmap_hw_write_done(map, reg, val_len / map->format.val_bytes);
+diff --git a/drivers/clk/qcom/clk-rpmh.c b/drivers/clk/qcom/clk-rpmh.c
+index 96fd1ddc33b130e1da5bd42e369ae2433d47791b..53aa4944e81fa801f0cc8f1f0e6119ffb5032103 100644
+--- a/drivers/clk/qcom/clk-rpmh.c
++++ b/drivers/clk/qcom/clk-rpmh.c
+@@ -70,6 +70,15 @@ struct clk_rpmh_desc {
+ 	size_t num_clks;
+ };
+ 
++struct clk_rpmh_provider {
++	size_t num_clks;
++	struct {
++		struct clk_hw *hw;
++		const struct clk_init_data *init;
++		u32 offset;
++	} clks[] __counted_by(num_clks);
++};
++
+ static DEFINE_MUTEX(rpmh_clk_lock);
+ 
+ #define __DEFINE_CLK_RPMH(_name, _clk_name, _res_name,			\
+@@ -152,7 +161,7 @@ static int clk_rpmh_send(struct clk_rpmh *c, enum rpmh_state state,
+ 	return rpmh_write_async(c->dev, state, cmd, 1);
+ }
+ 
+-static int clk_rpmh_send_aggregate_command(struct clk_rpmh *c)
++static int clk_rpmh_send_aggregate_command(struct clk_rpmh *c, bool cached_only)
+ {
+ 	struct tcs_cmd cmd = { 0 };
+ 	u32 cmd_state, on_val;
+@@ -165,6 +174,8 @@ static int clk_rpmh_send_aggregate_command(struct clk_rpmh *c)
+ 	on_val = c->res_on_val;
+ 
+ 	for (; state <= RPMH_ACTIVE_ONLY_STATE; state++) {
++		if (cached_only && state == RPMH_ACTIVE_ONLY_STATE)
++			break;
+ 		/* An active-only first user still needs an explicit sleep zero. */
+ 		if (has_state_changed(c, state) ||
+ 		    (state == RPMH_SLEEP_STATE && cmd_state && !c->sleep_cached)) {
+@@ -199,20 +210,30 @@ static int clk_rpmh_send_aggregate_command(struct clk_rpmh *c)
+ static int clk_rpmh_aggregate_state_send_command(struct clk_rpmh *c,
+ 						bool enable)
+ {
++	u32 old_state = c->state;
+ 	int ret;
+ 
+ 	c->state = enable ? c->valid_state_mask : 0;
+ 	c->aggr_state = c->state | c->peer->state;
+ 	c->peer->aggr_state = c->aggr_state;
+ 
+-	ret = clk_rpmh_send_aggregate_command(c);
++	ret = clk_rpmh_send_aggregate_command(c, false);
+ 	if (!ret)
+ 		return 0;
+ 
+-	if (ret && enable)
+-		c->state = 0;
+-	else if (ret)
+-		c->state = c->valid_state_mask;
++	/*
++	 * A failed prepare acquires no reference. Undo any successful
++	 * SLEEP/WAKE changes. ACTIVE is last and failed or was never sent.
++	 * Unprepare drops its reference even on error, so leave its desired
++	 * contribution at zero and retain the per-bucket sent values.
++	 */
++	if (enable) {
++		c->state = old_state;
++		c->aggr_state = old_state | c->peer->state;
++		c->peer->aggr_state = c->aggr_state;
++		if (clk_rpmh_send_aggregate_command(c, true))
++			dev_err(c->dev, "failed to restore %s sleep votes\n", c->res_name);
++	}
+ 
+ 	WARN(1, "clk: %s failed to %s\n", c->res_name,
+ 	     str_enable_disable(enable));
+@@ -1058,7 +1079,7 @@ static const struct clk_rpmh_desc clk_rpmh_sm7250 = {
+ static struct clk_hw *of_clk_rpmh_hw_get(struct of_phandle_args *clkspec,
+ 					 void *data)
+ {
+-	struct clk_rpmh_desc *rpmh = data;
++	struct clk_rpmh_provider *rpmh = data;
+ 	unsigned int idx = clkspec->args[0];
+ 
+ 	if (idx >= rpmh->num_clks) {
+@@ -1066,12 +1087,33 @@ static struct clk_hw *of_clk_rpmh_hw_get(struct of_phandle_args *clkspec,
+ 		return ERR_PTR(-EINVAL);
+ 	}
+ 
+-	return rpmh->clks[idx];
++	return rpmh->clks[idx].hw;
++}
++
++static void clk_rpmh_restore(void *data)
++{
++	struct clk_rpmh_provider *rpmh = data;
++	size_t i;
++
++	/* Runs after managed clocks are unregistered, including on probe failure. */
++	for (i = 0; i < rpmh->num_clks; i++) {
++		struct clk_hw *hw = rpmh->clks[i].hw;
++		struct clk_rpmh *clk;
++
++		if (!hw)
++			continue;
++
++		clk = to_clk_rpmh(hw);
++		clk->res_addr = rpmh->clks[i].offset;
++		clk->unit = 0;
++		clk->dev = NULL;
++		*hw = (struct clk_hw) { .init = rpmh->clks[i].init };
++	}
+ }
+ 
+ static int clk_rpmh_probe(struct platform_device *pdev)
+ {
+-	struct clk_hw **hw_clks;
++	struct clk_rpmh_provider *rpmh;
+ 	struct clk_rpmh *rpmh_clk;
+ 	const struct clk_rpmh_desc *desc;
+ 	int ret, i;
+@@ -1080,24 +1122,30 @@ static int clk_rpmh_probe(struct platform_device *pdev)
+ 	if (!desc)
+ 		return -ENODEV;
+ 
+-	hw_clks = desc->clks;
++	rpmh = devm_kzalloc_flex(&pdev->dev, *rpmh, clks, desc->num_clks);
++	if (!rpmh)
++		return -ENOMEM;
++
++	rpmh->num_clks = desc->num_clks;
++	ret = devm_add_action_or_reset(&pdev->dev, clk_rpmh_restore, rpmh);
++	if (ret)
++		return ret;
+ 
+ 	for (i = 0; i < desc->num_clks; i++) {
++		struct clk_hw *hw = desc->clks[i];
+ 		const char *name;
+ 		u32 res_addr;
+ 		size_t aux_data_len;
+ 		const struct bcm_db *data;
+ 
+-		if (!hw_clks[i])
++		if (!hw)
+ 			continue;
+ 
+-		name = hw_clks[i]->init->name;
++		name = hw->init->name;
+ 
+-		rpmh_clk = to_clk_rpmh(hw_clks[i]);
++		rpmh_clk = to_clk_rpmh(hw);
+ 		res_addr = cmd_db_read_addr(rpmh_clk->res_name);
+ 		if (!res_addr) {
+-			hw_clks[i] = NULL;
+-
+ 			if (rpmh_clk->res_addr == CLK_RPMH_VRM_EN_OFFSET)
+ 				continue;
+ 
+@@ -1115,23 +1163,25 @@ static int clk_rpmh_probe(struct platform_device *pdev)
+ 			return ret;
+ 		}
+ 
+-		/* Convert unit from Khz to Hz */
++		rpmh->clks[i].hw = hw;
++		rpmh->clks[i].init = hw->init;
++		rpmh->clks[i].offset = rpmh_clk->res_addr;
++
++		/* Convert the unit from kHz to Hz. */
+ 		if (aux_data_len == sizeof(*data))
+ 			rpmh_clk->unit = le32_to_cpu(data->unit) * 1000ULL;
+ 
+ 		rpmh_clk->res_addr += res_addr;
+ 		rpmh_clk->dev = &pdev->dev;
+ 
+-		ret = devm_clk_hw_register(&pdev->dev, hw_clks[i]);
++		ret = devm_clk_hw_register(&pdev->dev, hw);
+ 		if (ret) {
+ 			dev_err(&pdev->dev, "failed to register %s\n", name);
+ 			return ret;
+ 		}
+ 	}
+ 
+-	/* typecast to silence compiler warning */
+-	ret = devm_of_clk_add_hw_provider(&pdev->dev, of_clk_rpmh_hw_get,
+-					  (void *)desc);
++	ret = devm_of_clk_add_hw_provider(&pdev->dev, of_clk_rpmh_hw_get, rpmh);
+ 	if (ret) {
+ 		dev_err(&pdev->dev, "Failed to add clock provider\n");
+ 		return ret;
+diff --git a/drivers/clk/qcom/common.c b/drivers/clk/qcom/common.c
+index 8f5fabcc6a44cef71d8291a97b38f2e6348b6938..f00acec3ecda368d5e9e8ec4a114b393daa7042a 100644
+--- a/drivers/clk/qcom/common.c
++++ b/drivers/clk/qcom/common.c
+@@ -28,8 +28,31 @@ struct qcom_cc {
+ 	struct clk_regmap **rclks;
+ 	size_t num_rclks;
+ 	struct dev_pm_domain_list *pd_list;
++	size_t num_saved;
++	struct {
++		struct clk_hw *hw;
++		const struct clk_init_data *init;
++	} saved[];
+ };
+ 
++static void qcom_cc_save_init(struct qcom_cc *cc, struct clk_hw *hw)
++{
++	cc->saved[cc->num_saved].hw = hw;
++	cc->saved[cc->num_saved++].init = hw->init;
++}
++
++static void qcom_cc_restore_init(void *data)
++{
++	struct qcom_cc *cc = data;
++
++	/* CCF consumes init even when the registration itself fails. */
++	while (cc->num_saved) {
++		size_t i = --cc->num_saved;
++
++		*cc->saved[i].hw = (struct clk_hw) { .init = cc->saved[i].init };
++	}
++}
++
+ const
+ struct freq_tbl *qcom_find_freq(const struct freq_tbl *f, unsigned long rate)
+ {
+@@ -338,7 +361,7 @@ int qcom_cc_really_probe(struct device *dev,
+ 			  of_device_is_compatible(dev->of_node, "qcom,kaanapali-dispcc") &&
+ 			  of_machine_is_compatible("honor,ylp-w00") && ylp_native_panel_enabled();
+ 
+-	cc = devm_kzalloc_obj(dev, *cc);
++	cc = devm_kzalloc_flex(dev, *cc, saved, size_add(num_clks, num_clk_hws));
+ 	if (!cc)
+ 		return -ENOMEM;
+ 
+@@ -413,7 +436,12 @@ int qcom_cc_really_probe(struct device *dev,
+ 
+ 	qcom_cc_drop_protected(dev, cc);
+ 
++	ret = devm_add_action_or_reset(dev, qcom_cc_restore_init, cc);
++	if (ret)
++		goto put_rpm;
++
+ 	for (i = 0; i < num_clk_hws; i++) {
++		qcom_cc_save_init(cc, clk_hws[i]);
+ 		ret = devm_clk_hw_register(dev, clk_hws[i]);
+ 		if (ret)
+ 			goto put_rpm;
+@@ -423,6 +451,7 @@ int qcom_cc_really_probe(struct device *dev,
+ 		if (!rclks[i])
+ 			continue;
+ 
++		qcom_cc_save_init(cc, &rclks[i]->hw);
+ 		ret = devm_clk_register_regmap(dev, rclks[i]);
+ 		if (ret)
+ 			goto put_rpm;
+diff --git a/drivers/clk/qcom/gdsc.c b/drivers/clk/qcom/gdsc.c
+index 1909a95dcfa4ddefe786662681a3a6a0a83b85e1..1a1182348fa8fec1306f56d482c26755b359dd3f 100644
+--- a/drivers/clk/qcom/gdsc.c
++++ b/drivers/clk/qcom/gdsc.c
+@@ -143,7 +143,7 @@ static int gdsc_update_collapse_bit(struct gdsc *sc, bool val)
+ 		return ret;
+ 
+ 	/* Drain the inverse request before polling POWER_UP_COMPLETE. */
+-	if (!val && (sc->pd.flags & GENPD_FLAG_ROLLBACK_OFF)) {
++	if (!val && (sc->pd.restore_error || (sc->pd.flags & GENPD_FLAG_ROLLBACK_OFF))) {
+ 		u32 ctrl;
+ 
+ 		ret = regmap_read(sc->regmap, reg, &ctrl);
+@@ -156,18 +156,22 @@ static int gdsc_update_collapse_bit(struct gdsc *sc, bool val)
+ 	return 0;
+ }
+ 
++static int gdsc_enable(struct generic_pm_domain *domain);
++
+ static int gdsc_toggle_logic(struct gdsc *sc, enum gdsc_status status,
+ 		bool wait)
+ {
++	/* The OFF poll failed before the supply or ICC vote was released. */
++	bool acquire = status == GDSC_ON && !sc->pd.restore_error;
+ 	int ret;
+ 
+-	if (status == GDSC_ON && sc->rsupply) {
++	if (acquire && sc->rsupply) {
+ 		ret = regulator_enable(sc->rsupply);
+ 		if (ret < 0)
+ 			return ret;
+ 	}
+ 
+-	if (status == GDSC_ON) {
++	if (acquire) {
+ 		ret = icc_set_bw(sc->icc_path, 1, 1);
+ 		if (ret)
+ 			goto err_disable_supply;
+@@ -177,7 +181,7 @@ static int gdsc_toggle_logic(struct gdsc *sc, enum gdsc_status status,
+ 	if (ret) {
+ 		if (status == GDSC_ON && (sc->pd.flags & GENPD_FLAG_CHECK_RESUME))
+ 			pr_err("YLP GDSC name=%s stage=vote up=-1 rc=%d\n", sc->pd.name, ret);
+-		if (status == GDSC_ON)
++		if (acquire)
+ 			icc_set_bw(sc->icc_path, 0, 0);
+ 		goto err_disable_supply;
+ 	}
+@@ -208,6 +212,10 @@ static int gdsc_toggle_logic(struct gdsc *sc, enum gdsc_status status,
+ 	}
+ 
+ 	ret = gdsc_poll_status(sc, status);
++	/* Only invert a submitted collapse if Linux also controls power-up. */
++	if (ret && status == GDSC_OFF && sc->pd.power_on == gdsc_enable)
++		sc->pd.restore_error = ret;
++
+ 	if (ret && (sc->pd.flags & GENPD_FLAG_ROLLBACK_OFF))
+ 		pr_err("YLP GDSC name=%s target=%d rc=%d\n", sc->pd.name, status, ret);
+ 	else
+@@ -228,7 +236,7 @@ static int gdsc_toggle_logic(struct gdsc *sc, enum gdsc_status status,
+ 	return ret;
+ 
+ err_disable_supply:
+-	if (status == GDSC_ON && sc->rsupply)
++	if (acquire && sc->rsupply)
+ 		regulator_disable(sc->rsupply);
+ 
+ 	return ret;
+@@ -312,13 +320,13 @@ static int gdsc_enable(struct generic_pm_domain *domain)
+ 	if (sc->pwrsts == PWRSTS_ON)
+ 		return gdsc_deassert_reset(sc);
+ 
+-	if (sc->flags & SW_RESET) {
++	if (!domain->restore_error && (sc->flags & SW_RESET)) {
+ 		gdsc_assert_reset(sc);
+ 		udelay(1);
+ 		gdsc_deassert_reset(sc);
+ 	}
+ 
+-	if (sc->flags & CLAMP_IO) {
++	if (!domain->restore_error && (sc->flags & CLAMP_IO)) {
+ 		if (sc->flags & AON_RESET)
+ 			gdsc_assert_reset_aon(sc);
+ 		gdsc_deassert_clamp_io(sc);
+@@ -342,7 +350,7 @@ static int gdsc_enable(struct generic_pm_domain *domain)
+ 
+ 	if (sc->flags & RETAIN_FF_ENABLE) {
+ 		ret = gdsc_retain_ff_on(sc);
+-		if (ret && (domain->flags & GENPD_FLAG_ROLLBACK_OFF))
++		if (ret && (domain->restore_error || (domain->flags & GENPD_FLAG_ROLLBACK_OFF)))
+ 			return ret;
+ 	}
+ 
+@@ -596,7 +604,7 @@ static void gdsc_remove_subdomain_list(struct dev_pm_domain_list *pd_list,
+ {
+ 	int i;
+ 
+-	for (i = 0; i < pd_list->num_pds; i++) {
++	for (i = pd_list->num_pds - 1; i >= 0; i--) {
+ 		struct device *dev = pd_list->pd_devs[i];
+ 		struct generic_pm_domain *genpd = pd_to_genpd(dev->pm_domain);
+ 
+@@ -604,23 +612,71 @@ static void gdsc_remove_subdomain_list(struct dev_pm_domain_list *pd_list,
+ 	}
+ }
+ 
+-static void gdsc_pm_subdomain_remove(struct gdsc_desc *desc, size_t num)
++static void gdsc_remove_children(struct gdsc_desc *desc, size_t num)
++{
++	while (num--) {
++		struct gdsc *sc = desc->scs[num];
++
++		if (sc && sc->parent)
++			pm_genpd_remove_subdomain(sc->parent, &sc->pd);
++	}
++}
++
++static void gdsc_remove_parents(struct gdsc_desc *desc, size_t num)
+ {
+ 	struct device *dev = desc->dev;
+-	struct gdsc **scs = desc->scs;
+-	int i;
+ 
+-	/* Remove subdomains */
+-	for (i = num - 1; i >= 0; i--) {
+-		if (!scs[i])
++	while (num--) {
++		struct gdsc *sc = desc->scs[num];
++
++		if (!sc || sc->parent)
+ 			continue;
+-		if (scs[i]->parent)
+-			pm_genpd_remove_subdomain(scs[i]->parent, &scs[i]->pd);
+-		else if (!IS_ERR_OR_NULL(dev->pm_domain))
+-			pm_genpd_remove_subdomain(pd_to_genpd(dev->pm_domain), &scs[i]->pd);
++		if (!IS_ERR_OR_NULL(dev->pm_domain))
++			pm_genpd_remove_subdomain(pd_to_genpd(dev->pm_domain), &sc->pd);
+ 		else if (desc->pd_list)
+-			gdsc_remove_subdomain_list(desc->pd_list, &scs[i]->pd);
++			gdsc_remove_subdomain_list(desc->pd_list, &sc->pd);
++	}
++}
++
++static void gdsc_remove_domains(struct gdsc_desc *desc, size_t num)
++{
++	while (num--)
++		if (desc->scs[num])
++			pm_genpd_remove(&desc->scs[num]->pd);
++}
++
++/* A generic PM domain embeds a device and cannot be registered twice. */
++static int gdsc_copy_domains(struct gdsc_desc *desc)
++{
++	struct gdsc **scs;
++	size_t i, j;
++
++	scs = devm_kzalloc_objs(desc->dev, *scs, desc->num);
++	if (!scs)
++		return -ENOMEM;
++
++	for (i = 0; i < desc->num; i++) {
++		if (!desc->scs[i])
++			continue;
++
++		scs[i] = devm_kmemdup(desc->dev, desc->scs[i], sizeof(*scs[i]), GFP_KERNEL);
++		if (!scs[i])
++			return -ENOMEM;
++	}
++
++	for (i = 0; i < desc->num; i++) {
++		if (!scs[i] || !scs[i]->parent)
++			continue;
++
++		for (j = 0; j < desc->num; j++) {
++			if (desc->scs[j] && scs[i]->parent == &desc->scs[j]->pd) {
++				scs[i]->parent = &scs[j]->pd;
++				break;
++			}
++		}
+ 	}
++	desc->scs = scs;
++	return 0;
+ }
+ 
+ int gdsc_register(struct gdsc_desc *desc,
+@@ -629,8 +685,13 @@ int gdsc_register(struct gdsc_desc *desc,
+ 	int i, ret;
+ 	struct genpd_onecell_data *data;
+ 	struct device *dev = desc->dev;
+-	struct gdsc **scs = desc->scs;
+ 	size_t num = desc->num;
++	struct gdsc **scs;
++
++	ret = gdsc_copy_domains(desc);
++	if (ret)
++		return ret;
++	scs = desc->scs;
+ 
+ 	data = devm_kzalloc_obj(dev, *data);
+ 	if (!data)
+@@ -676,48 +737,53 @@ int gdsc_register(struct gdsc_desc *desc,
+ 		scs[i]->rcdev = rcdev;
+ 		ret = gdsc_init(scs[i]);
+ 		if (ret)
+-			return ret;
++			goto remove_domains;
+ 		data->domains[i] = &scs[i]->pd;
+ 	}
+ 
+-	/* Add subdomains */
++	/* The binding indices need not put parents before their children. */
+ 	for (i = 0; i < num; i++) {
+-		if (!scs[i])
++		if (!scs[i] || scs[i]->parent)
+ 			continue;
+-		if (scs[i]->parent)
+-			ret = pm_genpd_add_subdomain(scs[i]->parent, &scs[i]->pd);
+-		else if (!IS_ERR_OR_NULL(dev->pm_domain))
++		if (!IS_ERR_OR_NULL(dev->pm_domain))
+ 			ret = pm_genpd_add_subdomain(pd_to_genpd(dev->pm_domain), &scs[i]->pd);
+ 		else if (desc->pd_list)
+ 			ret = gdsc_add_subdomain_list(desc->pd_list, &scs[i]->pd);
+ 
+ 		if (ret)
+-			goto err_pm_subdomain_remove;
++			goto remove_parents;
+ 	}
+ 
+-	return of_genpd_add_provider_onecell(dev->of_node, data);
++	for (i = 0; i < num; i++) {
++		if (!scs[i] || !scs[i]->parent)
++			continue;
+ 
+-err_pm_subdomain_remove:
+-	gdsc_pm_subdomain_remove(desc, i);
++		ret = pm_genpd_add_subdomain(scs[i]->parent, &scs[i]->pd);
++		if (ret)
++			goto remove_children;
++	}
++
++	ret = of_genpd_add_provider_onecell(dev->of_node, data);
++	if (!ret)
++		return 0;
+ 
++remove_children:
++	gdsc_remove_children(desc, i);
++	i = num;
++remove_parents:
++	gdsc_remove_parents(desc, i);
++	i = num;
++remove_domains:
++	gdsc_remove_domains(desc, i);
+ 	return ret;
+ }
+ 
+ void gdsc_unregister(struct gdsc_desc *desc)
+ {
+-	struct device *dev = desc->dev;
+-	struct gdsc **scs = desc->scs;
+-	size_t num = desc->num;
+-	int i;
+-
+-	of_genpd_del_provider(dev->of_node);
+-	gdsc_pm_subdomain_remove(desc, num);
+-
+-	for (i = 0; i < num; i++) {
+-		if (!scs[i])
+-			continue;
+-		pm_genpd_remove(&scs[i]->pd);
+-	}
++	of_genpd_del_provider(desc->dev->of_node);
++	gdsc_remove_children(desc, desc->num);
++	gdsc_remove_parents(desc, desc->num);
++	gdsc_remove_domains(desc, desc->num);
+ }
+ 
+ /*
+diff --git a/drivers/interconnect/core.c b/drivers/interconnect/core.c
+index 802f07e806d5aeae49a7b863de26791571db6daf..0a341793256c3d33ac7f716b54a6a54b1b5de613 100644
+--- a/drivers/interconnect/core.c
++++ b/drivers/interconnect/core.c
+@@ -17,6 +17,7 @@
+ #include <linux/slab.h>
+ #include <linux/of.h>
+ #include <linux/overflow.h>
++#include <linux/ylp_sleep.h>
+ 
+ #include "internal.h"
+ 
+@@ -50,6 +51,7 @@ static int icc_summary_show(struct seq_file *s, void *data)
+ 	seq_puts(s, "--------------------------------------------------------------------\n");
+ 
+ 	mutex_lock(&icc_lock);
++	mutex_lock(&icc_bw_lock);
+ 
+ 	list_for_each_entry(provider, &icc_providers, provider_list) {
+ 		struct icc_node *n;
+@@ -75,6 +77,7 @@ static int icc_summary_show(struct seq_file *s, void *data)
+ 		}
+ 	}
+ 
++	mutex_unlock(&icc_bw_lock);
+ 	mutex_unlock(&icc_lock);
+ 
+ 	return 0;
+@@ -229,6 +232,10 @@ static struct icc_path *path_find(struct device *dev, struct icc_node *src,
+ 					goto out;
+ 				}
+ 
++				/* Don't route through a provider still building its graph. */
++				if (!tmp->provider || list_empty(&tmp->provider->provider_list))
++					continue;
++
+ 				if (tmp->is_traversed)
+ 					continue;
+ 
+@@ -708,25 +715,12 @@ const char *icc_get_name(struct icc_path *path)
+ }
+ EXPORT_SYMBOL_GPL(icc_get_name);
+ 
+-/**
+- * icc_set_bw() - set bandwidth constraints on an interconnect path
+- * @path: interconnect path
+- * @avg_bw: average bandwidth in kilobytes per second
+- * @peak_bw: peak bandwidth in kilobytes per second
+- *
+- * This function is used by an interconnect consumer to express its own needs
+- * in terms of bandwidth for a previously requested path between two endpoints.
+- * The requests are aggregated and each node is updated accordingly. The entire
+- * path is locked by a mutex to ensure that the set() is completed.
+- * The @path can be NULL when the "interconnects" DT properties is missing,
+- * which will mean that no constraints will be set.
+- *
+- * Returns 0 on success, or an appropriate error code otherwise.
+- */
+-int icc_set_bw(struct icc_path *path, u32 avg_bw, u32 peak_bw)
++static int icc_update_path(struct icc_path *path, u32 avg_bw, u32 peak_bw,
++			   const bool *enable)
+ {
+ 	struct icc_node *node;
+ 	u32 old_avg, old_peak;
++	bool old_enabled;
+ 	size_t i;
+ 	int ret;
+ 
+@@ -740,6 +734,11 @@ int icc_set_bw(struct icc_path *path, u32 avg_bw, u32 peak_bw)
+ 
+ 	old_avg = path->reqs[0].avg_bw;
+ 	old_peak = path->reqs[0].peak_bw;
++	old_enabled = path->reqs[0].enabled;
++	if (enable) {
++		avg_bw = old_avg;
++		peak_bw = old_peak;
++	}
+ 
+ 	for (i = 0; i < path->num_nodes; i++) {
+ 		node = path->reqs[i].node;
+@@ -747,6 +746,8 @@ int icc_set_bw(struct icc_path *path, u32 avg_bw, u32 peak_bw)
+ 		/* update the consumer request for this path */
+ 		path->reqs[i].avg_bw = avg_bw;
+ 		path->reqs[i].peak_bw = peak_bw;
++		if (enable)
++			path->reqs[i].enabled = *enable;
+ 
+ 		/* aggregate requests for this node */
+ 		aggregate_requests(node);
+@@ -756,6 +757,8 @@ int icc_set_bw(struct icc_path *path, u32 avg_bw, u32 peak_bw)
+ 
+ 	ret = apply_constraints(path);
+ 	if (ret) {
++		int rollback;
++
+ 		pr_debug("interconnect: error applying constraints (%d)\n",
+ 			 ret);
+ 
+@@ -763,9 +766,15 @@ int icc_set_bw(struct icc_path *path, u32 avg_bw, u32 peak_bw)
+ 			node = path->reqs[i].node;
+ 			path->reqs[i].avg_bw = old_avg;
+ 			path->reqs[i].peak_bw = old_peak;
++			path->reqs[i].enabled = old_enabled;
+ 			aggregate_requests(node);
+ 		}
+-		apply_constraints(path);
++		rollback = apply_constraints(path);
++		if (rollback) {
++			pr_err_ratelimited("interconnect: %s apply failed: %d, rollback failed: %d\n",
++					   path->name, ret, rollback);
++			ylp_resume_error(ret);
++		}
+ 	}
+ 
+ 	mutex_unlock(&icc_bw_lock);
+@@ -774,27 +783,31 @@ int icc_set_bw(struct icc_path *path, u32 avg_bw, u32 peak_bw)
+ 
+ 	return ret;
+ }
++
++/**
++ * icc_set_bw() - set bandwidth constraints on an interconnect path
++ * @path: interconnect path
++ * @avg_bw: average bandwidth in kilobytes per second
++ * @peak_bw: peak bandwidth in kilobytes per second
++ *
++ * This function is used by an interconnect consumer to express its own needs
++ * in terms of bandwidth for a previously requested path between two endpoints.
++ * The requests are aggregated and each node is updated accordingly. The entire
++ * path is locked by a mutex to ensure that the set() is completed.
++ * The @path can be NULL when the "interconnects" DT properties is missing,
++ * which will mean that no constraints will be set.
++ *
++ * Returns 0 on success, or an appropriate error code otherwise.
++ */
++int icc_set_bw(struct icc_path *path, u32 avg_bw, u32 peak_bw)
++{
++	return icc_update_path(path, avg_bw, peak_bw, NULL);
++}
+ EXPORT_SYMBOL_GPL(icc_set_bw);
+ 
+ static int __icc_enable(struct icc_path *path, bool enable)
+ {
+-	int i;
+-
+-	if (!path)
+-		return 0;
+-
+-	if (WARN_ON(IS_ERR(path) || !path->num_nodes))
+-		return -EINVAL;
+-
+-	mutex_lock(&icc_lock);
+-
+-	for (i = 0; i < path->num_nodes; i++)
+-		path->reqs[i].enabled = enable;
+-
+-	mutex_unlock(&icc_lock);
+-
+-	return icc_set_bw(path, path->reqs[0].avg_bw,
+-			  path->reqs[0].peak_bw);
++	return icc_update_path(path, 0, 0, &enable);
+ }
+ 
+ /**
+@@ -979,6 +992,8 @@ EXPORT_SYMBOL_GPL(icc_node_destroy);
+ int icc_node_set_name(struct icc_node *node, const struct icc_provider *provider, const char *name)
+ {
+ 	if (node->id >= ICC_DYN_ID_START) {
++		guard(mutex)(&icc_lock);
++
+ 		node->name = kasprintf(GFP_KERNEL, "%s@%s", name,
+ 				       dev_name(provider->dev));
+ 		if (!node->name)
+@@ -1014,24 +1029,23 @@ int icc_link_nodes(struct icc_node *src_node, struct icc_node **dst_node)
+ 
+ 	mutex_lock(&icc_lock);
+ 
+-	if (!*dst_node) {
+-		*dst_node = icc_node_create_nolock(ICC_ALLOC_DYN_ID);
+-
+-		if (IS_ERR(*dst_node)) {
+-			ret = PTR_ERR(*dst_node);
+-			goto out;
+-		}
+-	}
+-
+-	new = krealloc(src_node->links,
+-		       (src_node->num_links + 1) * sizeof(*src_node->links),
+-		       GFP_KERNEL);
++	new = krealloc_array(src_node->links, src_node->num_links + 1,
++			     sizeof(*new), GFP_KERNEL);
+ 	if (!new) {
+ 		ret = -ENOMEM;
+ 		goto out;
+ 	}
+-
+ 	src_node->links = new;
++
++	if (!*dst_node) {
++		struct icc_node *dst = icc_node_create_nolock(ICC_ALLOC_DYN_ID);
++
++		if (IS_ERR(dst)) {
++			ret = PTR_ERR(dst);
++			goto out;
++		}
++		*dst_node = dst;
++	}
+ 	src_node->links[src_node->num_links++] = *dst_node;
+ 
+ out:
+@@ -1097,11 +1111,16 @@ EXPORT_SYMBOL_GPL(icc_link_create);
+  * icc_node_add() - add interconnect node to interconnect provider
+  * @node: pointer to the interconnect node
+  * @provider: pointer to the interconnect provider
++ *
++ * Return: 0 on success or a negative error. A newly attached node stays
++ * on the provider list on bandwidth errors for normal caller cleanup.
+  */
+-void icc_node_add(struct icc_node *node, struct icc_provider *provider)
++int icc_node_add(struct icc_node *node, struct icc_provider *provider)
+ {
++	int ret = 0;
++
+ 	if (WARN_ON(node->provider))
+-		return;
++		return -EBUSY;
+ 
+ 	mutex_lock(&icc_lock);
+ 	mutex_lock(&icc_bw_lock);
+@@ -1111,7 +1130,9 @@ void icc_node_add(struct icc_node *node, struct icc_provider *provider)
+ 
+ 	/* get the initial bandwidth values and sync them with hardware */
+ 	if (provider->get_bw) {
+-		provider->get_bw(node, &node->init_avg, &node->init_peak);
++		ret = provider->get_bw(node, &node->init_avg, &node->init_peak);
++		if (ret)
++			goto out;
+ 	} else {
+ 		node->init_avg = INT_MAX;
+ 		node->init_peak = INT_MAX;
+@@ -1124,17 +1145,20 @@ void icc_node_add(struct icc_node *node, struct icc_provider *provider)
+ 			provider->pre_aggregate(node);
+ 
+ 		if (provider->aggregate)
+-			provider->aggregate(node, 0, node->init_avg, node->init_peak,
+-					    &node->avg_bw, &node->peak_bw);
+-		if (provider->set)
+-			provider->set(node, node);
++			ret = provider->aggregate(node, 0, node->init_avg, node->init_peak,
++						  &node->avg_bw, &node->peak_bw);
++		if (!ret && provider->set)
++			ret = provider->set(node, node);
+ 	}
+ 
++out:
+ 	node->avg_bw = 0;
+ 	node->peak_bw = 0;
+ 
+ 	mutex_unlock(&icc_bw_lock);
+ 	mutex_unlock(&icc_lock);
++
++	return ret;
+ }
+ EXPORT_SYMBOL_GPL(icc_node_add);
+ 
+@@ -1148,6 +1172,17 @@ void icc_node_del(struct icc_node *node)
+ 
+ 	list_del(&node->node_list);
+ 
++	/* Incoming links can keep dynamic nodes alive across provider probes. */
++	if (node->id >= ICC_DYN_ID_START) {
++		kfree(node->links);
++		node->links = NULL;
++		node->num_links = 0;
++		kfree(node->name);
++		node->name = NULL;
++		node->provider = NULL;
++		node->data = NULL;
++	}
++
+ 	mutex_unlock(&icc_lock);
+ }
+ EXPORT_SYMBOL_GPL(icc_node_del);
+@@ -1185,6 +1220,7 @@ void icc_provider_init(struct icc_provider *provider)
+ 	WARN_ON(!provider->set);
+ 
+ 	INIT_LIST_HEAD(&provider->nodes);
++	INIT_LIST_HEAD(&provider->provider_list);
+ }
+ EXPORT_SYMBOL_GPL(icc_provider_init);
+ 
+@@ -1218,7 +1254,7 @@ void icc_provider_deregister(struct icc_provider *provider)
+ 	mutex_lock(&icc_lock);
+ 	WARN_ON(provider->users);
+ 
+-	list_del(&provider->provider_list);
++	list_del_init(&provider->provider_list);
+ 	mutex_unlock(&icc_lock);
+ }
+ EXPORT_SYMBOL_GPL(icc_provider_deregister);
+@@ -1252,13 +1288,14 @@ void icc_sync_state(struct device *dev)
+ 	struct icc_provider *p;
+ 	struct icc_node *n;
+ 	static int count;
++	int ret;
+ 
+-	count++;
+-
+-	if (count < providers_count)
++	mutex_lock(&icc_lock);
++	if (++count < providers_count) {
++		mutex_unlock(&icc_lock);
+ 		return;
++	}
+ 
+-	mutex_lock(&icc_lock);
+ 	mutex_lock(&icc_bw_lock);
+ 	synced_state = true;
+ 	list_for_each_entry(p, &icc_providers, provider_list) {
+@@ -1267,8 +1304,11 @@ void icc_sync_state(struct device *dev)
+ 			if (n->init_avg || n->init_peak) {
+ 				n->init_avg = 0;
+ 				n->init_peak = 0;
+-				aggregate_requests(n);
+-				p->set(n, n);
++				ret = aggregate_requests(n);
++				if (!ret)
++					ret = p->set(n, n);
++				if (ret)
++					dev_err(p->dev, "Failed to sync %s: %d\n", n->name, ret);
+ 			}
+ 		}
+ 	}
+diff --git a/drivers/interconnect/qcom/bcm-voter.c b/drivers/interconnect/qcom/bcm-voter.c
+index c835195b1095372adee1e9fc6325062abda666e4..88f12a15aac472c8eee27e90a46f4001e8a85d59 100644
+--- a/drivers/interconnect/qcom/bcm-voter.c
++++ b/drivers/interconnect/qcom/bcm-voter.c
+@@ -70,8 +70,10 @@ static void bcm_aggregate_mask(struct qcom_icc_bcm *bcm)
+ 	}
+ 
+ 	if (bcm->keepalive) {
+-		bcm->vote_x[QCOM_ICC_BUCKET_AMC] = bcm->enable_mask;
+-		bcm->vote_x[QCOM_ICC_BUCKET_WAKE] = bcm->enable_mask;
++		if (!bcm->keepalive_y_only) {
++			bcm->vote_x[QCOM_ICC_BUCKET_AMC] = bcm->enable_mask;
++			bcm->vote_x[QCOM_ICC_BUCKET_WAKE] = bcm->enable_mask;
++		}
+ 		bcm->vote_y[QCOM_ICC_BUCKET_AMC] = bcm->enable_mask;
+ 		bcm->vote_y[QCOM_ICC_BUCKET_WAKE] = bcm->enable_mask;
+ 	}
+@@ -142,18 +144,21 @@ static inline void tcs_cmd_gen(struct tcs_cmd *cmd, u64 vote_x, u64 vote_y,
+ 	cmd->wait = wait;
+ }
+ 
+-static void tcs_list_gen(struct bcm_voter *voter, int bucket,
+-			 struct tcs_cmd tcs_list[MAX_VCD],
+-			 int n[MAX_VCD + 1])
++static int tcs_list_gen(struct bcm_voter *voter, int bucket,
++			 struct tcs_cmd tcs_list[MAX_BCMS],
++			 u32 n[MAX_VCD + 1])
+ {
+ 	struct list_head *bcm_list = &voter->commit_list;
+ 	struct qcom_icc_bcm *bcm;
+ 	bool commit, wait;
+ 	size_t idx = 0, batch = 0, cur_vcd_size = 0;
+ 
+-	memset(n, 0, sizeof(int) * (MAX_VCD + 1));
++	memset(n, 0, sizeof(*n) * (MAX_VCD + 1));
+ 
+ 	list_for_each_entry(bcm, bcm_list, list) {
++		if (idx >= MAX_BCMS || batch >= MAX_VCD)
++			return -E2BIG;
++
+ 		commit = false;
+ 		cur_vcd_size++;
+ 		if ((list_is_last(&bcm->list, bcm_list)) ||
+@@ -166,6 +171,8 @@ static void tcs_list_gen(struct bcm_voter *voter, int bucket,
+ 
+ 		tcs_cmd_gen(&tcs_list[idx], bcm->vote_x[bucket],
+ 			    bcm->vote_y[bucket], bcm->addr, commit, wait);
++		if (bcm->wake_on_idle && bucket == QCOM_ICC_BUCKET_SLEEP)
++			tcs_list[idx].data |= BCM_TCS_CMD_VALID_MASK;
+ 		idx++;
+ 		n[batch]++;
+ 		/*
+@@ -176,12 +183,17 @@ static void tcs_list_gen(struct bcm_voter *voter, int bucket,
+ 		 */
+ 		if (n[batch] >= MAX_RPMH_PAYLOAD) {
+ 			if (!commit) {
++				/* Never turn an oversized VCD into a zero terminator. */
++				if (cur_vcd_size == n[batch] || batch + 1 >= MAX_VCD)
++					return -E2BIG;
+ 				n[batch] -= cur_vcd_size;
+ 				n[batch + 1] = cur_vcd_size;
+ 			}
+ 			batch++;
+ 		}
+ 	}
++
++	return 0;
+ }
+ 
+ /**
+@@ -254,9 +266,10 @@ EXPORT_SYMBOL_GPL(qcom_icc_bcm_voter_add);
+  * qcom_icc_bcm_get_bw - get current bcm vote
+  * @voter: voter used to query bcm
+  * @bcm: bcm to get current vote from
++ *
++ * Return: 0 on success. A failed read leaves all buckets unchanged.
+  */
+-void qcom_icc_bcm_get_bw(struct bcm_voter *voter,
+-			 struct qcom_icc_bcm *bcm)
++int qcom_icc_bcm_get_bw(struct bcm_voter *voter, struct qcom_icc_bcm *bcm)
+ {
+ 	struct tcs_cmd cmd = { .addr = bcm->addr };
+ 	int ret, i;
+@@ -265,6 +278,8 @@ void qcom_icc_bcm_get_bw(struct bcm_voter *voter,
+ 	mutex_lock(&voter->lock);
+ 
+ 	ret = rpmh_read(voter->dev, &cmd);
++	if (ret == -EAGAIN || ret == -EBUSY || ret == -ETIMEDOUT)
++		ret = rpmh_read(voter->dev, &cmd);
+ 	if (ret) {
+ 		pr_err("Error sending AMC RPMH requests (%d)\n", ret);
+ 		goto out;
+@@ -279,8 +294,14 @@ void qcom_icc_bcm_get_bw(struct bcm_voter *voter,
+ 		bcm->vote_y[i] = y;
+ 	}
+ 
++	/* Zero boot bandwidth can skip both node aggregation and sync_state. */
++	if (bcm->wake_on_idle && !x && !y && list_empty(&bcm->ws_list))
++		list_add_tail(&bcm->ws_list, &voter->ws_list);
++
+ out:
+ 	mutex_unlock(&voter->lock);
++
++	return ret;
+ }
+ EXPORT_SYMBOL_GPL(qcom_icc_bcm_get_bw);
+ 
+@@ -300,7 +321,7 @@ int qcom_icc_bcm_voter_commit(struct bcm_voter *voter)
+ {
+ 	struct qcom_icc_bcm *bcm;
+ 	struct qcom_icc_bcm *bcm_tmp;
+-	int commit_idx[MAX_VCD + 1];
++	u32 commit_idx[MAX_VCD + 1];
+ 	struct tcs_cmd cmds[MAX_BCMS];
+ 	int ret = 0;
+ 
+@@ -329,23 +350,35 @@ int qcom_icc_bcm_voter_commit(struct bcm_voter *voter)
+ 	 * Construct the command list based on a pre ordered list of BCMs
+ 	 * based on VCD.
+ 	 */
+-	tcs_list_gen(voter, QCOM_ICC_BUCKET_AMC, cmds, commit_idx);
++	ret = tcs_list_gen(voter, QCOM_ICC_BUCKET_AMC, cmds, commit_idx);
++	if (ret)
++		goto unlock;
+ 	if (!commit_idx[0])
+-		goto out;
++		goto unlock;
+ 
++	/* Keep PRE_OFF blocked until both sets (possibly empty) are valid. */
++	rpmh_set_batch_pending(voter->dev, true);
+ 	rpmh_invalidate(voter->dev);
+ 
+ 	ret = rpmh_write_batch(voter->dev, RPMH_ACTIVE_ONLY_STATE,
+ 			       cmds, commit_idx);
+ 	if (ret) {
+ 		pr_err("Error sending AMC RPMH requests (%d)\n", ret);
+-		goto out;
++		goto unlock;
+ 	}
+ 
+ 	list_for_each_entry_safe(bcm, bcm_tmp, &voter->commit_list, list)
+ 		list_del_init(&bcm->list);
+ 
+ 	list_for_each_entry_safe(bcm, bcm_tmp, &voter->ws_list, ws_list) {
++		/* Supply the board default only after both low-power votes drop. */
++		if (bcm->wake_on_idle &&
++		    !bcm->vote_x[QCOM_ICC_BUCKET_WAKE] &&
++		    !bcm->vote_y[QCOM_ICC_BUCKET_WAKE] &&
++		    !bcm->vote_x[QCOM_ICC_BUCKET_SLEEP] &&
++		    !bcm->vote_y[QCOM_ICC_BUCKET_SLEEP])
++			bcm->vote_y[QCOM_ICC_BUCKET_WAKE] = bcm->enable_mask;
++
+ 		/*
+ 		 * Only generate WAKE and SLEEP commands if a resource's
+ 		 * requirements change as the execution environment transitions
+@@ -361,30 +394,37 @@ int qcom_icc_bcm_voter_commit(struct bcm_voter *voter)
+ 	}
+ 
+ 	if (list_empty(&voter->commit_list))
+-		goto out;
++		goto complete;
+ 
+ 	list_sort(NULL, &voter->commit_list, cmp_vcd);
+ 
+-	tcs_list_gen(voter, QCOM_ICC_BUCKET_WAKE, cmds, commit_idx);
++	ret = tcs_list_gen(voter, QCOM_ICC_BUCKET_WAKE, cmds, commit_idx);
++	if (ret)
++		goto unlock;
+ 
+ 	ret = rpmh_write_batch(voter->dev, RPMH_WAKE_ONLY_STATE, cmds, commit_idx);
+ 	if (ret) {
+ 		pr_err("Error sending WAKE RPMH requests (%d)\n", ret);
+-		goto out;
++		goto unlock;
+ 	}
+ 
+-	tcs_list_gen(voter, QCOM_ICC_BUCKET_SLEEP, cmds, commit_idx);
++	ret = tcs_list_gen(voter, QCOM_ICC_BUCKET_SLEEP, cmds, commit_idx);
++	if (ret)
++		goto unlock;
+ 
+ 	ret = rpmh_write_batch(voter->dev, RPMH_SLEEP_STATE, cmds, commit_idx);
+ 	if (ret) {
+ 		pr_err("Error sending SLEEP RPMH requests (%d)\n", ret);
+-		goto out;
++		goto unlock;
+ 	}
+ 
+-out:
++complete:
++	rpmh_set_batch_pending(voter->dev, false);
+ 	list_for_each_entry_safe(bcm, bcm_tmp, &voter->commit_list, list)
+ 		list_del_init(&bcm->list);
+ 
++unlock:
++	/* On error keep affected BCMs queued for the next aggregate. */
+ 	mutex_unlock(&voter->lock);
+ 	return ret;
+ }
+diff --git a/drivers/interconnect/qcom/bcm-voter.h b/drivers/interconnect/qcom/bcm-voter.h
+index fc75d457dcc7bc49f960089f129fc47008c9140a..46672bf92e42362fec265c0a10fc944000ad7749 100644
+--- a/drivers/interconnect/qcom/bcm-voter.h
++++ b/drivers/interconnect/qcom/bcm-voter.h
+@@ -13,7 +13,7 @@
+ #include "icc-rpmh.h"
+ 
+ struct bcm_voter *of_bcm_voter_get(struct device *dev, const char *name);
+-void qcom_icc_bcm_get_bw(struct bcm_voter *voter, struct qcom_icc_bcm *bcm);
++int qcom_icc_bcm_get_bw(struct bcm_voter *voter, struct qcom_icc_bcm *bcm);
+ void qcom_icc_bcm_voter_add(struct bcm_voter *voter, struct qcom_icc_bcm *bcm);
+ int qcom_icc_bcm_voter_commit(struct bcm_voter *voter);
+ 
+diff --git a/drivers/interconnect/qcom/icc-rpmh.c b/drivers/interconnect/qcom/icc-rpmh.c
+index 343a0b90ef6b5c7223d08176f0c524ef4b7dd37a..78d03e4166beae2d9d1ad987fdcfebc2543a35fb 100644
+--- a/drivers/interconnect/qcom/icc-rpmh.c
++++ b/drivers/interconnect/qcom/icc-rpmh.c
+@@ -9,6 +9,7 @@
+ #include <linux/interconnect.h>
+ #include <linux/interconnect-provider.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/of_platform.h>
+ #include <linux/slab.h>
+@@ -17,6 +18,9 @@
+ #include "icc-common.h"
+ #include "icc-rpmh.h"
+ 
++/* Serialize adoption and release of shared dynamic nodes. */
++static DEFINE_MUTEX(qcom_icc_lock);
++
+ /* QNOC QoS */
+ #define QOSGEN_MAINCTL_LO(p, qp)	(0x8 + (p->port_offsets[qp]))
+ #define QOS_SLV_URG_MSG_EN_MASK		GENMASK(3, 3)
+@@ -183,6 +187,12 @@ static int qcom_icc_get_bw(struct icc_node *node, u32 *avg, u32 *peak)
+ 		}
+ 	}
+ 
++	/* A true zero skips pre_aggregate(). Drop any earlier probe's demand. */
++	if (!avg_max && !peak_max) {
++		memset(qn->sum_avg, 0, sizeof(qn->sum_avg));
++		memset(qn->max_peak, 0, sizeof(qn->max_peak));
++	}
++
+ 	*avg = avg_max;
+ 	*peak = peak_max;
+ 
+@@ -280,23 +290,145 @@ static int qcom_icc_rpmh_configure_qos(struct qcom_icc_provider *qp)
+ 	return ret;
+ }
+ 
++static int qcom_icc_rpmh_prepare_qos(struct platform_device *pdev,
++				     struct qcom_icc_provider *qp,
++				     const struct qcom_icc_desc *desc)
++{
++	struct device *dev = &pdev->dev;
++	struct regmap *regmap;
++	void __iomem *base;
++
++	if (!desc->config)
++		return 0;
++
++	regmap = dev_get_regmap(dev->parent, NULL);
++	if (!regmap) {
++		base = devm_platform_ioremap_resource(pdev, 0);
++		if (IS_ERR(base))
++			return 0;
++
++		regmap = devm_regmap_init_mmio(dev, base, desc->config);
++		if (IS_ERR(regmap)) {
++			dev_info(dev, "Skipping QoS, regmap failed: %ld\n", PTR_ERR(regmap));
++			return 0;
++		}
++	}
++
++	qp->num_clks = devm_clk_bulk_get_all(dev, &qp->clks);
++	if (qp->num_clks == -EPROBE_DEFER)
++		return dev_err_probe(dev, qp->num_clks, "Failed to get QoS clocks\n");
++
++	if (qp->num_clks < 0 || (!qp->num_clks && desc->qos_requires_clocks)) {
++		dev_info(dev, "Skipping QoS, failed to get clk: %d\n", qp->num_clks);
++		return 0;
++	}
++
++	qp->regmap = regmap;
++	return 0;
++}
++
++static void qcom_icc_node_put(struct qcom_icc_node *qn)
++{
++	if (!--qn->refs) {
++		icc_node_destroy(qn->node->id);
++		qn->node = NULL;
++	}
++}
++
++static void qcom_icc_rpmh_remove_nodes(struct icc_provider *provider)
++{
++	struct icc_node *n, *tmp;
++
++	guard(mutex)(&qcom_icc_lock);
++	list_for_each_entry_safe_reverse(n, tmp, &provider->nodes, node_list) {
++		struct qcom_icc_node *qn = n->data;
++		size_t links = n->num_links;
++
++		icc_node_del(n);
++		while (links)
++			qcom_icc_node_put(qn->link_nodes[--links]);
++		qcom_icc_node_put(qn);
++	}
++}
++
++static int qcom_icc_rpmh_add_nodes(struct qcom_icc_provider *qp)
++{
++	struct icc_provider *provider = &qp->provider;
++	struct icc_onecell_data *data = provider->data;
++	struct icc_node *node;
++	size_t i, j;
++	int ret;
++
++	guard(mutex)(&qcom_icc_lock);
++	for (i = 0; i < qp->num_bcms; i++) {
++		/* Some platforms describe optional BCMs missing from CMD-DB. */
++		if (qcom_icc_bcm_init(qp->bcms[i], qp->dev))
++			continue;
++		if (!provider->get_bw)
++			continue;
++
++		ret = qcom_icc_bcm_get_bw(qp->voter, qp->bcms[i]);
++		if (ret)
++			return ret;
++	}
++
++	for (i = 0; i < qp->num_nodes; i++) {
++		struct qcom_icc_node *qn = qp->nodes[i];
++
++		if (!qn)
++			continue;
++
++		node = qn->node;
++		if (!node) {
++			node = icc_node_create_dyn();
++			if (IS_ERR(node))
++				return PTR_ERR(node);
++			qn->node = node;
++		} else if (node->provider) {
++			return -EBUSY;
++		}
++
++		qn->refs++;
++		ret = icc_node_set_name(node, provider, qn->name);
++		if (ret) {
++			qcom_icc_node_put(qn);
++			return ret;
++		}
++
++		node->data = qn;
++		ret = icc_node_add(node, provider);
++		if (ret)
++			return ret;
++
++		for (j = 0; j < qn->num_links; j++) {
++			struct qcom_icc_node *dst = qn->link_nodes[j];
++
++			ret = icc_link_nodes(node, &dst->node);
++			if (ret)
++				return ret;
++			dst->refs++;
++		}
++
++		data->nodes[i] = node;
++	}
++
++	return 0;
++}
++
+ int qcom_icc_rpmh_probe(struct platform_device *pdev)
+ {
+ 	const struct qcom_icc_desc *desc;
+ 	struct device *dev = &pdev->dev;
+ 	struct icc_onecell_data *data;
+ 	struct icc_provider *provider;
+-	struct qcom_icc_node * const *qnodes, *qn;
+ 	struct qcom_icc_provider *qp;
+-	struct icc_node *node;
+-	size_t num_nodes, i, j;
++	size_t num_nodes;
+ 	int ret;
+ 
+ 	desc = of_device_get_match_data(dev);
+ 	if (!desc)
+ 		return -EINVAL;
+ 
+-	qnodes = desc->nodes;
+ 	num_nodes = desc->num_nodes;
+ 
+ 	qp = devm_kzalloc_obj(dev, *qp);
+@@ -335,76 +467,22 @@ int qcom_icc_rpmh_probe(struct platform_device *pdev)
+ 	if (IS_ERR(qp->voter))
+ 		return PTR_ERR(qp->voter);
+ 
+-	for (i = 0; i < qp->num_bcms; i++) {
+-		/* A missing or incomplete command must never become a read at 0. */
+-		if (qcom_icc_bcm_init(qp->bcms[i], dev))
+-			continue;
+-		qcom_icc_bcm_get_bw(qp->voter, qp->bcms[i]);
+-	}
+-
+-	for (i = 0; i < num_nodes; i++) {
+-		qn = qnodes[i];
+-		if (!qn)
+-			continue;
+-
+-		if (!qn->node)
+-			qn->node = icc_node_create_dyn();
+-
+-		node = qn->node;
+-		if (IS_ERR(node)) {
+-			ret = PTR_ERR(node);
+-			goto err_remove_nodes;
+-		}
+-
+-		ret = icc_node_set_name(node, provider, qn->name);
+-		if (ret) {
+-			icc_node_destroy(node->id);
+-			goto err_remove_nodes;
+-		}
+-
+-		node->data = qn;
+-		icc_node_add(node, provider);
+-
+-		for (j = 0; j < qn->num_links; j++)
+-			icc_link_nodes(node, &qn->link_nodes[j]->node);
++	ret = qcom_icc_rpmh_prepare_qos(pdev, qp, desc);
++	if (ret)
++		return ret;
+ 
+-		data->nodes[i] = node;
++	ret = qcom_icc_rpmh_add_nodes(qp);
++	if (ret) {
++		dev_err_probe(dev, ret, "Failed to initialize interconnect nodes\n");
++		goto err_remove_nodes;
+ 	}
+ 
+-	if (desc->config) {
+-		struct resource *res;
+-		void __iomem *base;
+-
+-		/* Try parent's regmap first */
+-		qp->regmap = dev_get_regmap(dev->parent, NULL);
+-		if (!qp->regmap) {
+-			base = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
+-			if (IS_ERR(base))
+-				goto skip_qos_config;
+-
+-			qp->regmap = devm_regmap_init_mmio(dev, base, desc->config);
+-			if (IS_ERR(qp->regmap)) {
+-				dev_info(dev, "Skipping QoS, regmap failed; %ld\n",
+-					 PTR_ERR(qp->regmap));
+-				goto skip_qos_config;
+-			}
+-		}
+-
+-		qp->num_clks = devm_clk_bulk_get_all(qp->dev, &qp->clks);
+-		if (qp->num_clks == -EPROBE_DEFER)
+-			return dev_err_probe(dev, qp->num_clks, "Failed to get QoS clocks\n");
+-
+-		if (qp->num_clks < 0 || (!qp->num_clks && desc->qos_requires_clocks)) {
+-			dev_info(dev, "Skipping QoS, failed to get clk: %d\n", qp->num_clks);
+-			goto skip_qos_config;
+-		}
+-
++	if (qp->regmap) {
+ 		ret = qcom_icc_rpmh_configure_qos(qp);
+ 		if (ret)
+ 			dev_info(dev, "Failed to program QoS: %d\n", ret);
+ 	}
+ 
+-skip_qos_config:
+ 	ret = icc_provider_register(provider);
+ 	if (ret)
+ 		goto err_remove_nodes;
+@@ -421,9 +499,10 @@ int qcom_icc_rpmh_probe(struct platform_device *pdev)
+ 	return 0;
+ 
+ err_deregister_provider:
++	of_platform_depopulate(dev);
+ 	icc_provider_deregister(provider);
+ err_remove_nodes:
+-	icc_nodes_remove(provider);
++	qcom_icc_rpmh_remove_nodes(provider);
+ 
+ 	return ret;
+ }
+@@ -433,8 +512,9 @@ void qcom_icc_rpmh_remove(struct platform_device *pdev)
+ {
+ 	struct qcom_icc_provider *qp = platform_get_drvdata(pdev);
+ 
++	of_platform_depopulate(&pdev->dev);
+ 	icc_provider_deregister(&qp->provider);
+-	icc_nodes_remove(&qp->provider);
++	qcom_icc_rpmh_remove_nodes(&qp->provider);
+ }
+ EXPORT_SYMBOL_GPL(qcom_icc_rpmh_remove);
+ 
+diff --git a/drivers/interconnect/qcom/icc-rpmh.h b/drivers/interconnect/qcom/icc-rpmh.h
+index 09d8791402dc4bd67fd092268eb1458bcd8c6c8f..b8a7131a873b3dbb95478e92c23ab73e5532eb25 100644
+--- a/drivers/interconnect/qcom/icc-rpmh.h
++++ b/drivers/interconnect/qcom/icc-rpmh.h
+@@ -82,6 +82,7 @@ struct qcom_icc_qosbox {
+  * struct qcom_icc_node - Qualcomm specific interconnect nodes
+  * @name: the node name used in debugfs
+  * @link_nodes: links associated with this node
++ * @refs: owner and incoming links holding the dynamic node
+  * @node: icc_node associated with this node
+  * @num_links: the total number of @links
+  * @channels: num of channels at this node
+@@ -95,6 +96,7 @@ struct qcom_icc_qosbox {
+ struct qcom_icc_node {
+ 	const char *name;
+ 	struct icc_node *node;
++	unsigned int refs;
+ 	u16 num_links;
+ 	u16 channels;
+ 	u16 buswidth;
+@@ -118,6 +120,8 @@ struct qcom_icc_node {
+  * @enable_mask: optional mask to send as vote instead of vote_x/vote_y
+  * @dirty: flag used to indicate whether the bcm needs to be committed
+  * @keepalive: flag used to indicate whether a keepalive is required
++ * @wake_on_idle: retain a valid sleep zero and wake mask when idle
++ * @keepalive_y_only: apply a mask keepalive only to the Y vote
+  * @aux_data: auxiliary data used when calculating threshold values and
+  * communicating with RPMh
+  * @list: used to link to other bcms when compiling lists for commit
+@@ -135,6 +139,8 @@ struct qcom_icc_bcm {
+ 	u32 enable_mask;
+ 	bool dirty;
+ 	bool keepalive;
++	bool wake_on_idle;
++	bool keepalive_y_only;
+ 	struct bcm_db aux_data;
+ 	struct list_head list;
+ 	struct list_head ws_list;
+diff --git a/drivers/interconnect/qcom/kaanapali.c b/drivers/interconnect/qcom/kaanapali.c
+index 96e05d20ad7a4d0b4fcf9eb25d1796eef943d40d..c534b61753d5889536be1add8caccda0f4468ce1 100644
+--- a/drivers/interconnect/qcom/kaanapali.c
++++ b/drivers/interconnect/qcom/kaanapali.c
+@@ -8,6 +8,7 @@
+ #include <linux/interconnect.h>
+ #include <linux/interconnect-provider.h>
+ #include <linux/module.h>
++#include <linux/of.h>
+ #include <linux/of_platform.h>
+ #include <dt-bindings/interconnect/qcom,kaanapali-rpmh.h>
+ 
+@@ -1857,6 +1858,15 @@ static struct platform_driver qnoc_driver = {
+ 
+ static int __init qnoc_driver_init(void)
+ {
++	if (of_machine_is_compatible("honor,ylp-w00")) {
++		/* CN0 is a Y mask even when held without traffic. */
++		bcm_cn0.keepalive_y_only = true;
++
++		/* Keep the dcvs_fp requests across AMC updates. */
++		bcm_mc4.wake_on_idle = true;
++		bcm_sh5.wake_on_idle = true;
++	}
++
+ 	return platform_driver_register(&qnoc_driver);
+ }
+ core_initcall(qnoc_driver_init);
+diff --git a/drivers/iommu/arm/arm-smmu/arm-smmu.c b/drivers/iommu/arm/arm-smmu/arm-smmu.c
+index 231f916eb1d78a4c576fb432fdd6ce22786f1475..0bb1b4ba0e02e35e08006880913b60924984847c 100644
+--- a/drivers/iommu/arm/arm-smmu/arm-smmu.c
++++ b/drivers/iommu/arm/arm-smmu/arm-smmu.c
+@@ -72,8 +72,19 @@ static bool using_legacy_binding, using_generic_binding;
+ 
+ static inline int arm_smmu_rpm_get(struct arm_smmu_device *smmu)
+ {
+-	if (pm_runtime_enabled(smmu->dev))
+-		return pm_runtime_resume_and_get(smmu->dev);
++	int ret;
++
++	if (!pm_runtime_enabled(smmu->dev))
++		return READ_ONCE(smmu->suspended) ? -EIO : 0;
++
++	ret = pm_runtime_resume_and_get(smmu->dev);
++	if (ret)
++		return ret;
++	if (unlikely(READ_ONCE(smmu->suspended))) {
++		/* A failed system resume can leave runtime status active. */
++		pm_runtime_put_noidle(smmu->dev);
++		return -EIO;
++	}
+ 
+ 	return 0;
+ }
+@@ -87,6 +98,29 @@ static inline void arm_smmu_rpm_put(struct arm_smmu_device *smmu)
+ 	}
+ }
+ 
++/*
++ * Unmap and teardown cannot leave stale software state for the next
++ * resume. If a PM reference is unavailable, serialize with clock gating
++ * and reset instead. A suspended controller cannot serve a new user
++ * until reset restores the tables and completes a global invalidation.
++ */
++static bool arm_smmu_cleanup_get(struct arm_smmu_device *smmu)
++{
++	if (!arm_smmu_rpm_get(smmu))
++		return true;
++
++	mutex_lock(&smmu->power_mutex);
++	return false;
++}
++
++static void arm_smmu_cleanup_put(struct arm_smmu_device *smmu, bool held)
++{
++	if (held)
++		arm_smmu_rpm_put(smmu);
++	else
++		mutex_unlock(&smmu->power_mutex);
++}
++
+ static void arm_smmu_rpm_use_autosuspend(struct arm_smmu_device *smmu)
+ {
+ 	/*
+@@ -252,6 +286,9 @@ static void arm_smmu_tlb_sync_context(struct arm_smmu_domain *smmu_domain)
+ 	struct arm_smmu_device *smmu = smmu_domain->smmu;
+ 	unsigned long flags;
+ 
++	if (unlikely(READ_ONCE(smmu->suspended)))
++		return;
++
+ 	spin_lock_irqsave(&smmu_domain->cb_lock, flags);
+ 	__arm_smmu_tlb_sync(smmu, ARM_SMMU_CB(smmu, smmu_domain->cfg.cbndx),
+ 			    ARM_SMMU_CB_TLBSYNC, ARM_SMMU_CB_TLBSTATUS);
+@@ -261,6 +298,9 @@ static void arm_smmu_tlb_sync_context(struct arm_smmu_domain *smmu_domain)
+ static void arm_smmu_tlb_inv_context_s1(void *cookie)
+ {
+ 	struct arm_smmu_domain *smmu_domain = cookie;
++
++	if (unlikely(READ_ONCE(smmu_domain->smmu->suspended)))
++		return;
+ 	/*
+ 	 * The TLBI write may be relaxed, so ensure that PTEs cleared by the
+ 	 * current CPU are visible beforehand.
+@@ -276,6 +316,9 @@ static void arm_smmu_tlb_inv_context_s2(void *cookie)
+ 	struct arm_smmu_domain *smmu_domain = cookie;
+ 	struct arm_smmu_device *smmu = smmu_domain->smmu;
+ 
++	if (unlikely(READ_ONCE(smmu_domain->smmu->suspended)))
++		return;
++
+ 	/* See above */
+ 	wmb();
+ 	arm_smmu_gr0_write(smmu, ARM_SMMU_GR0_TLBIVMID, smmu_domain->cfg.vmid);
+@@ -290,6 +333,9 @@ static void arm_smmu_tlb_inv_range_s1(unsigned long iova, size_t size,
+ 	struct arm_smmu_cfg *cfg = &smmu_domain->cfg;
+ 	int idx = cfg->cbndx;
+ 
++	if (unlikely(READ_ONCE(smmu->suspended)))
++		return;
++
+ 	if (smmu->features & ARM_SMMU_FEAT_COHERENT_WALK)
+ 		wmb();
+ 
+@@ -317,6 +363,9 @@ static void arm_smmu_tlb_inv_range_s2(unsigned long iova, size_t size,
+ 	struct arm_smmu_device *smmu = smmu_domain->smmu;
+ 	int idx = smmu_domain->cfg.cbndx;
+ 
++	if (unlikely(READ_ONCE(smmu->suspended)))
++		return;
++
+ 	if (smmu->features & ARM_SMMU_FEAT_COHERENT_WALK)
+ 		wmb();
+ 
+@@ -890,21 +939,21 @@ static void arm_smmu_destroy_domain_context(struct arm_smmu_domain *smmu_domain)
+ {
+ 	struct arm_smmu_device *smmu = smmu_domain->smmu;
+ 	struct arm_smmu_cfg *cfg = &smmu_domain->cfg;
+-	int ret, irq;
++	bool held;
++	int irq;
+ 
+ 	if (!smmu)
+ 		return;
+ 
+-	ret = arm_smmu_rpm_get(smmu);
+-	if (ret < 0)
+-		return;
++	held = arm_smmu_cleanup_get(smmu);
+ 
+ 	/*
+ 	 * Disable the context bank and free the page tables before freeing
+ 	 * it.
+ 	 */
+ 	smmu->cbs[cfg->cbndx].cfg = NULL;
+-	arm_smmu_write_context_bank(smmu, cfg->cbndx);
++	if (!smmu->suspended)
++		arm_smmu_write_context_bank(smmu, cfg->cbndx);
+ 
+ 	if (cfg->irptndx != ARM_SMMU_INVALID_IRPTNDX) {
+ 		irq = smmu->irqs[cfg->irptndx];
+@@ -914,7 +963,7 @@ static void arm_smmu_destroy_domain_context(struct arm_smmu_domain *smmu_domain)
+ 	free_io_pgtable_ops(smmu_domain->pgtbl_ops);
+ 	__arm_smmu_free_bitmap(smmu->context_map, cfg->cbndx);
+ 
+-	arm_smmu_rpm_put(smmu);
++	arm_smmu_cleanup_put(smmu, held);
+ }
+ 
+ static struct iommu_domain *arm_smmu_domain_alloc_paging(struct device *dev)
+@@ -1140,7 +1189,7 @@ static void arm_smmu_master_free_smes(struct arm_smmu_master_cfg *cfg,
+ 
+ 	mutex_lock(&smmu->stream_map_mutex);
+ 	for_each_cfg_sme(cfg, fwspec, i, idx) {
+-		if (arm_smmu_free_sme(smmu, idx))
++		if (arm_smmu_free_sme(smmu, idx) && !smmu->suspended)
+ 			arm_smmu_write_sme(smmu, idx);
+ 		cfg->smendx[i] = INVALID_SMENDX;
+ 	}
+@@ -1401,7 +1450,9 @@ static int arm_smmu_map_pages(struct iommu_domain *domain, unsigned long iova,
+ 	if (!ops)
+ 		return -ENODEV;
+ 
+-	arm_smmu_rpm_get(smmu);
++	ret = arm_smmu_rpm_get(smmu);
++	if (ret)
++		return ret;
+ 	ret = ops->map_pages(ops, iova, paddr, pgsize, pgcount, prot, gfp, mapped);
+ 	arm_smmu_rpm_put(smmu);
+ 
+@@ -1415,13 +1466,14 @@ static size_t arm_smmu_unmap_pages(struct iommu_domain *domain, unsigned long io
+ 	struct io_pgtable_ops *ops = to_smmu_domain(domain)->pgtbl_ops;
+ 	struct arm_smmu_device *smmu = to_smmu_domain(domain)->smmu;
+ 	size_t ret;
++	bool held;
+ 
+ 	if (!ops)
+ 		return 0;
+ 
+-	arm_smmu_rpm_get(smmu);
++	held = arm_smmu_cleanup_get(smmu);
+ 	ret = ops->unmap_pages(ops, iova, pgsize, pgcount, iotlb_gather);
+-	arm_smmu_rpm_put(smmu);
++	arm_smmu_cleanup_put(smmu, held);
+ 
+ 	return ret;
+ }
+@@ -1432,7 +1484,8 @@ static void arm_smmu_flush_iotlb_all(struct iommu_domain *domain)
+ 	struct arm_smmu_device *smmu = smmu_domain->smmu;
+ 
+ 	if (smmu_domain->flush_ops) {
+-		arm_smmu_rpm_get(smmu);
++		if (arm_smmu_rpm_get(smmu))
++			return;
+ 		smmu_domain->flush_ops->tlb_flush_all(smmu_domain);
+ 		arm_smmu_rpm_put(smmu);
+ 	}
+@@ -1447,7 +1500,8 @@ static void arm_smmu_iotlb_sync(struct iommu_domain *domain,
+ 	if (!smmu)
+ 		return;
+ 
+-	arm_smmu_rpm_get(smmu);
++	if (arm_smmu_rpm_get(smmu))
++		return;
+ 	if (smmu->version == ARM_SMMU_V2 ||
+ 	    smmu_domain->stage == ARM_SMMU_DOMAIN_S1)
+ 		arm_smmu_tlb_sync_context(smmu_domain);
+@@ -1630,15 +1684,13 @@ static void arm_smmu_release_device(struct device *dev)
+ {
+ 	struct iommu_fwspec *fwspec = dev_iommu_fwspec_get(dev);
+ 	struct arm_smmu_master_cfg *cfg = dev_iommu_priv_get(dev);
+-	int ret;
++	bool held;
+ 
+-	ret = arm_smmu_rpm_get(cfg->smmu);
+-	if (ret < 0)
+-		return;
++	held = arm_smmu_cleanup_get(cfg->smmu);
+ 
+ 	arm_smmu_master_free_smes(cfg, fwspec);
+ 
+-	arm_smmu_rpm_put(cfg->smmu);
++	arm_smmu_cleanup_put(cfg->smmu, held);
+ 
+ 	kfree(cfg);
+ }
+@@ -1960,6 +2012,7 @@ static int arm_smmu_device_cfg_probe(struct arm_smmu_device *smmu)
+ 		smmu->s2crs[i] = s2cr_init_val;
+ 
+ 	smmu->num_mapping_groups = size;
++	mutex_init(&smmu->power_mutex);
+ 	mutex_init(&smmu->stream_map_mutex);
+ 	spin_lock_init(&smmu->global_sync_lock);
+ 
+@@ -2243,6 +2296,13 @@ static void arm_smmu_rmr_install_bypass_smr(struct arm_smmu_device *smmu)
+ 	iort_put_rmr_sids(dev_fwnode(smmu->dev), &rmr_list);
+ }
+ 
++static void arm_smmu_probe_disable_clks(void *data)
++{
++	struct arm_smmu_device *smmu = data;
++
++	clk_bulk_disable_unprepare(smmu->num_clks, smmu->clks);
++}
++
+ static int arm_smmu_device_probe(struct platform_device *pdev)
+ {
+ 	struct resource *res;
+@@ -2282,6 +2342,8 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
+ 		return PTR_ERR(smmu);
+ 
+ 	num_irqs = platform_irq_count(pdev);
++	if (num_irqs < 0)
++		return num_irqs;
+ 
+ 	smmu->num_context_irqs = num_irqs - global_irqs - pmu_irqs;
+ 	if (smmu->num_context_irqs <= 0)
+@@ -2313,6 +2375,13 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
+ 	if (err)
+ 		return err;
+ 
++	/* Unwind clocks after the managed IRQs have been released. */
++	if (smmu->num_clks) {
++		err = devm_add_action_or_reset(dev, arm_smmu_probe_disable_clks, smmu);
++		if (err)
++			return err;
++	}
++
+ 	err = arm_smmu_device_cfg_probe(smmu);
+ 	if (err)
+ 		return err;
+@@ -2368,6 +2437,10 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
+ 		return dev_err_probe(dev, err, "Failed to register iommu\n");
+ 	}
+ 
++	/* Runtime PM and shutdown own the clocks from here on. */
++	if (smmu->num_clks)
++		devm_remove_action(dev, arm_smmu_probe_disable_clks, smmu);
++
+ 	/*
+ 	 * We want to avoid touching dev->power.lock in fastpaths unless
+ 	 * it's really going to do something useful - pm_runtime_enabled()
+@@ -2393,17 +2466,18 @@ static void arm_smmu_device_shutdown(struct platform_device *pdev)
+ 	if (!bitmap_empty(smmu->context_map, ARM_SMMU_MAX_CBS))
+ 		dev_notice(&pdev->dev, "disabling translation\n");
+ 
+-	arm_smmu_rpm_get(smmu);
+-	/* Turn the thing off */
+-	arm_smmu_gr0_write(smmu, ARM_SMMU_GR0_sCR0, ARM_SMMU_sCR0_CLIENTPD);
+-	arm_smmu_rpm_put(smmu);
++	if (!arm_smmu_rpm_get(smmu)) {
++		arm_smmu_gr0_write(smmu, ARM_SMMU_GR0_sCR0, ARM_SMMU_sCR0_CLIENTPD);
++		arm_smmu_rpm_put(smmu);
++	}
+ 
+ 	if (pm_runtime_enabled(smmu->dev))
+ 		pm_runtime_force_suspend(smmu->dev);
+-	else
++	else if (!smmu->suspended)
+ 		clk_bulk_disable(smmu->num_clks, smmu->clks);
+ 
+-	clk_bulk_unprepare(smmu->num_clks, smmu->clks);
++	if (!smmu->unprepared)
++		clk_bulk_unprepare(smmu->num_clks, smmu->clks);
+ }
+ 
+ static void arm_smmu_device_remove(struct platform_device *pdev)
+@@ -2421,6 +2495,10 @@ static int __maybe_unused arm_smmu_runtime_resume(struct device *dev)
+ 	struct arm_smmu_device *smmu = dev_get_drvdata(dev);
+ 	int ret;
+ 
++	guard(mutex)(&smmu->power_mutex);
++	if (smmu->unprepared)
++		return -EIO;
++
+ 	ret = clk_bulk_enable(smmu->num_clks, smmu->clks);
+ 	if (ret)
+ 		return ret;
+@@ -2429,6 +2507,8 @@ static int __maybe_unused arm_smmu_runtime_resume(struct device *dev)
+ 	if (ret) {
+ 		dev_err(dev, "resume TLB sync failed: %d\n", ret);
+ 		clk_bulk_disable(smmu->num_clks, smmu->clks);
++	} else {
++		WRITE_ONCE(smmu->suspended, false);
+ 	}
+ 	return ret;
+ }
+@@ -2437,7 +2517,11 @@ static int __maybe_unused arm_smmu_runtime_suspend(struct device *dev)
+ {
+ 	struct arm_smmu_device *smmu = dev_get_drvdata(dev);
+ 
+-	clk_bulk_disable(smmu->num_clks, smmu->clks);
++	guard(mutex)(&smmu->power_mutex);
++	if (!smmu->suspended) {
++		WRITE_ONCE(smmu->suspended, true);
++		clk_bulk_disable(smmu->num_clks, smmu->clks);
++	}
+ 
+ 	return 0;
+ }
+@@ -2451,12 +2535,15 @@ static int __maybe_unused arm_smmu_pm_resume(struct device *dev)
+ 	if (ret)
+ 		return ret;
+ 
++	smmu->unprepared = false;
+ 	if (pm_runtime_suspended(dev))
+ 		return 0;
+ 
+ 	ret = arm_smmu_runtime_resume(dev);
+-	if (ret)
++	if (ret) {
+ 		clk_bulk_unprepare(smmu->num_clks, smmu->clks);
++		smmu->unprepared = true;
++	}
+ 
+ 	return ret;
+ }
+@@ -2474,12 +2561,52 @@ static int __maybe_unused arm_smmu_pm_suspend(struct device *dev)
+ 		return ret;
+ 
+ clk_unprepare:
+-	clk_bulk_unprepare(smmu->num_clks, smmu->clks);
++	if (!smmu->unprepared) {
++		clk_bulk_unprepare(smmu->num_clks, smmu->clks);
++		smmu->unprepared = true;
++	}
+ 	return ret;
+ }
+ 
++/*
++ * The Kaanapali APPS SMMU serves PCIe clients that tear down MHI in
++ * suspend_late and allocate DMA rings in resume_early. Use the same
++ * phase so the existing supplier links order both operations, including
++ * rollback of a failed late suspend. Runtime PM is disabled in this
++ * phase, so keep clocked and power-domain managed SMMUs on their
++ * original callbacks.
++ */
++static bool arm_smmu_late_pm(struct device *dev)
++{
++	struct arm_smmu_device *smmu = dev_get_drvdata(dev);
++
++	return !dev->pm_domain && !smmu->num_clks &&
++	       of_device_is_compatible(dev->of_node, "qcom,kaanapali-smmu-500");
++}
++
++static int __maybe_unused arm_smmu_suspend(struct device *dev)
++{
++	return arm_smmu_late_pm(dev) ? 0 : arm_smmu_pm_suspend(dev);
++}
++
++static int __maybe_unused arm_smmu_resume(struct device *dev)
++{
++	return arm_smmu_late_pm(dev) ? 0 : arm_smmu_pm_resume(dev);
++}
++
++static int __maybe_unused arm_smmu_suspend_late(struct device *dev)
++{
++	return arm_smmu_late_pm(dev) ? arm_smmu_pm_suspend(dev) : 0;
++}
++
++static int __maybe_unused arm_smmu_resume_early(struct device *dev)
++{
++	return arm_smmu_late_pm(dev) ? arm_smmu_pm_resume(dev) : 0;
++}
++
+ static const struct dev_pm_ops arm_smmu_pm_ops = {
+-	SET_SYSTEM_SLEEP_PM_OPS(arm_smmu_pm_suspend, arm_smmu_pm_resume)
++	SET_SYSTEM_SLEEP_PM_OPS(arm_smmu_suspend, arm_smmu_resume)
++	SET_LATE_SYSTEM_SLEEP_PM_OPS(arm_smmu_suspend_late, arm_smmu_resume_early)
+ 	SET_RUNTIME_PM_OPS(arm_smmu_runtime_suspend,
+ 			   arm_smmu_runtime_resume, NULL)
+ };
+diff --git a/drivers/iommu/arm/arm-smmu/arm-smmu.h b/drivers/iommu/arm/arm-smmu/arm-smmu.h
+index ed560bd6be51bd94c86d326d6906b27a9d1e53fc..a455deff337a23109383b708029b88bca2d04b83 100644
+--- a/drivers/iommu/arm/arm-smmu/arm-smmu.h
++++ b/drivers/iommu/arm/arm-smmu/arm-smmu.h
+@@ -324,6 +324,9 @@ struct arm_smmu_device {
+ 	u16				smr_mask_mask;
+ 	struct arm_smmu_smr		*smrs;
+ 	struct arm_smmu_s2cr		*s2crs;
++	struct mutex			power_mutex;
++	bool				suspended;
++	bool				unprepared;
+ 	struct mutex			stream_map_mutex;
+ 
+ 	unsigned long			va_size;
+diff --git a/drivers/iommu/dma-iommu.c b/drivers/iommu/dma-iommu.c
+index fbf788ac055b6d1e87482c3de043ef57bb12d9e6..048f232ccb92b5de107759af4a3216a588db9dc5 100644
+--- a/drivers/iommu/dma-iommu.c
++++ b/drivers/iommu/dma-iommu.c
+@@ -511,13 +511,15 @@ static int iommu_dma_ranges_sort(void *priv, const struct list_head *a,
+  * the PFNs in u64 instead, skip a range that starts beyond the PFN space
+  * and clamp its end below the anchor. Such IOVAs cannot be allocated.
+  */
+-static void iova_reserve_range(struct iova_domain *iovad, u64 start, u64 end)
++static int iova_reserve_range(struct iova_domain *iovad, u64 start, u64 end)
+ {
+ 	u64 lo = start >> iova_shift(iovad);
+ 	u64 hi = end >> iova_shift(iovad);
+ 
+-	if (lo < ULONG_MAX)
+-		reserve_iova(iovad, lo, min(hi, ULONG_MAX - 1));
++	if (lo < ULONG_MAX && !reserve_iova(iovad, lo, min(hi, ULONG_MAX - 1)))
++		return -ENOMEM;
++
++	return 0;
+ }
+ 
+ static int iova_reserve_pci_windows(struct pci_dev *dev,
+@@ -526,13 +528,16 @@ static int iova_reserve_pci_windows(struct pci_dev *dev,
+ 	struct pci_host_bridge *bridge = pci_find_host_bridge(dev->bus);
+ 	struct resource_entry *window;
+ 	phys_addr_t start = 0, end;
++	int ret;
+ 
+ 	resource_list_for_each_entry(window, &bridge->windows) {
+ 		if (resource_type(window->res) != IORESOURCE_MEM)
+ 			continue;
+ 
+-		iova_reserve_range(iovad, window->res->start - window->offset,
+-				   window->res->end - window->offset);
++		ret = iova_reserve_range(iovad, window->res->start - window->offset,
++					 window->res->end - window->offset);
++		if (ret)
++			return ret;
+ 	}
+ 
+ 	/* Get reserved DMA windows from host bridge */
+@@ -541,7 +546,9 @@ static int iova_reserve_pci_windows(struct pci_dev *dev,
+ 		end = window->res->start - window->offset;
+ resv_iova:
+ 		if (end > start) {
+-			iova_reserve_range(iovad, start, end);
++			ret = iova_reserve_range(iovad, start, end);
++			if (ret)
++				return ret;
+ 		} else if (end < start) {
+ 			/* DMA ranges should be non-overlapping */
+ 			dev_err(&dev->dev,
+@@ -577,14 +584,19 @@ static int iova_reserve_iommu_regions(struct device *dev,
+ 			return ret;
+ 	}
+ 
+-	iommu_get_resv_regions(dev, &resv_regions);
++	ret = iommu_get_resv_regions(dev, &resv_regions);
++	if (ret)
++		goto out;
++
+ 	list_for_each_entry(region, &resv_regions, list) {
+ 		/* We ARE the software that manages these! */
+ 		if (region->type == IOMMU_RESV_SW_MSI)
+ 			continue;
+ 
+-		iova_reserve_range(iovad, region->start,
+-				   region->start + region->length - 1);
++		ret = iova_reserve_range(iovad, region->start,
++					 region->start + region->length - 1);
++		if (ret)
++			break;
+ 
+ 		if (region->type == IOMMU_RESV_MSI)
+ 			ret = cookie_init_hw_msi_region(cookie, region->start,
+@@ -592,6 +604,7 @@ static int iova_reserve_iommu_regions(struct device *dev,
+ 		if (ret)
+ 			break;
+ 	}
++out:
+ 	iommu_put_resv_regions(dev, &resv_regions);
+ 
+ 	return ret;
+@@ -676,7 +689,7 @@ static bool iommu_domain_supports_fq(struct device *dev,
+  * to ensure it is an invalid IOVA. It is safe to reinitialise a domain, but
+  * any change which could make prior IOVAs invalid will fail.
+  */
+-static int iommu_dma_init_domain(struct iommu_domain *domain, struct device *dev)
++int iommu_dma_init_domain(struct iommu_domain *domain, struct device *dev)
+ {
+ 	struct iommu_dma_cookie *cookie = domain->iova_cookie;
+ 	const struct bus_dma_region *map = dev->dma_range_map;
+@@ -2173,21 +2186,10 @@ EXPORT_SYMBOL_GPL(dma_iova_destroy);
+ 
+ void iommu_setup_dma_ops(struct device *dev, struct iommu_domain *domain)
+ {
+-	bool dma_iommu;
+-
+ 	if (dev_is_pci(dev))
+ 		dev->iommu->pci_32bit_workaround = !iommu_dma_forcedac;
+ 
+-	dma_iommu = iommu_is_dma_domain(domain);
+-	dev_assign_dma_iommu(dev, dma_iommu);
+-	if (dma_iommu && iommu_dma_init_domain(domain, dev))
+-		goto out_err;
+-
+-	return;
+-out_err:
+-	pr_warn("Failed to set up IOMMU for device %s; retaining platform DMA ops\n",
+-		dev_name(dev));
+-	dev_clear_dma_iommu(dev);
++	dev_assign_dma_iommu(dev, iommu_is_dma_domain(domain));
+ }
+ 
+ static size_t cookie_msi_granule(const struct iommu_domain *domain)
+diff --git a/drivers/iommu/dma-iommu.h b/drivers/iommu/dma-iommu.h
+index 040d0025256324c22319b5234f409219f02cfde4..5684eb9d74e9ce18fc1aa222d0c51d7ca953b618 100644
+--- a/drivers/iommu/dma-iommu.h
++++ b/drivers/iommu/dma-iommu.h
+@@ -11,6 +11,7 @@
+ 
+ void iommu_setup_dma_ops(struct device *dev, struct iommu_domain *domain);
+ 
++int iommu_dma_init_domain(struct iommu_domain *domain, struct device *dev);
+ int iommu_get_dma_cookie(struct iommu_domain *domain);
+ void iommu_put_dma_cookie(struct iommu_domain *domain);
+ void iommu_put_msi_cookie(struct iommu_domain *domain);
+@@ -36,6 +37,11 @@ static inline int iommu_dma_init_fq(struct iommu_domain *domain)
+ 	return -EINVAL;
+ }
+ 
++static inline int iommu_dma_init_domain(struct iommu_domain *domain, struct device *dev)
++{
++	return -ENODEV;
++}
++
+ static inline int iommu_get_dma_cookie(struct iommu_domain *domain)
+ {
+ 	return -ENODEV;
+diff --git a/drivers/iommu/iommu.c b/drivers/iommu/iommu.c
+index 18f3efb94043ace9f1f4abc7c6ac8974dc25b0c0..aa1d62c95ed4be659b0d4dcb7e7144a42fad745e 100644
+--- a/drivers/iommu/iommu.c
++++ b/drivers/iommu/iommu.c
+@@ -19,6 +19,7 @@
+ #include <linux/host1x_context_bus.h>
+ #include <linux/iommu.h>
+ #include <linux/iommufd.h>
++#include <linux/of_iommu.h>
+ #include <linux/idr.h>
+ #include <linux/err.h>
+ #include <linux/pci.h>
+@@ -667,8 +668,16 @@ static int __iommu_probe_device(struct device *dev, struct list_head *group_list
+ 	 */
+ 	list_add_tail(&gdev->list, &group->devices);
+ 	WARN_ON(group->default_domain && !group->domain);
+-	if (group->default_domain)
+-		iommu_create_device_direct_mappings(group->default_domain, dev);
++	if (group->default_domain) {
++		ret = iommu_create_device_direct_mappings(group->default_domain, dev);
++		if (ret)
++			goto err_remove_gdev;
++		if (iommu_is_dma_domain(group->default_domain)) {
++			ret = iommu_dma_init_domain(group->default_domain, dev);
++			if (ret)
++				goto err_remove_gdev;
++		}
++	}
+ 	if (group->domain) {
+ 		ret = __iommu_device_set_domain(group, dev, group->domain, NULL,
+ 						0);
+@@ -963,8 +972,9 @@ int iommu_get_group_resv_regions(struct iommu_group *group,
+ 			break;
+ 
+ 		INIT_LIST_HEAD(&dev_resv_regions);
+-		iommu_get_resv_regions(device->dev, &dev_resv_regions);
+-		ret = iommu_insert_device_resv_regions(&dev_resv_regions, head);
++		ret = iommu_get_resv_regions(device->dev, &dev_resv_regions);
++		if (!ret)
++			ret = iommu_insert_device_resv_regions(&dev_resv_regions, head);
+ 		iommu_put_resv_regions(device->dev, &dev_resv_regions);
+ 		if (ret)
+ 			break;
+@@ -979,10 +989,10 @@ static ssize_t iommu_group_show_resv_regions(struct iommu_group *group,
+ {
+ 	struct iommu_resv_region *region, *next;
+ 	struct list_head group_resv_regions;
+-	int offset = 0;
++	int ret, offset = 0;
+ 
+ 	INIT_LIST_HEAD(&group_resv_regions);
+-	iommu_get_group_resv_regions(group, &group_resv_regions);
++	ret = iommu_get_group_resv_regions(group, &group_resv_regions);
+ 
+ 	list_for_each_entry_safe(region, next, &group_resv_regions, list) {
+ 		offset += sysfs_emit_at(buf, offset, "0x%016llx 0x%016llx %s\n",
+@@ -993,7 +1003,7 @@ static ssize_t iommu_group_show_resv_regions(struct iommu_group *group,
+ 		kfree(region);
+ 	}
+ 
+-	return offset;
++	return ret ?: offset;
+ }
+ 
+ static ssize_t iommu_group_show_type(struct iommu_group *group,
+@@ -1210,7 +1220,9 @@ static int iommu_create_device_direct_mappings(struct iommu_domain *domain,
+ 	if (WARN_ON_ONCE(iommu_is_dma_domain(domain) && !pg_size))
+ 		return -EINVAL;
+ 
+-	iommu_get_resv_regions(dev, &mappings);
++	ret = iommu_get_resv_regions(dev, &mappings);
++	if (ret)
++		goto out;
+ 
+ 	/* We need to consider overlapping regions for different devices */
+ 	list_for_each_entry(entry, &mappings, list) {
+@@ -2979,13 +2991,20 @@ EXPORT_SYMBOL_GPL(iommu_set_pgtable_quirks);
+  *
+  * This returns a list of reserved IOVA regions specific to this device.
+  * A domain user should not map IOVA in these ranges.
++ *
++ * Return: 0 on success or a negative error. Release the list in either case.
+  */
+-void iommu_get_resv_regions(struct device *dev, struct list_head *list)
++int iommu_get_resv_regions(struct device *dev, struct list_head *list)
+ {
+ 	const struct iommu_ops *ops = dev_iommu_ops(dev);
+ 
+ 	if (ops->get_resv_regions)
+ 		ops->get_resv_regions(dev, list);
++
++	if (dev->of_node)
++		return of_iommu_derive_resv_regions(dev, list);
++
++	return 0;
+ }
+ EXPORT_SYMBOL_GPL(iommu_get_resv_regions);
+ 
+@@ -3224,6 +3243,18 @@ static int iommu_setup_default_domain(struct iommu_group *group,
+ 		}
+ 	}
+ 
++	/* Check the final geometry and build the allocator before publishing
++	 * DMA ops or dropping the previous domain. Failed cookies are freed
++	 * with the new domain on rollback or device release.
++	 */
++	if (iommu_is_dma_domain(dom)) {
++		for_each_group_device(group, gdev) {
++			ret = iommu_dma_init_domain(dom, gdev->dev);
++			if (ret)
++				goto err_restore_domain;
++		}
++	}
++
+ out_free_old:
+ 	if (old_dom)
+ 		iommu_domain_free(old_dom);
+diff --git a/drivers/iommu/of_iommu.c b/drivers/iommu/of_iommu.c
+index 2ee5490ba3572cd9f2d2b7655cbe93055ac87d03..a07f7f92f0fc9140ff3b6326169e143d71d27b43 100644
+--- a/drivers/iommu/of_iommu.c
++++ b/drivers/iommu/of_iommu.c
+@@ -201,7 +201,7 @@ iommu_resv_region_get_type(struct device *dev,
+  * as a reserved region so the IOMMU allocator won't use it. Entries may
+  * appear in any order in the property.
+  */
+-static void of_iommu_derive_resv_regions(struct device *dev, struct list_head *list)
++int of_iommu_derive_resv_regions(struct device *dev, struct list_head *list)
+ {
+ 	struct of_iommu_range {
+ 		struct list_head node;
+@@ -213,11 +213,12 @@ static void of_iommu_derive_resv_regions(struct device *dev, struct list_head *l
+ 	const __be32 *maps, *end;
+ 	struct list_head *prev;
+ 	phys_addr_t next = 0;
++	int ret = 0;
+ 	LIST_HEAD(ranges);
+ 
+ 	maps = of_get_property(dev->of_node, "iommu-ranges", &size);
+ 	if (!maps)
+-		return;
++		return 0;
+ 
+ 	end = maps + size / sizeof(__be32);
+ 
+@@ -229,6 +230,7 @@ static void of_iommu_derive_resv_regions(struct device *dev, struct list_head *l
+ 		if (!maps) {
+ 			dev_err(dev, "%pOF: failed to parse iommu-ranges\n",
+ 				dev->of_node);
++			ret = -EINVAL;
+ 			goto exit;
+ 		}
+ 
+@@ -240,6 +242,7 @@ static void of_iommu_derive_resv_regions(struct device *dev, struct list_head *l
+ 		if (iova_end < iova) {
+ 			dev_err(dev, "%pOF: iommu-ranges overflows address space\n",
+ 				dev->of_node);
++			ret = -EINVAL;
+ 			goto exit;
+ 		}
+ 
+@@ -251,8 +254,10 @@ static void of_iommu_derive_resv_regions(struct device *dev, struct list_head *l
+ 		}
+ 
+ 		new = kmalloc_obj(*new);
+-		if (!new)
++		if (!new) {
++			ret = -ENOMEM;
+ 			goto exit;
++		}
+ 
+ 		new->start = iova;
+ 		new->end = iova_end;
+@@ -260,7 +265,7 @@ static void of_iommu_derive_resv_regions(struct device *dev, struct list_head *l
+ 	}
+ 
+ 	if (list_empty(&ranges))
+-		return;
++		return 0;
+ 
+ 	if (of_dma_is_coherent(dev->of_node))
+ 		prot |= IOMMU_CACHE;
+@@ -269,8 +274,11 @@ static void of_iommu_derive_resv_regions(struct device *dev, struct list_head *l
+ 		if (pos->start > next) {
+ 			region = iommu_alloc_resv_region(next, pos->start - next, prot,
+ 							 IOMMU_RESV_RESERVED, GFP_KERNEL);
+-			if (region)
+-				list_add_tail(&region->list, list);
++			if (!region) {
++				ret = -ENOMEM;
++				goto exit;
++			}
++			list_add_tail(&region->list, list);
+ 		}
+ 
+ 		if (pos->end >= PHYS_ADDR_MAX - 1)
+@@ -287,12 +295,15 @@ static void of_iommu_derive_resv_regions(struct device *dev, struct list_head *l
+ 					 prot, IOMMU_RESV_RESERVED, GFP_KERNEL);
+ 	if (region)
+ 		list_add_tail(&region->list, list);
++	else
++		ret = -ENOMEM;
+ 
+ exit:
+ 	list_for_each_entry_safe(pos, next_range, &ranges, node) {
+ 		list_del(&pos->node);
+ 		kfree(pos);
+ 	}
++	return ret;
+ }
+ 
+ /**
+@@ -369,7 +380,5 @@ void of_iommu_get_resv_regions(struct device *dev, struct list_head *list)
+ 			}
+ 		}
+ 	}
+-
+-	of_iommu_derive_resv_regions(dev, list);
+ }
+ EXPORT_SYMBOL(of_iommu_get_resv_regions);
+diff --git a/drivers/opp/core.c b/drivers/opp/core.c
+index ef96607864bc48fa274ad99c1a64cb47f638c1f8..e9801f949be1058f5b309ddfd4dd2fc56feec67d 100644
+--- a/drivers/opp/core.c
++++ b/drivers/opp/core.c
+@@ -1142,12 +1142,28 @@ static int _opp_config_regulator_single(struct device *dev,
+ 	if (unlikely(!new_opp->opp_table->enabled)) {
+ 		ret = regulator_enable(reg);
+ 		if (ret < 0)
+-			dev_warn(dev, "Failed to enable regulator: %d", ret);
++			return ret;
++		/* Do not take another reference on a failed clock retry. */
++		new_opp->opp_table->enabled = true;
+ 	}
+ 
+ 	return 0;
+ }
+ 
++/*
++ * A failed transition may leave different suppliers at different levels.
++ * Remember the upper bound on clock rates, separately from the last OPP
++ * completed by all suppliers. A subsequent request must replay every step.
++ */
++static void _opp_set_pending(struct opp_table *table, struct dev_pm_opp *bound)
++{
++	struct dev_pm_opp *old = table->pending_opp;
++
++	table->pending_opp = bound ? dev_pm_opp_get(bound) : NULL;
++	if (old)
++		dev_pm_opp_put(old);
++}
++
+ static int _set_opp_bw(const struct opp_table *opp_table,
+ 		       struct dev_pm_opp *opp, struct device *dev)
+ {
+@@ -1187,8 +1203,11 @@ int dev_pm_opp_set_icc_bw(struct device *dev, struct dev_pm_opp *opp)
+ 	if (IS_ERR(table))
+ 		return PTR_ERR(table);
+ 	if (!IS_ERR_OR_NULL(opp) && opp->opp_table == table &&
+-	    table->paths && opp->bandwidth)
++	    table->paths && opp->bandwidth) {
+ 		ret = _set_opp_bw(table, opp, dev);
++		if (ret && !table->pending_opp)
++			_opp_set_pending(table, table->current_opp);
++	}
+ 	dev_pm_opp_put_opp_table(table);
+ 	return ret;
+ }
+@@ -1283,39 +1302,48 @@ static int _disable_opp_table(struct device *dev, struct opp_table *opp_table)
+ {
+ 	int ret;
+ 
+-	if (!opp_table->enabled)
++	if (!opp_table->enabled && !opp_table->pending_opp)
+ 		return 0;
+ 
+-	/*
+-	 * Some drivers need to support cases where some platforms may
+-	 * have OPP table for the device, while others don't and
+-	 * opp_set_rate() just needs to behave like clk_set_rate().
+-	 */
++	/* Tables without OPPs provide only clk_set_rate(). */
+ 	if (!_get_opp_count(opp_table))
+ 		return 0;
+ 
++	/* The consumer is quiesced and its supplies may be partly withdrawn. */
++	opp_table->reenable = true;
+ 	ret = _set_opp_bw(opp_table, NULL, dev);
+ 	if (ret)
+-		return ret;
++		goto failed;
+ 
+-	if (opp_table->regulators)
+-		regulator_disable(opp_table->regulators[0]);
++	if (opp_table->regulators && opp_table->enabled) {
++		ret = regulator_disable(opp_table->regulators[0]);
++		if (ret)
++			goto failed;
++		opp_table->enabled = false;
++	}
+ 
+ 	ret = _set_opp_level(dev, NULL);
+ 	if (ret)
+-		goto out;
++		goto failed;
+ 
+ 	ret = _set_required_opps(dev, opp_table, NULL, false);
++	if (ret)
++		goto failed;
+ 
+-out:
+ 	opp_table->enabled = false;
++	_opp_set_pending(opp_table, NULL);
++	return 0;
++
++failed:
++	if (!opp_table->pending_opp)
++		_opp_set_pending(opp_table, opp_table->current_opp);
+ 	return ret;
+ }
+ 
+ static int _set_opp(struct device *dev, struct opp_table *opp_table,
+ 		    struct dev_pm_opp *opp, void *clk_data, bool forced)
+ {
+-	struct dev_pm_opp *old_opp;
++	struct dev_pm_opp *old_opp, *bound;
+ 	int scaling_down, ret;
+ 
+ 	if (unlikely(!opp))
+@@ -1326,9 +1354,10 @@ static int _set_opp(struct device *dev, struct opp_table *opp_table,
+ 		_find_current_opp(dev, opp_table);
+ 
+ 	old_opp = opp_table->current_opp;
++	bound = opp_table->pending_opp ?: old_opp;
+ 
+ 	/* Return early if nothing to do */
+-	if (!forced && old_opp == opp && opp_table->enabled) {
++	if (!forced && old_opp == opp && opp_table->enabled && !opp_table->pending_opp) {
+ 		dev_dbg_ratelimited(dev, "%s: OPPs are same, nothing to do\n", __func__);
+ 		return 0;
+ 	}
+@@ -1338,26 +1367,24 @@ static int _set_opp(struct device *dev, struct opp_table *opp_table,
+ 		opp->level, old_opp->bandwidth ? old_opp->bandwidth[0].peak : 0,
+ 		opp->bandwidth ? opp->bandwidth[0].peak : 0);
+ 
+-	scaling_down = _opp_compare_key(opp_table, old_opp, opp);
+-	if (scaling_down == -1)
+-		scaling_down = 0;
++	scaling_down = !opp_table->reenable && _opp_compare_key(opp_table, bound, opp) > 0;
+ 
+ 	/* Scaling up? Configure required OPPs before frequency */
+ 	if (!scaling_down) {
+ 		ret = _set_required_opps(dev, opp_table, opp, true);
+ 		if (ret) {
+ 			dev_err(dev, "Failed to set required opps: %d\n", ret);
+-			return ret;
++			goto failed;
+ 		}
+ 
+ 		ret = _set_opp_level(dev, opp);
+ 		if (ret)
+-			return ret;
++			goto failed;
+ 
+ 		ret = _set_opp_bw(opp_table, opp, dev);
+ 		if (ret) {
+ 			dev_err(dev, "Failed to set bw: %d\n", ret);
+-			return ret;
++			goto failed;
+ 		}
+ 
+ 		if (opp_table->config_regulators) {
+@@ -1367,15 +1394,19 @@ static int _set_opp(struct device *dev, struct opp_table *opp_table,
+ 			if (ret) {
+ 				dev_err(dev, "Failed to set regulator voltages: %d\n",
+ 					ret);
+-				return ret;
++				goto failed;
+ 			}
+ 		}
+ 	}
+ 
++	opp_table->reenable = false;
+ 	if (opp_table->config_clks) {
++		/* A multi-clock operation can fail part way through. */
+ 		ret = opp_table->config_clks(dev, opp_table, opp, clk_data, scaling_down);
++		if (!ret || !scaling_down)
++			bound = opp;
+ 		if (ret)
+-			return ret;
++			goto failed;
+ 	}
+ 
+ 	/* Scaling down? Configure required OPPs after frequency */
+@@ -1387,33 +1418,35 @@ static int _set_opp(struct device *dev, struct opp_table *opp_table,
+ 			if (ret) {
+ 				dev_err(dev, "Failed to set regulator voltages: %d\n",
+ 					ret);
+-				return ret;
++				goto failed;
+ 			}
+ 		}
+ 
+ 		ret = _set_opp_bw(opp_table, opp, dev);
+ 		if (ret) {
+ 			dev_err(dev, "Failed to set bw: %d\n", ret);
+-			return ret;
++			goto failed;
+ 		}
+ 
+ 		ret = _set_opp_level(dev, opp);
+ 		if (ret)
+-			return ret;
++			goto failed;
+ 
+ 		ret = _set_required_opps(dev, opp_table, opp, false);
+ 		if (ret) {
+ 			dev_err(dev, "Failed to set required opps: %d\n", ret);
+-			return ret;
++			goto failed;
+ 		}
+ 	}
+ 
+ 	opp_table->enabled = true;
+-	dev_pm_opp_put(old_opp);
+-
+-	/* Make sure current_opp doesn't get freed */
+ 	opp_table->current_opp = dev_pm_opp_get(opp);
++	dev_pm_opp_put(old_opp);
++	_opp_set_pending(opp_table, NULL);
++	return 0;
+ 
++failed:
++	_opp_set_pending(opp_table, bound);
+ 	return ret;
+ }
+ 
+@@ -1727,6 +1760,7 @@ static void _opp_table_kref_release(struct kref *kref)
+ 	list_del(&opp_table->node);
+ 	mutex_unlock(&opp_table_lock);
+ 
++	_opp_set_pending(opp_table, NULL);
+ 	if (opp_table->current_opp)
+ 		dev_pm_opp_put(opp_table->current_opp);
+ 
+diff --git a/drivers/opp/opp.h b/drivers/opp/opp.h
+index 9eba63e01a9e7650cf2e49515b70ba73f72210fc..163e583f8ec96477138808589763b8a7e21dff62 100644
+--- a/drivers/opp/opp.h
++++ b/drivers/opp/opp.h
+@@ -173,6 +173,7 @@ enum opp_table_access {
+  * @shared_opp: OPP is shared between multiple devices.
+  * @current_rate_single_clk: Currently configured frequency for single clk.
+  * @current_opp: Currently configured OPP for the table.
++ * @pending_opp: Clock ceiling while retrying an incomplete resource change.
+  * @suspend_opp: Pointer to OPP to be used during device suspend.
+  * @required_opp_tables: List of device OPP tables that are required by OPPs in
+  *		this table.
+@@ -192,6 +193,7 @@ enum opp_table_access {
+  * property).
+  * @paths: Interconnect path handles
+  * @path_count: Number of interconnect paths
++ * @reenable: Reestablish supplies before clocks after a disable request.
+  * @enabled: Set to true if the device's resources are enabled/configured.
+  * @is_genpd: Marks if the OPP table belongs to a genpd.
+  * @dentry:	debugfs dentry pointer of the real device directory (not links).
+@@ -222,6 +224,7 @@ struct opp_table {
+ 	enum opp_table_access shared_opp;
+ 	unsigned long current_rate_single_clk;
+ 	struct dev_pm_opp *current_opp;
++	struct dev_pm_opp *pending_opp;
+ 	struct dev_pm_opp *suspend_opp;
+ 
+ 	struct opp_table **required_opp_tables;
+@@ -240,6 +243,7 @@ struct opp_table {
+ 	int regulator_count;
+ 	struct icc_path **paths;
+ 	unsigned int path_count;
++	bool reenable;
+ 	bool enabled;
+ 	bool is_genpd;
+ 
+diff --git a/drivers/pmdomain/arm/scmi_perf_domain.c b/drivers/pmdomain/arm/scmi_perf_domain.c
+index b1d20fecaf3e43fa4eaeb4a6f79ff50445400f21..80fda7130074358fbb0404f9012df2bc6fa8191b 100644
+--- a/drivers/pmdomain/arm/scmi_perf_domain.c
++++ b/drivers/pmdomain/arm/scmi_perf_domain.c
+@@ -83,7 +83,7 @@ static int scmi_perf_domain_probe(struct scmi_device *sdev)
+ 	struct scmi_perf_domain *scmi_pd;
+ 	struct genpd_onecell_data *scmi_pd_data;
+ 	struct generic_pm_domain **domains;
+-	int num_domains, i, ret = 0;
++	int num_domains, i, active = 0, ret = 0;
+ 
+ 	if (!handle)
+ 		return -ENODEV;
+@@ -119,6 +119,8 @@ static int scmi_perf_domain_probe(struct scmi_device *sdev)
+ 
+ 	for (i = 0; i < num_domains; i++, scmi_pd++) {
+ 		scmi_pd->info = perf_ops->info_get(ph, i);
++		if (IS_ERR(scmi_pd->info))
++			continue;
+ 
+ 		scmi_pd->domain_id = i;
+ 		scmi_pd->perf_ops = perf_ops;
+@@ -136,6 +138,7 @@ static int scmi_perf_domain_probe(struct scmi_device *sdev)
+ 			goto err;
+ 
+ 		domains[i] = &scmi_pd->genpd;
++		active++;
+ 	}
+ 
+ 	scmi_pd_data->domains = domains;
+@@ -146,11 +149,12 @@ static int scmi_perf_domain_probe(struct scmi_device *sdev)
+ 		goto err;
+ 
+ 	dev_set_drvdata(dev, scmi_pd_data);
+-	dev_info(dev, "Initialized %d performance domains", num_domains);
++	dev_info(dev, "Initialized %d performance domains\n", active);
+ 	return 0;
+ err:
+ 	for (i--; i >= 0; i--)
+-		pm_genpd_remove(domains[i]);
++		if (domains[i])
++			pm_genpd_remove(domains[i]);
+ 	return ret;
+ }
+ 
+@@ -166,7 +170,8 @@ static void scmi_perf_domain_remove(struct scmi_device *sdev)
+ 	of_genpd_del_provider(dev->of_node);
+ 
+ 	for (i = 0; i < scmi_pd_data->num_domains; i++)
+-		pm_genpd_remove(scmi_pd_data->domains[i]);
++		if (scmi_pd_data->domains[i])
++			pm_genpd_remove(scmi_pd_data->domains[i]);
+ }
+ 
+ static const struct scmi_device_id scmi_id_table[] = {
+diff --git a/drivers/pmdomain/core.c b/drivers/pmdomain/core.c
+index 20130fd8a793ee8a5845a79a5f7e86bdb4f792b9..ac1076333895cea4b777317a7f63b63d3975552d 100644
+--- a/drivers/pmdomain/core.c
++++ b/drivers/pmdomain/core.c
+@@ -22,6 +22,7 @@
+ #include <linux/sched.h>
+ #include <linux/smp.h>
+ #include <linux/suspend.h>
++#include <linux/ylp_sleep.h>
+ #include <linux/export.h>
+ #include <linux/cpu.h>
+ #include <linux/debugfs.h>
+@@ -586,11 +587,13 @@ static int genpd_drop_performance_state(struct device *dev)
+ 	return 0;
+ }
+ 
+-static void genpd_restore_performance_state(struct device *dev,
+-					    unsigned int state)
++static int genpd_restore_performance_state(struct device *dev,
++					   unsigned int state)
+ {
+-	if (state)
+-		genpd_set_performance_state(dev, state);
++	if (!state)
++		return 0;
++
++	return genpd_set_performance_state(dev, state);
+ }
+ 
+ static int genpd_dev_pm_set_performance_state(struct device *dev,
+@@ -848,6 +851,26 @@ bool dev_pm_genpd_is_on(struct device *dev)
+ }
+ EXPORT_SYMBOL_GPL(dev_pm_genpd_is_on);
+ 
++static void genpd_reject_state(struct generic_pm_domain *genpd,
++			       unsigned int state_idx, bool sync)
++{
++	struct genpd_power_state *state = &genpd->states[state_idx];
++
++	genpd_lock(genpd);
++	state->rejected++;
++	state->usage--;
++	if (sync && genpd->gov && genpd->gov->system_power_down_ok)
++		state->usage_s2idle--;
++	genpd_unlock(genpd);
++}
++
++void pm_genpd_reject_s2idle(struct generic_pm_domain *genpd,
++			    unsigned int state_idx)
++{
++	genpd_reject_state(genpd, state_idx, true);
++}
++EXPORT_SYMBOL_GPL(pm_genpd_reject_s2idle);
++
+ /**
+  * pm_genpd_inc_rejected() - Adjust the rejected/usage counts for an idle-state.
+  *
+@@ -866,10 +889,7 @@ EXPORT_SYMBOL_GPL(dev_pm_genpd_is_on);
+ void pm_genpd_inc_rejected(struct generic_pm_domain *genpd,
+ 			   unsigned int state_idx)
+ {
+-	genpd_lock(genpd);
+-	genpd->states[genpd->state_idx].rejected++;
+-	genpd->states[genpd->state_idx].usage--;
+-	genpd_unlock(genpd);
++	genpd_reject_state(genpd, state_idx, false);
+ }
+ EXPORT_SYMBOL_GPL(pm_genpd_inc_rejected);
+ 
+@@ -978,11 +998,13 @@ static int _genpd_power_off(struct generic_pm_domain *genpd, bool timed)
+ 	 * may have reached hardware even if the completion read failed.
+ 	 * Keep parent references, and publish ON only after confirmation.
+ 	 */
+-	if ((genpd->flags & GENPD_FLAG_ROLLBACK_OFF) &&
+-	    pm_suspend_target_state == PM_SUSPEND_TO_IDLE) {
++	if (genpd->restore_error ||
++	    ((genpd->flags & GENPD_FLAG_ROLLBACK_OFF) &&
++	     pm_suspend_target_state == PM_SUSPEND_TO_IDLE)) {
+ 		int rollback = _genpd_power_on(genpd, false);
+ 
+ 		genpd->restore_error = rollback ? ret : 0;
++		ylp_resume_error(rollback);
+ 		pr_err("YLP PD name=%s off=%d rollback=%d\n", genpd->name, ret, rollback);
+ 		return ret;
+ 	}
+@@ -1442,8 +1464,9 @@ static int genpd_runtime_resume(struct device *dev)
+ 		goto out;
+ 
+ 	genpd_lock(genpd);
+-	genpd_restore_performance_state(dev, gpd_data->rpm_pstate);
+-	ret = genpd_power_on(genpd, dev, 0);
++	ret = genpd_restore_performance_state(dev, gpd_data->rpm_pstate);
++	if (!ret)
++		ret = genpd_power_on(genpd, dev, 0);
+ 	genpd_unlock(genpd);
+ 
+ 	if (ret)
+diff --git a/drivers/pmdomain/qcom/rpmhpd.c b/drivers/pmdomain/qcom/rpmhpd.c
+index b0863e9d524c8327a62dc3c0fdec33ff8bbae757..d6ca193ca8dc310bca7170416bc9ced2820c6493 100644
+--- a/drivers/pmdomain/qcom/rpmhpd.c
++++ b/drivers/pmdomain/qcom/rpmhpd.c
+@@ -18,15 +18,21 @@
+ #include <dt-bindings/power/qcom-rpmpd.h>
+ #include <dt-bindings/power/qcom,rpmhpd.h>
+ 
+-#define domain_to_rpmhpd(domain) container_of(domain, struct rpmhpd, pd)
++struct rpmhpd_domain {
++	struct generic_pm_domain pd;
++	struct rpmhpd *res;
++};
++
++#define domain_to_rpmhpd(domain) container_of(domain, struct rpmhpd_domain, pd)->res
+ 
+ #define RPMH_ARC_MAX_LEVELS	32
+ 
+ /**
+  * struct rpmhpd - top level RPMh power domain resource data structure
+  * @dev:		rpmh power domain controller device
+- * @pd:			generic_pm_domain corresponding to the power domain
+- * @parent:		generic_pm_domain corresponding to the parent's power domain
++ * @name:		power domain name
++ * @pd:			registered domain for this probe
++ * @parent:		parent resource, if present
+  * @peer:		A peer power domain in case Active only Voting is
+  *			supported
+  * @active_only:	True if it represents an Active only peer
+@@ -46,8 +52,9 @@
+  */
+ struct rpmhpd {
+ 	struct device	*dev;
+-	struct generic_pm_domain pd;
+-	struct generic_pm_domain *parent;
++	const char	*name;
++	struct generic_pm_domain *pd;
++	struct rpmhpd	*parent;
+ 	struct rpmhpd	*peer;
+ 	const bool	active_only;
+ 	unsigned int	corner;
+@@ -77,13 +84,13 @@ static struct rpmhpd cx_ao;
+ static struct rpmhpd mx;
+ static struct rpmhpd mx_ao;
+ static struct rpmhpd cx = {
+-	.pd = { .name = "cx", },
++	.name = "cx",
+ 	.peer = &cx_ao,
+ 	.res_name = "cx.lvl",
+ };
+ 
+ static struct rpmhpd cx_ao = {
+-	.pd = { .name = "cx_ao", },
++	.name = "cx_ao",
+ 	.active_only = true,
+ 	.peer = &cx,
+ 	.res_name = "cx.lvl",
+@@ -91,64 +98,64 @@ static struct rpmhpd cx_ao = {
+ 
+ static struct rpmhpd cx_ao_w_mx_parent;
+ static struct rpmhpd cx_w_mx_parent = {
+-	.pd = { .name = "cx", },
++	.name = "cx",
+ 	.peer = &cx_ao_w_mx_parent,
+-	.parent = &mx.pd,
++	.parent = &mx,
+ 	.res_name = "cx.lvl",
+ };
+ 
+ static struct rpmhpd cx_ao_w_mx_parent = {
+-	.pd = { .name = "cx_ao", },
++	.name = "cx_ao",
+ 	.active_only = true,
+ 	.peer = &cx_w_mx_parent,
+-	.parent = &mx_ao.pd,
++	.parent = &mx_ao,
+ 	.res_name = "cx.lvl",
+ };
+ 
+ static struct rpmhpd dcx = {
+-	.pd = { .name = "dcx", },
++	.name = "dcx",
+ 	.res_name = "dcx.lvl",
+ };
+ 
+ static struct rpmhpd ebi = {
+-	.pd = { .name = "ebi", },
++	.name = "ebi",
+ 	.res_name = "ebi.lvl",
+ };
+ 
+ static struct rpmhpd gbx = {
+-	.pd = { .name = "gbx", },
++	.name = "gbx",
+ 	.res_name = "gbx.lvl",
+ };
+ 
+ static struct rpmhpd gfx = {
+-	.pd = { .name = "gfx", },
++	.name = "gfx",
+ 	.res_name = "gfx.lvl",
+ };
+ 
+ static struct rpmhpd gfx1 = {
+-	.pd = { .name = "gfx1", },
++	.name = "gfx1",
+ 	.res_name = "gfx1.lvl",
+ };
+ 
+ static struct rpmhpd lcx = {
+-	.pd = { .name = "lcx", },
++	.name = "lcx",
+ 	.res_name = "lcx.lvl",
+ };
+ 
+ static struct rpmhpd lmx = {
+-	.pd = { .name = "lmx", },
++	.name = "lmx",
+ 	.res_name = "lmx.lvl",
+ };
+ 
+ static struct rpmhpd mmcx_ao;
+ static struct rpmhpd mmcx = {
+-	.pd = { .name = "mmcx", },
++	.name = "mmcx",
+ 	.peer = &mmcx_ao,
+ 	.res_name = "mmcx.lvl",
+ };
+ 
+ static struct rpmhpd mmcx_ao = {
+-	.pd = { .name = "mmcx_ao", },
++	.name = "mmcx_ao",
+ 	.active_only = true,
+ 	.peer = &mmcx,
+ 	.res_name = "mmcx.lvl",
+@@ -156,34 +163,34 @@ static struct rpmhpd mmcx_ao = {
+ 
+ static struct rpmhpd mmcx_ao_w_cx_parent;
+ static struct rpmhpd mmcx_w_cx_parent = {
+-	.pd = { .name = "mmcx", },
++	.name = "mmcx",
+ 	.peer = &mmcx_ao_w_cx_parent,
+-	.parent = &cx.pd,
++	.parent = &cx,
+ 	.res_name = "mmcx.lvl",
+ };
+ 
+ static struct rpmhpd mmcx_ao_w_cx_parent = {
+-	.pd = { .name = "mmcx_ao", },
++	.name = "mmcx_ao",
+ 	.active_only = true,
+ 	.peer = &mmcx_w_cx_parent,
+-	.parent = &cx_ao.pd,
++	.parent = &cx_ao,
+ 	.res_name = "mmcx.lvl",
+ };
+ 
+ static struct rpmhpd mss = {
+-	.pd = { .name = "mss", },
++	.name = "mss",
+ 	.res_name = "mss.lvl",
+ };
+ 
+ static struct rpmhpd mx_ao;
+ static struct rpmhpd mx = {
+-	.pd = { .name = "mx", },
++	.name = "mx",
+ 	.peer = &mx_ao,
+ 	.res_name = "mx.lvl",
+ };
+ 
+ static struct rpmhpd mx_ao = {
+-	.pd = { .name = "mx_ao", },
++	.name = "mx_ao",
+ 	.active_only = true,
+ 	.peer = &mx,
+ 	.res_name = "mx.lvl",
+@@ -191,55 +198,55 @@ static struct rpmhpd mx_ao = {
+ 
+ static struct rpmhpd mxc_ao;
+ static struct rpmhpd mxc = {
+-	.pd = { .name = "mxc", },
++	.name = "mxc",
+ 	.peer = &mxc_ao,
+ 	.res_name = "mxc.lvl",
+ };
+ 
+ static struct rpmhpd mxc_ao = {
+-	.pd = { .name = "mxc_ao", },
++	.name = "mxc_ao",
+ 	.active_only = true,
+ 	.peer = &mxc,
+ 	.res_name = "mxc.lvl",
+ };
+ 
+ static struct rpmhpd nmxc = {
+-	.pd = { .name = "nmxc", },
++	.name = "nmxc",
+ 	.res_name = "nmxc.lvl",
+ };
+ 
+ static struct rpmhpd nsp = {
+-	.pd = { .name = "nsp", },
++	.name = "nsp",
+ 	.res_name = "nsp.lvl",
+ };
+ 
+ static struct rpmhpd nsp0 = {
+-	.pd = { .name = "nsp0", },
++	.name = "nsp0",
+ 	.res_name = "nsp0.lvl",
+ };
+ 
+ static struct rpmhpd nsp1 = {
+-	.pd = { .name = "nsp1", },
++	.name = "nsp1",
+ 	.res_name = "nsp1.lvl",
+ };
+ 
+ static struct rpmhpd nsp2 = {
+-	.pd = { .name = "nsp2", },
++	.name = "nsp2",
+ 	.res_name = "nsp2.lvl",
+ };
+ 
+ static struct rpmhpd nsp3 = {
+-	.pd = { .name = "nsp3", },
++	.name = "nsp3",
+ 	.res_name = "nsp3.lvl",
+ };
+ 
+ static struct rpmhpd qphy = {
+-	.pd = { .name = "qphy", },
++	.name = "qphy",
+ 	.res_name = "qphy.lvl",
+ };
+ 
+ static struct rpmhpd gmxc = {
+-	.pd = { .name = "gmxc", },
++	.name = "gmxc",
+ 	.res_name = "gmxc.lvl",
+ };
+ 
+@@ -1046,8 +1053,27 @@ static int rpmhpd_aggregate_corner(struct rpmhpd *pd, unsigned int corner)
+ 
+ 	ret = rpmhpd_send_corner(pd, RPMH_ACTIVE_ONLY_STATE, active_corner,
+ 				 pd->early_mx || pd->needs_sync || active_corner > pd->active_corner);
+-	if (ret)
++	if (ret) {
++		/* A timed-out ACTIVE request can still complete later. */
++		pd->needs_sync = true;
++		if (peer)
++			peer->needs_sync = true;
++		/*
++		 * The RSC publishes WAKE when it claims ACTIVE, before
++		 * completion. Restore the last committed pair in cache
++		 * without issuing another hardware request.
++		 */
++		if (peer && pd->corners_valid) {
++			int wake;
++
++			wake = rpmhpd_send_corner(pd, RPMH_WAKE_ONLY_STATE,
++						  pd->active_corner, true);
++			if (wake)
++				dev_err(pd->dev, "%s WAKE restore failed: %d\n",
++					pd->res_name, wake);
++		}
+ 		return ret;
++	}
+ 
+ 	if (peer) {
+ 		sleep_corner = max(this_sleep_corner, peer_sleep_corner);
+@@ -1203,6 +1229,7 @@ static int rpmhpd_probe(struct platform_device *pdev)
+ 	int i, ret;
+ 	size_t num_pds;
+ 	struct device *dev = &pdev->dev;
++	struct rpmhpd_domain *domains;
+ 	struct genpd_onecell_data *data;
+ 	struct rpmhpd **rpmhpds;
+ 	const struct rpmhpd_desc *desc;
+@@ -1222,54 +1249,91 @@ static int rpmhpd_probe(struct platform_device *pdev)
+ 	if (!data->domains)
+ 		return -ENOMEM;
+ 
++	/* A previously unregistered struct device cannot be added again. */
++	domains = devm_kzalloc_objs(dev, *domains, num_pds);
++	if (!domains)
++		return -ENOMEM;
++
+ 	data->num_domains = num_pds;
+ 
+ 	for (i = 0; i < num_pds; i++) {
+-		if (!rpmhpds[i])
++		struct rpmhpd *res = rpmhpds[i];
++		struct generic_pm_domain *pd = &domains[i].pd;
++
++		if (!res)
+ 			continue;
+ 
+-		rpmhpds[i]->dev = dev;
+-		if (desc == &kaanapali_desc && rpmhpds[i] == &cx &&
++		res->dev = dev;
++		if (desc == &kaanapali_desc && res == &cx &&
+ 		    of_machine_is_compatible("honor,ylp-w00"))
+-			cx.pd.flags |= GENPD_FLAG_CHECK_RESUME;
+-		rpmhpds[i]->early_mx = desc == &kaanapali_desc &&
+-			(rpmhpds[i] == &mx || rpmhpds[i] == &mx_ao) &&
++			pd->flags |= GENPD_FLAG_CHECK_RESUME;
++		res->early_mx = desc == &kaanapali_desc &&
++			(res == &mx || res == &mx_ao) &&
+ 			of_machine_is_compatible("honor,ylp-w00");
+-		rpmhpds[i]->addr = cmd_db_read_addr(rpmhpds[i]->res_name);
+-		if (!rpmhpds[i]->addr) {
++		res->addr = cmd_db_read_addr(res->res_name);
++		if (!res->addr) {
+ 			dev_err(dev, "Could not find RPMh address for resource %s\n",
+-				rpmhpds[i]->res_name);
+-			return -ENODEV;
++				res->res_name);
++			ret = -ENODEV;
++			goto remove_domains;
+ 		}
+ 
+-		ret = cmd_db_read_slave_id(rpmhpds[i]->res_name);
++		ret = cmd_db_read_slave_id(res->res_name);
+ 		if (ret != CMD_DB_HW_ARC) {
+ 			dev_err(dev, "RPMh slave ID mismatch\n");
+-			return -EINVAL;
++			ret = -EINVAL;
++			goto remove_domains;
+ 		}
+ 
+-		ret = rpmhpd_update_level_mapping(rpmhpds[i]);
++		ret = rpmhpd_update_level_mapping(res);
+ 		if (ret)
+-			return ret;
+-
+-		rpmhpds[i]->pd.power_off = rpmhpd_power_off;
+-		rpmhpds[i]->pd.power_on = rpmhpd_power_on;
+-		rpmhpds[i]->pd.set_performance_state = rpmhpd_set_performance_state;
+-		pm_genpd_init(&rpmhpds[i]->pd, NULL, true);
++			goto remove_domains;
++
++		domains[i].res = res;
++		pd->name = res->name;
++		pd->power_off = rpmhpd_power_off;
++		pd->power_on = rpmhpd_power_on;
++		pd->set_performance_state = rpmhpd_set_performance_state;
++		ret = pm_genpd_init(pd, NULL, true);
++		if (ret)
++			goto remove_domains;
+ 
+-		data->domains[i] = &rpmhpds[i]->pd;
++		res->pd = pd;
++		data->domains[i] = pd;
+ 	}
+ 
+-	/* Add subdomains */
+ 	for (i = 0; i < num_pds; i++) {
+-		if (!rpmhpds[i])
++		struct rpmhpd *res = rpmhpds[i];
++
++		if (!res || !res->parent)
+ 			continue;
+-		if (rpmhpds[i]->parent)
+-			pm_genpd_add_subdomain(rpmhpds[i]->parent,
+-					       &rpmhpds[i]->pd);
++
++		ret = pm_genpd_add_subdomain(res->parent->pd, res->pd);
++		if (ret)
++			goto remove_links;
++	}
++
++	ret = of_genpd_add_provider_onecell(dev->of_node, data);
++	if (!ret)
++		return 0;
++
++remove_links:
++	while (i--) {
++		struct rpmhpd *res = rpmhpds[i];
++
++		if (res && res->parent)
++			pm_genpd_remove_subdomain(res->parent->pd, res->pd);
+ 	}
++	i = num_pds;
++remove_domains:
++	while (i--) {
++		if (!data->domains[i])
++			continue;
+ 
+-	return of_genpd_add_provider_onecell(pdev->dev.of_node, data);
++		pm_genpd_remove(data->domains[i]);
++		rpmhpds[i]->pd = NULL;
++	}
++	return ret;
+ }
+ 
+ static void rpmhpd_sync_state(struct device *dev)
+diff --git a/drivers/regulator/core.c b/drivers/regulator/core.c
+index 14422cfe80e2d300def71cfff89673d7a7efa7ec..af5694f0d98ac3dab30ea0e1e35fa4c022410521 100644
+--- a/drivers/regulator/core.c
++++ b/drivers/regulator/core.c
+@@ -3310,6 +3310,36 @@ static int _regulator_disable(struct regulator *regulator)
+ 	return ret;
+ }
+ 
++/**
++ * regulator_disable_checked - disable and report consumer accounting
++ * @regulator: regulator source
++ * @released: optional result, true if this call consumed an enable
++ *
++ * A load change or parent supply error can follow the decrement of the
++ * consumer count. A caller handling a failed shutdown needs to know
++ * whether the original reference is still outstanding. Other consumers
++ * can keep the supply on independently.
++ *
++ * Return: zero or the original negative error from regulator_disable().
++ */
++int regulator_disable_checked(struct regulator *regulator, bool *released)
++{
++	struct regulator_dev *rdev = regulator->rdev;
++	struct ww_acquire_ctx ww_ctx;
++	unsigned int count;
++	int ret;
++
++	regulator_lock_dependent(rdev, &ww_ctx);
++	count = regulator->enable_count;
++	ret = _regulator_disable(regulator);
++	if (released)
++		*released = regulator->enable_count < count;
++	regulator_unlock_dependent(rdev, &ww_ctx);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(regulator_disable_checked);
++
+ /**
+  * regulator_disable - disable regulator output
+  * @regulator: regulator source
+@@ -3326,15 +3356,7 @@ static int _regulator_disable(struct regulator *regulator)
+  */
+ int regulator_disable(struct regulator *regulator)
+ {
+-	struct regulator_dev *rdev = regulator->rdev;
+-	struct ww_acquire_ctx ww_ctx;
+-	int ret;
+-
+-	regulator_lock_dependent(rdev, &ww_ctx);
+-	ret = _regulator_disable(regulator);
+-	regulator_unlock_dependent(rdev, &ww_ctx);
+-
+-	return ret;
++	return regulator_disable_checked(regulator, NULL);
+ }
+ EXPORT_SYMBOL_GPL(regulator_disable);
+ 
+@@ -5398,25 +5420,28 @@ static void regulator_bulk_enable_async(void *data, async_cookie_t cookie)
+ }
+ 
+ /**
+- * regulator_bulk_enable - enable multiple regulator consumers
+- *
++ * regulator_bulk_enable_checked - enable multiple regulators and report rollback
+  * @num_consumers: Number of consumers
+- * @consumers:     Consumer data; clients are stored here.
++ * @consumers: Consumer data
++ * @rollback_error: Optional output for the first disable error, zero otherwise
+  *
+- * This convenience API allows consumers to enable multiple regulator
+- * clients in a single API call.  If any consumers cannot be enabled
+- * then any others that were enabled will be disabled again prior to
+- * return.
++ * Like regulator_bulk_enable(), but let a caller distinguish a failed
++ * enable with balanced references from an incomplete rollback. Always
++ * try to disable every consumer enabled by this call.
+  *
+- * Return: 0 on success or a negative error number on failure.
++ * Return: 0 on success or the original enable error on failure.
+  */
+-int regulator_bulk_enable(int num_consumers,
+-			  struct regulator_bulk_data *consumers)
++int regulator_bulk_enable_checked(int num_consumers,
++				  struct regulator_bulk_data *consumers,
++				  int *rollback_error)
+ {
+ 	ASYNC_DOMAIN_EXCLUSIVE(async_domain);
+-	int i;
++	int i, err;
+ 	int ret = 0;
+ 
++	if (rollback_error)
++		*rollback_error = 0;
++
+ 	for (i = 0; i < num_consumers; i++) {
+ 		async_schedule_domain(regulator_bulk_enable_async,
+ 				      &consumers[i], &async_domain);
+@@ -5436,15 +5461,39 @@ int regulator_bulk_enable(int num_consumers,
+ 
+ err:
+ 	for (i = 0; i < num_consumers; i++) {
+-		if (consumers[i].ret < 0)
++		if (consumers[i].ret < 0) {
+ 			pr_err("Failed to enable %s: %pe\n", consumers[i].supply,
+ 			       ERR_PTR(consumers[i].ret));
+-		else
+-			regulator_disable(consumers[i].consumer);
++			continue;
++		}
++
++		err = regulator_disable(consumers[i].consumer);
++		if (err && rollback_error && !*rollback_error)
++			*rollback_error = err;
+ 	}
+ 
+ 	return ret;
+ }
++EXPORT_SYMBOL_GPL(regulator_bulk_enable_checked);
++
++/**
++ * regulator_bulk_enable - enable multiple regulator consumers
++ *
++ * @num_consumers: Number of consumers
++ * @consumers:     Consumer data; clients are stored here.
++ *
++ * This convenience API allows consumers to enable multiple regulator
++ * clients in a single API call.  If any consumers cannot be enabled
++ * then any others that were enabled will be disabled again prior to
++ * return.
++ *
++ * Return: 0 on success or a negative error number on failure.
++ */
++int regulator_bulk_enable(int num_consumers,
++			  struct regulator_bulk_data *consumers)
++{
++	return regulator_bulk_enable_checked(num_consumers, consumers, NULL);
++}
+ EXPORT_SYMBOL_GPL(regulator_bulk_enable);
+ 
+ /**
+diff --git a/drivers/soc/qcom/icc-bwmon.c b/drivers/soc/qcom/icc-bwmon.c
+index 3bcbb10dbc130e8470e56018f7d054e3e4f353e9..c3c531c0909766783b5a8f165b9791bb5db11bbc 100644
+--- a/drivers/soc/qcom/icc-bwmon.c
++++ b/drivers/soc/qcom/icc-bwmon.c
+@@ -191,6 +191,7 @@ struct icc_bwmon {
+ 	unsigned int min_bw_kbps;
+ 	unsigned int target_kbps;
+ 	unsigned int current_kbps;
++	unsigned int irq_enable;
+ };
+ 
+ /* BWMON v4 */
+@@ -564,12 +565,9 @@ static void bwmon_set_threshold(struct icc_bwmon *bwmon,
+ static void bwmon_start(struct icc_bwmon *bwmon)
+ {
+ 	const struct icc_bwmon_data *data = bwmon->data;
+-	u32 bw_low = 0;
++	u32 bw_low = bwmon->min_bw_kbps;
+ 	int window;
+ 
+-	/* No need to check for errors, as this must have succeeded before. */
+-	dev_pm_opp_put(dev_pm_opp_find_bw_ceil(bwmon->dev, &bw_low, 0));
+-
+ 	bwmon_clear_counters(bwmon, true);
+ 
+ 	window = mult_frac(bwmon->data->sample_ms, HW_TIMER_HZ, MSEC_PER_SEC);
+@@ -599,7 +597,15 @@ static void bwmon_start(struct icc_bwmon *bwmon)
+ 			   BWMON_ZONE_ACTIONS_ZONE3);
+ 
+ 	bwmon_clear_irq(bwmon);
+-	bwmon_enable(bwmon, BWMON_IRQ_ENABLE_MASK);
++	bwmon->irq_enable = BWMON_IRQ_ENABLE_MASK;
++	bwmon_enable(bwmon, bwmon->irq_enable);
++}
++
++static void bwmon_rearm(struct icc_bwmon *bwmon)
++{
++	bwmon_clear_counters(bwmon, false);
++	bwmon_clear_irq(bwmon);
++	bwmon_enable(bwmon, bwmon->irq_enable);
+ }
+ 
+ static irqreturn_t bwmon_intr(int irq, void *dev_id)
+@@ -633,8 +639,10 @@ static irqreturn_t bwmon_intr(int irq, void *dev_id)
+ 	 * window.  Downstream kernel for BWMONv4 (called BWMON type 2 in
+ 	 * downstream) always increments the max bytes count by one.
+ 	 */
+-	if (regmap_field_read(bwmon->regs[F_ZONE0_MAX + zone], &max))
+-		return IRQ_NONE;
++	if (regmap_field_read(bwmon->regs[F_ZONE0_MAX + zone], &max)) {
++		bwmon_rearm(bwmon);
++		return IRQ_HANDLED;
++	}
+ 
+ 	max += 1;
+ 	max *= bwmon->data->count_unit_kb;
+@@ -646,58 +654,50 @@ static irqreturn_t bwmon_intr(int irq, void *dev_id)
+ static irqreturn_t bwmon_intr_thread(int irq, void *dev_id)
+ {
+ 	struct icc_bwmon *bwmon = dev_id;
+-	unsigned int irq_enable = 0;
+-	struct dev_pm_opp *opp, *target_opp;
+-	unsigned int bw_kbps, up_kbps, down_kbps, meas_kbps;
+-
+-	bw_kbps = bwmon->target_kbps;
+-	meas_kbps = bwmon->target_kbps;
+-
+-	target_opp = dev_pm_opp_find_bw_ceil(bwmon->dev, &bw_kbps, 0);
+-	if (IS_ERR(target_opp) && PTR_ERR(target_opp) == -ERANGE)
+-		target_opp = dev_pm_opp_find_bw_floor(bwmon->dev, &bw_kbps, 0);
+-
+-	if (IS_ERR(target_opp))
+-		return IRQ_HANDLED;
+-
+-	bwmon->target_kbps = bw_kbps;
++	struct dev_pm_opp *target __free(put_opp) = NULL;
++	struct dev_pm_opp *lower __free(put_opp) = NULL;
++	unsigned int bw = bwmon->target_kbps;
++	unsigned int down, up, irq_enable;
++	int ret;
+ 
+-	bw_kbps--;
+-	opp = dev_pm_opp_find_bw_floor(bwmon->dev, &bw_kbps, 0);
+-	if (IS_ERR(opp) && PTR_ERR(opp) == -ERANGE)
+-		down_kbps = bwmon->target_kbps;
+-	else
+-		down_kbps = bw_kbps;
++	target = dev_pm_opp_find_bw_ceil(bwmon->dev, &bw, 0);
++	if (IS_ERR(target) && PTR_ERR(target) == -ERANGE)
++		target = dev_pm_opp_find_bw_floor(bwmon->dev, &bw, 0);
++	if (IS_ERR(target))
++		goto rearm;
++
++	down = bw;
++	if (bw > bwmon->min_bw_kbps) {
++		down--;
++		lower = dev_pm_opp_find_bw_floor(bwmon->dev, &down, 0);
++		if (IS_ERR(lower))
++			goto rearm;
++	}
+ 
+-	up_kbps = bwmon->target_kbps + 1;
++	/* The OPP core skips an unchanged vote unless it needs repair. */
++	ret = dev_pm_opp_set_opp(bwmon->dev, target);
++	if (ret) {
++		dev_err_ratelimited(bwmon->dev, "Failed to change bandwidth %u -> %u: %d\n",
++				    bwmon->current_kbps, bw, ret);
++		goto rearm;
++	}
+ 
+-	if (bwmon->target_kbps >= bwmon->max_bw_kbps)
++	bwmon->current_kbps = bw;
++	up = bw + 1;
++	if (bw >= bwmon->max_bw_kbps)
+ 		irq_enable = BIT(1);
+-	else if (bwmon->target_kbps <= bwmon->min_bw_kbps)
++	else if (bw <= bwmon->min_bw_kbps)
+ 		irq_enable = BIT(3);
+ 	else
+ 		irq_enable = BWMON_IRQ_ENABLE_MASK;
+ 
+-	bwmon_set_threshold(bwmon, bwmon->regs[F_THRESHOLD_HIGH],
+-			    up_kbps);
+-	bwmon_set_threshold(bwmon, bwmon->regs[F_THRESHOLD_MED],
+-			    down_kbps);
+-	bwmon_clear_counters(bwmon, false);
+-	bwmon_clear_irq(bwmon);
+-	bwmon_enable(bwmon, irq_enable);
+-
+-	trace_qcom_bwmon_update(dev_name(bwmon->dev), meas_kbps, up_kbps, down_kbps);
+-	if (bwmon->target_kbps == bwmon->current_kbps)
+-		goto out;
+-
+-	dev_pm_opp_set_opp(bwmon->dev, target_opp);
+-	bwmon->current_kbps = bwmon->target_kbps;
+-
+-out:
+-	dev_pm_opp_put(target_opp);
+-	if (!IS_ERR(opp))
+-		dev_pm_opp_put(opp);
++	bwmon_set_threshold(bwmon, bwmon->regs[F_THRESHOLD_HIGH], up);
++	bwmon_set_threshold(bwmon, bwmon->regs[F_THRESHOLD_MED], down);
++	bwmon->irq_enable = irq_enable;
++	trace_qcom_bwmon_update(dev_name(bwmon->dev), bwmon->target_kbps, up, down);
+ 
++rearm:
++	bwmon_rearm(bwmon);
+ 	return IRQ_HANDLED;
+ }
+ 
+@@ -795,6 +795,7 @@ static int bwmon_probe(struct platform_device *pdev)
+ 	bwmon->dev = dev;
+ 
+ 	bwmon_disable(bwmon);
++	bwmon_clear_irq(bwmon);
+ 
+ 	/*
+ 	 * SoCs with multiple cpu-bwmon instances can end up using a shared interrupt
+@@ -804,7 +805,10 @@ static int bwmon_probe(struct platform_device *pdev)
+ 	ret = request_threaded_irq(bwmon->irq, bwmon_intr, bwmon_intr_thread,
+ 				   IRQF_ONESHOT | IRQF_SHARED, dev_name(dev), bwmon);
+ 	if (ret) {
+-		dev_pm_opp_set_opp(dev, NULL);
++		int err = dev_pm_opp_set_opp(dev, NULL);
++
++		if (err)
++			dev_warn(dev, "Failed to undo initial bandwidth: %d\n", err);
+ 		return dev_err_probe(dev, ret, "failed to request IRQ\n");
+ 	}
+ 
+@@ -817,10 +821,17 @@ static int bwmon_probe(struct platform_device *pdev)
+ static void bwmon_remove(struct platform_device *pdev)
+ {
+ 	struct icc_bwmon *bwmon = platform_get_drvdata(pdev);
++	int ret;
+ 
++	/* Drain the thread before it can rearm an already stopped monitor. */
++	disable_irq(bwmon->irq);
+ 	bwmon_disable(bwmon);
++	bwmon_clear_irq(bwmon);
++	enable_irq(bwmon->irq);
+ 	free_irq(bwmon->irq, bwmon);
+-	dev_pm_opp_set_opp(&pdev->dev, NULL);
++	ret = dev_pm_opp_set_opp(&pdev->dev, NULL);
++	if (ret)
++		dev_warn(&pdev->dev, "Failed to release bandwidth: %d\n", ret);
+ }
+ 
+ static int bwmon_suspend(struct device *dev)
+@@ -850,19 +861,18 @@ static int bwmon_resume(struct device *dev)
+ 
+ 	opp = dev_pm_opp_find_bw_ceil(dev, &bw, 0);
+ 	if (IS_ERR(opp)) {
+-		enable_irq(bwmon->irq);
+-		return PTR_ERR(opp);
+-	}
+-	ret = dev_pm_opp_set_opp(dev, opp);
+-	dev_pm_opp_put(opp);
+-	if (ret) {
+-		enable_irq(bwmon->irq);
+-		return ret;
++		ret = PTR_ERR(opp);
++	} else {
++		ret = dev_pm_opp_set_opp(dev, opp);
++		dev_pm_opp_put(opp);
++		if (!ret)
++			bwmon->current_kbps = bw;
+ 	}
+-	bwmon->current_kbps = bw;
++
++	/* A fresh sample can retry the vote. Always balance the shared IRQ. */
+ 	bwmon_start(bwmon);
+ 	enable_irq(bwmon->irq);
+-	return 0;
++	return ret;
+ }
+ 
+ static DEFINE_SIMPLE_DEV_PM_OPS(bwmon_pm_ops, bwmon_suspend, bwmon_resume);
+diff --git a/drivers/soc/qcom/llcc-qcom.c b/drivers/soc/qcom/llcc-qcom.c
+index 7b1826fa19c31a6fe66bf4e950743d4f7a21bf8e..fa06799042912fe3a1d48d39e50bc87e5580cef6 100644
+--- a/drivers/soc/qcom/llcc-qcom.c
++++ b/drivers/soc/qcom/llcc-qcom.c
+@@ -5009,16 +5009,10 @@ static const struct qcom_sct_config x1e80100_cfgs = {
+ 	.num_config	= ARRAY_SIZE(x1e80100_cfg),
+ };
+ 
++static DEFINE_MUTEX(llcc_probe_lock);
+ static struct llcc_drv_data *drv_data = (void *) -EPROBE_DEFER;
+ 
+-/**
+- * llcc_slice_getd - get LLCC slice descriptor
+- * @uid: usecase_id for the client
+- *
+- * A pointer to LLCC slice descriptor will be returned on success
+- * and error pointer is returned on failure
+- */
+-struct llcc_slice_desc *llcc_slice_getd(u32 uid)
++static struct llcc_slice_desc *__llcc_slice_getd(u32 uid)
+ {
+ 	if (IS_ERR(drv_data))
+ 		return ERR_CAST(drv_data);
+@@ -5035,6 +5029,19 @@ struct llcc_slice_desc *llcc_slice_getd(u32 uid)
+ 
+ 	return ERR_PTR(-EINVAL);
+ }
++
++/**
++ * llcc_slice_getd - get LLCC slice descriptor
++ * @uid: usecase_id for the client
++ *
++ * A pointer to LLCC slice descriptor will be returned on success
++ * and error pointer is returned on failure
++ */
++struct llcc_slice_desc *llcc_slice_getd(u32 uid)
++{
++	guard(mutex)(&llcc_probe_lock);
++	return __llcc_slice_getd(uid);
++}
+ EXPORT_SYMBOL_GPL(llcc_slice_getd);
+ 
+ /**
+@@ -5157,19 +5164,23 @@ int llcc_slice_deactivate(struct llcc_slice_desc *desc)
+ 
+ 	guard(mutex)(&drv_data->lock);
+ 	/* refcount > 1, drop one ref and we’re done. */
++	if (!refcount_read(&desc->refcount))
++		return -EINVAL;
++
+ 	if (refcount_dec_not_one(&desc->refcount))
+ 		return 0;
+ 
+ 	act_ctrl_val = ACT_CTRL_OPCODE_DEACTIVATE << ACT_CTRL_OPCODE_SHIFT;
+ 	ret = llcc_update_act_ctrl(desc->slice_id, act_ctrl_val,
+ 				  ACTIVATE);
+-	if (ret)
+-		return ret;
+ 
+-	/* Finalize: atomically transition 1 -> 0 */
++	/*
++	 * The last user has stopped using the slice even if the hardware
++	 * state is uncertain. Require a real activation on the next get.
++	 */
+ 	WARN_ON_ONCE(!refcount_dec_if_one(&desc->refcount));
+ 
+-	return 0;
++	return ret;
+ }
+ EXPORT_SYMBOL_GPL(llcc_slice_deactivate);
+ 
+@@ -5359,7 +5370,7 @@ static int _qcom_llcc_cfg_program(const struct llcc_slice_config *config,
+ 	}
+ 
+ 	if (config->activate_on_init) {
+-		desc = llcc_slice_getd(config->usecase_id);
++		desc = __llcc_slice_getd(config->usecase_id);
+ 		if (IS_ERR(desc))
+ 			return PTR_ERR(desc);
+ 
+@@ -5492,7 +5503,7 @@ static int _qcom_llcc_cfg_program_v6(const struct llcc_slice_config *config,
+ 		return ret;
+ 
+ 	if (config->activate_on_init) {
+-		desc = llcc_slice_getd(config->usecase_id);
++		desc = __llcc_slice_getd(config->usecase_id);
+ 		if (PTR_ERR_OR_ZERO(desc))
+ 			return -EINVAL;
+ 
+@@ -5648,9 +5659,14 @@ static int qcom_llcc_get_fw_config(struct platform_device *pdev)
+ 	return 0;
+ }
+ 
++static void qcom_llcc_unregister_edac(void *data)
++{
++	platform_device_unregister(data);
++}
++
+ static void qcom_llcc_remove(struct platform_device *pdev)
+ {
+-	/* Set the global pointer to a error code to avoid referencing it */
++	guard(mutex)(&llcc_probe_lock);
+ 	drv_data = ERR_PTR(-ENODEV);
+ }
+ 
+@@ -5684,6 +5700,7 @@ static int qcom_llcc_probe(struct platform_device *pdev)
+ 	u32 version;
+ 	struct regmap *regmap;
+ 
++	guard(mutex)(&llcc_probe_lock);
+ 	if (!IS_ERR(drv_data))
+ 		return -EBUSY;
+ 
+@@ -5693,6 +5710,12 @@ static int qcom_llcc_probe(struct platform_device *pdev)
+ 		goto err;
+ 	}
+ 
++	drv_data->ecc_irq = platform_get_irq_optional(pdev, 0);
++	if (drv_data->ecc_irq < 0 && drv_data->ecc_irq != -ENXIO) {
++		ret = dev_err_probe(dev, drv_data->ecc_irq, "failed to get IRQ resource\n");
++		goto err;
++	}
++
+ 	/* Initialize the first LLCC bank regmap */
+ 	regmap = qcom_llcc_init_mmio(pdev, 0, "llcc0_base");
+ 	if (IS_ERR(regmap)) {
+@@ -5812,11 +5835,6 @@ static int qcom_llcc_probe(struct platform_device *pdev)
+ 			goto err;
+ 	}
+ 
+-	drv_data->ecc_irq = platform_get_irq_optional(pdev, 0);
+-	if (drv_data->ecc_irq < 0 && drv_data->ecc_irq != -ENXIO)
+-		return dev_err_probe(&pdev->dev, drv_data->ecc_irq,
+-				     "failed to get IRQ resource\n");
+-
+ 	drv_data->edac_reg_offset = cfg->edac_reg_offset;
+ 	drv_data->ecc_irq_configured = cfg->irq_configured;
+ 	drv_data->dev = dev;
+@@ -5831,7 +5849,8 @@ static int qcom_llcc_probe(struct platform_device *pdev)
+ 		llcc_edac = platform_device_register_data(&pdev->dev,
+ 						"qcom_llcc_edac", -1, drv_data,
+ 						sizeof(*drv_data));
+-		if (IS_ERR(llcc_edac))
++		if (IS_ERR(llcc_edac) ||
++		    devm_add_action_or_reset(dev, qcom_llcc_unregister_edac, llcc_edac))
+ 			dev_err(dev, "Failed to register LLCC EDAC driver\n");
+ 	}
+ 
+@@ -5839,7 +5858,7 @@ static int qcom_llcc_probe(struct platform_device *pdev)
+ 
+ 	return 0;
+ err:
+-	drv_data = ERR_PTR(-ENODEV);
++	drv_data = ERR_PTR(ret == -EPROBE_DEFER ? ret : -ENODEV);
+ 	return ret;
+ }
+ 
+diff --git a/drivers/soc/qcom/qcom_aoss.c b/drivers/soc/qcom/qcom_aoss.c
+index 2d248c7bee0d24864f8087803fb72240d3e10639..6c326406b85a83dcadcaf7cd9a687d885e6e90da 100644
+--- a/drivers/soc/qcom/qcom_aoss.c
++++ b/drivers/soc/qcom/qcom_aoss.c
+@@ -257,8 +257,8 @@ int __printf(2, 3) qmp_send(struct qmp *qmp, const char *fmt, ...)
+ 	readl(qmp->msgram + qmp->offset);
+ 	qmp_kick(qmp);
+ 
+-	time_left = wait_event_interruptible_timeout(qmp->event,
+-						     qmp_message_empty(qmp), HZ);
++	/* The message is already posted. A signal is not a peer ACK. */
++	time_left = wait_event_timeout(qmp->event, qmp_message_empty(qmp), HZ);
+ 	if (!time_left) {
+ 		dev_err(qmp->dev, "ucore did not ack channel\n");
+ 		ret = -ETIMEDOUT;
+@@ -599,6 +599,11 @@ static int qmp_probe(struct platform_device *pdev)
+ 	}
+ 
+ 	irq = platform_get_irq(pdev, 0);
++	if (irq < 0) {
++		ret = irq;
++		goto err_free_mbox;
++	}
++
+ 	ret = devm_request_irq(&pdev->dev, irq, qmp_intr, 0,
+ 			       "aoss-qmp", qmp);
+ 	if (ret < 0)
+diff --git a/drivers/soc/qcom/rpmh-internal.h b/drivers/soc/qcom/rpmh-internal.h
+index 39441a25af9ba91e92210d8bd031510ac2dcf377..8e67391bd2aeda4b47138852eafbaf18d0b4356d 100644
+--- a/drivers/soc/qcom/rpmh-internal.h
++++ b/drivers/soc/qcom/rpmh-internal.h
+@@ -11,6 +11,7 @@
+ #include <linux/wait.h>
+ #include <soc/qcom/tcs.h>
+ 
++#define RPMH_TIMEOUT			msecs_to_jiffies(10000)
+ #define TCS_TYPE_NR			4
+ #define MAX_CMDS_PER_TCS		16
+ #define MAX_TCS_PER_TYPE		3
+@@ -34,8 +35,8 @@ struct rsc_drv;
+  *             an ACTIVE_ONLY transfer).
+  *             Start: grab drv->lock, set req, set tcs_in_use, drop drv->lock,
+  *                    trigger
+- *             End: get irq, access req,
+- *                  grab drv->lock, clear tcs_in_use, drop drv->lock
++ *             End: finish or detach the caller under drv->lock. Only
++ *                  hardware completion may release the active claim.
+  * @slots:     Indicates which of @cmd_addr are occupied; only used for
+  *             SLEEP / WAKE TCSs.  Things are tightly packed in the
+  *             case that (ncpt < MAX_CMDS_PER_TCS).  That is if ncpt = 2 and
+@@ -59,6 +60,7 @@ struct tcs_group {
+  * @cmd: the payload that will be part of the @msg
+  * @completion: triggered when request is done
+  * @dev: the device making the request
++ * @status: completion status after controller cleanup
+  * @needs_free: check to free dynamically allocated request object
+  */
+ struct rpmh_request {
+@@ -66,6 +68,7 @@ struct rpmh_request {
+ 	struct tcs_cmd cmd[MAX_RPMH_PAYLOAD];
+ 	struct completion *completion;
+ 	const struct device *dev;
++	int status;
+ 	bool needs_free;
+ };
+ 
+@@ -75,12 +78,14 @@ struct rpmh_request {
+  * @cache: the list of cached requests
+  * @cache_lock: synchronize access to the cache data
+  * @dirty: was the cache updated since flush
++ * @batch_pending: The batch owner has not finished replacing both sets
+  * @batch_cache: Cache sleep and wake requests sent as batch
+  */
+ struct rpmh_ctrlr {
+ 	struct list_head cache;
+ 	spinlock_t cache_lock;
+ 	bool dirty;
++	bool batch_pending;
+ 	struct list_head batch_cache;
+ };
+ 
+@@ -95,6 +100,12 @@ struct rsc_ver {
+ 	u32 minor;
+ };
+ 
++/* Resource addresses reserved by one active transfer. */
++struct rpmh_rsc_claim {
++	u32 num_cmds;
++	u32 addr[MAX_RPMH_PAYLOAD];
++};
++
+ /**
+  * struct rsc_drv - the Direct Resource Voter (DRV) of the
+  * Resource State Coordinator controller (RSC)
+@@ -110,6 +121,8 @@ struct rsc_ver {
+  *                      Used when solver mode and "power-domains" is not present.
+  * @genpd_nb:           PM Domain notifier for cluster genpd notifications.
+  * @tcs:                TCS groups.
++ * @claims:             Active requests indexed relative to the active group
++ *                      (or the borrowed wake group). Protected by @lock.
+  * @tcs_in_use:         S/W state of the TCS; only set for ACTIVE_ONLY
+  *                      transfers, but might show a sleep/wake TCS in use if
+  *                      it was borrowed for an active_only transfer.  You
+@@ -135,6 +148,7 @@ struct rsc_drv {
+ 	struct notifier_block genpd_nb;
+ 	atomic_t cpus_in_pm;
+ 	struct tcs_group tcs[TCS_TYPE_NR];
++	struct rpmh_rsc_claim claims[MAX_TCS_PER_TYPE];
+ 	DECLARE_BITMAP(tcs_in_use, MAX_TCS_NR);
+ 	spinlock_t lock;
+ 	wait_queue_head_t tcs_wait;
+@@ -144,13 +158,15 @@ struct rsc_drv {
+ 	u32 *regs;
+ };
+ 
+-int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg);
++int rpmh_cache_request(struct rpmh_ctrlr *ctrlr, const struct tcs_request *msg);
++int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg, bool cache);
+ int rpmh_rsc_write_ctrl_data(struct rsc_drv *drv,
+ 			     const struct tcs_request *msg);
+-void rpmh_rsc_invalidate(struct rsc_drv *drv);
++int rpmh_rsc_invalidate(struct rsc_drv *drv);
+ void rpmh_rsc_write_next_wakeup(struct rsc_drv *drv);
+ 
+-void rpmh_tx_done(const struct tcs_request *msg);
++void rpmh_rsc_detach(struct rsc_drv *drv, const struct tcs_request *msg);
++void rpmh_tx_done(const struct tcs_request *msg, int status);
+ int rpmh_flush(struct rpmh_ctrlr *ctrlr);
+ 
+ #endif /* __RPM_INTERNAL_H__ */
+diff --git a/drivers/soc/qcom/rpmh-rsc.c b/drivers/soc/qcom/rpmh-rsc.c
+index f7d9a3e0e16b766afa78bf38bc0be4f6400e3deb..76f831ee6efecf35db9f3a54dcd015e05783b85c 100644
+--- a/drivers/soc/qcom/rpmh-rsc.c
++++ b/drivers/soc/qcom/rpmh-rsc.c
+@@ -206,12 +206,6 @@ tcs_cmd_addr(const struct rsc_drv *drv, int reg, int tcs_id, int cmd_id)
+ 	return tcs_reg_addr(drv, reg, tcs_id) + drv->regs[RSC_DRV_CMD_OFFSET] * cmd_id;
+ }
+ 
+-static u32 read_tcs_cmd(const struct rsc_drv *drv, int reg, int tcs_id,
+-			int cmd_id)
+-{
+-	return readl_relaxed(tcs_cmd_addr(drv, reg, tcs_id, cmd_id));
+-}
+-
+ static u32 read_tcs_reg(const struct rsc_drv *drv, int reg, int tcs_id)
+ {
+ 	return readl_relaxed(tcs_reg_addr(drv, reg, tcs_id));
+@@ -229,7 +223,7 @@ static void write_tcs_reg(const struct rsc_drv *drv, int reg, int tcs_id,
+ 	writel_relaxed(data, tcs_reg_addr(drv, reg, tcs_id));
+ }
+ 
+-static void write_tcs_reg_sync(const struct rsc_drv *drv, int reg, int tcs_id,
++static int write_tcs_reg_sync(const struct rsc_drv *drv, int reg, int tcs_id,
+ 			       u32 data)
+ {
+ 	int i;
+@@ -242,11 +236,12 @@ static void write_tcs_reg_sync(const struct rsc_drv *drv, int reg, int tcs_id,
+ 	 */
+ 	for (i = 0; i < USEC_PER_SEC; i++) {
+ 		if (readl(tcs_reg_addr(drv, reg, tcs_id)) == data)
+-			return;
++			return 0;
+ 		udelay(1);
+ 	}
+ 	pr_err("%s: error writing %#x to %d:%#x\n", drv->name,
+ 	       data, tcs_id, reg);
++	return -ETIMEDOUT;
+ }
+ 
+ /**
+@@ -260,20 +255,27 @@ static void write_tcs_reg_sync(const struct rsc_drv *drv, int reg, int tcs_id,
+  * The caller must ensure that no other RPMH actions are happening when this
+  * function is called, since otherwise the device may immediately become
+  * used again even before this function exits.
++ *
++ * Return: 0 on success or -ETIMEDOUT if a command enable failed to clear.
+  */
+-static void tcs_invalidate(struct rsc_drv *drv, int type)
++static int tcs_invalidate(struct rsc_drv *drv, int type)
+ {
+-	int m;
+ 	struct tcs_group *tcs = &drv->tcs[type];
++	int m, ret;
+ 
+ 	/* Caller ensures nobody else is running so no lock */
+ 	if (bitmap_empty(tcs->slots, MAX_TCS_SLOTS))
+-		return;
++		return 0;
+ 
+-	for (m = tcs->offset; m < tcs->offset + tcs->num_tcs; m++)
+-		write_tcs_reg_sync(drv, drv->regs[RSC_DRV_CMD_ENABLE], m, 0);
++	/* Keep the group reserved until all old enables are cleared. */
++	for (m = tcs->offset; m < tcs->offset + tcs->num_tcs; m++) {
++		ret = write_tcs_reg_sync(drv, drv->regs[RSC_DRV_CMD_ENABLE], m, 0);
++		if (ret)
++			return ret;
++	}
+ 
+ 	bitmap_zero(tcs->slots, MAX_TCS_SLOTS);
++	return 0;
+ }
+ 
+ /**
+@@ -283,11 +285,18 @@ static void tcs_invalidate(struct rsc_drv *drv, int type)
+  * The caller must ensure that no other RPMH actions are happening when this
+  * function is called, since otherwise the device may immediately become
+  * used again even before this function exits.
++ *
++ * Return: 0 on success or -ETIMEDOUT if a command enable failed to clear.
+  */
+-void rpmh_rsc_invalidate(struct rsc_drv *drv)
++int rpmh_rsc_invalidate(struct rsc_drv *drv)
+ {
+-	tcs_invalidate(drv, SLEEP_TCS);
+-	tcs_invalidate(drv, WAKE_TCS);
++	int ret;
++
++	ret = tcs_invalidate(drv, SLEEP_TCS);
++	if (ret)
++		return ret;
++
++	return tcs_invalidate(drv, WAKE_TCS);
+ }
+ 
+ /**
+@@ -334,35 +343,19 @@ static struct tcs_group *get_tcs_for_msg(struct rsc_drv *drv,
+ 	return tcs;
+ }
+ 
+-/**
+- * get_req_from_tcs() - Get a stashed request that was xfering on the given TCS.
+- * @drv:    The RSC controller.
+- * @tcs_id: The global ID of this TCS.
+- *
+- * For ACTIVE_ONLY transfers we want to call back into the client when the
+- * transfer finishes. To do this we need the "request" that the client
+- * originally provided us. This function grabs the request that we stashed
+- * when we started the transfer.
+- *
+- * This only makes sense for ACTIVE_ONLY transfers since those are the only
+- * ones we track sending (the only ones we enable interrupts for and the only
+- * ones we call back to the client for).
+- *
+- * Return: The stashed request.
+- */
+-static const struct tcs_request *get_req_from_tcs(struct rsc_drv *drv,
+-						  int tcs_id)
++/* A timed-out waiter owns its storage, but the AMC may still be busy. */
++void rpmh_rsc_detach(struct rsc_drv *drv, const struct tcs_request *msg)
+ {
+-	struct tcs_group *tcs;
++	struct tcs_group *tcs = get_tcs_for_msg(drv, msg);
++	unsigned long flags;
+ 	int i;
+ 
+-	for (i = 0; i < TCS_TYPE_NR; i++) {
+-		tcs = &drv->tcs[i];
+-		if (tcs->mask & BIT(tcs_id))
+-			return tcs->req[tcs_id - tcs->offset];
+-	}
+-
+-	return NULL;
++	/* Only called for successfully submitted ACTIVE requests. */
++	spin_lock_irqsave(&drv->lock, flags);
++	for (i = 0; i < tcs->num_tcs; i++)
++		if (tcs->req[i] == msg)
++			tcs->req[i] = NULL;
++	spin_unlock_irqrestore(&drv->lock, flags);
+ }
+ 
+ /**
+@@ -382,7 +375,7 @@ static const struct tcs_request *get_req_from_tcs(struct rsc_drv *drv,
+  * Note that the AP is only in charge of triggering active-only transfers.
+  * The AP never triggers sleep/wake values using this function.
+  */
+-static void __tcs_set_trigger(struct rsc_drv *drv, int tcs_id, bool trigger)
++static int __tcs_set_trigger(struct rsc_drv *drv, int tcs_id, bool trigger)
+ {
+ 	u32 enable;
+ 	u32 reg = drv->regs[RSC_DRV_CONTROL];
+@@ -394,17 +387,22 @@ static void __tcs_set_trigger(struct rsc_drv *drv, int tcs_id, bool trigger)
+ 	 */
+ 	enable = read_tcs_reg(drv, reg, tcs_id);
+ 	enable &= ~TCS_AMC_MODE_TRIGGER;
+-	write_tcs_reg_sync(drv, reg, tcs_id, enable);
++	if (write_tcs_reg_sync(drv, reg, tcs_id, enable))
++		return -ETIMEDOUT;
+ 	enable &= ~TCS_AMC_MODE_ENABLE;
+-	write_tcs_reg_sync(drv, reg, tcs_id, enable);
++	if (write_tcs_reg_sync(drv, reg, tcs_id, enable))
++		return -ETIMEDOUT;
+ 
+ 	if (trigger) {
+ 		/* Enable the AMC mode on the TCS and then trigger the TCS */
+ 		enable = TCS_AMC_MODE_ENABLE;
+-		write_tcs_reg_sync(drv, reg, tcs_id, enable);
++		if (write_tcs_reg_sync(drv, reg, tcs_id, enable))
++			return -ETIMEDOUT;
+ 		enable |= TCS_AMC_MODE_TRIGGER;
+ 		write_tcs_reg(drv, reg, tcs_id, enable);
+ 	}
++
++	return 0;
+ }
+ 
+ /**
+@@ -442,46 +440,54 @@ static void enable_tcs_irq(struct rsc_drv *drv, int tcs_id, bool enable)
+ static irqreturn_t tcs_tx_done(int irq, void *p)
+ {
+ 	struct rsc_drv *drv = p;
+-	int i;
+-	unsigned long irq_status;
++	struct tcs_group *tcs = &drv->tcs[ACTIVE_TCS];
+ 	const struct tcs_request *req;
++	unsigned long irq_status;
++	int i, ret, idx;
+ 	u32 reg;
+ 
++	if (!tcs->num_tcs)
++		tcs = &drv->tcs[WAKE_TCS];
++
+ 	irq_status = readl_relaxed(drv->tcs_base + drv->regs[RSC_DRV_IRQ_STATUS]);
+ 
+ 	for_each_set_bit(i, &irq_status, BITS_PER_TYPE(u32)) {
+-		req = get_req_from_tcs(drv, i);
+-		if (WARN_ON(!req))
+-			goto skip;
+-
+-		trace_rpmh_tx_done(drv, i, req);
++		if (WARN_ON(!(tcs->mask & BIT(i)))) {
++			writel_relaxed(BIT(i), drv->tcs_base + drv->regs[RSC_DRV_IRQ_CLEAR]);
++			continue;
++		}
+ 
+-		if (req->is_read) {
+-			reg = drv->regs[RSC_DRV_CMD_RESP_DATA];
+-			req->cmds[0].data = read_tcs_reg(drv, reg, i);
++		idx = i - tcs->offset;
++		spin_lock(&drv->lock);
++		req = tcs->req[idx];
++		if (req) {
++			trace_rpmh_tx_done(drv, i, req);
++			if (req->is_read) {
++				reg = drv->regs[RSC_DRV_CMD_RESP_DATA];
++				req->cmds[0].data = read_tcs_reg(drv, reg, i);
++			}
+ 		}
++		spin_unlock(&drv->lock);
+ 
+-		/* Clear AMC trigger & enable modes and
+-		 * disable interrupt for this TCS
+-		 */
+-		__tcs_set_trigger(drv, i, false);
+-skip:
+-		/* Reclaim the TCS */
+-		write_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], i, 0);
++		/* Do not hold the request lock across register polling. */
++		ret = __tcs_set_trigger(drv, i, false);
++		if (!ret)
++			ret = write_tcs_reg_sync(drv, drv->regs[RSC_DRV_CMD_ENABLE], i, 0);
+ 		writel_relaxed(BIT(i), drv->tcs_base + drv->regs[RSC_DRV_IRQ_CLEAR]);
++
+ 		spin_lock(&drv->lock);
+-		clear_bit(i, drv->tcs_in_use);
+-		/*
+-		 * Disable interrupt for WAKE TCS to avoid being
+-		 * spammed with interrupts coming when the solver
+-		 * sends its wake votes.
+-		 */
++		/* A timeout may have detached the waiter during cleanup. */
++		req = tcs->req[idx];
++		tcs->req[idx] = NULL;
+ 		if (!drv->tcs[ACTIVE_TCS].num_tcs)
+ 			enable_tcs_irq(drv, i, false);
++		/* An uncleared AMC is unsafe for reuse or system collapse. */
++		if (!ret)
++			clear_bit(i, drv->tcs_in_use);
++		if (req)
++			rpmh_tx_done(req, ret);
+ 		spin_unlock(&drv->lock);
+ 		wake_up(&drv->tcs_wait);
+-		if (req)
+-			rpmh_tx_done(req);
+ 	}
+ 
+ 	return IRQ_HANDLED;
+@@ -497,7 +503,7 @@ static irqreturn_t tcs_tx_done(int irq, void *p)
+  *
+  * This is used for all types of transfers (active, sleep, and wake).
+  */
+-static void __tcs_buffer_write(struct rsc_drv *drv, int tcs_id, int cmd_id,
++static int __tcs_buffer_write(struct rsc_drv *drv, int tcs_id, int cmd_id,
+ 			       const struct tcs_request *msg)
+ {
+ 	u32 msgid;
+@@ -534,7 +540,7 @@ static void __tcs_buffer_write(struct rsc_drv *drv, int tcs_id, int cmd_id,
+ 	}
+ 
+ 	cmd_enable |= read_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], tcs_id);
+-	write_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], tcs_id, cmd_enable);
++	return write_tcs_reg_sync(drv, drv->regs[RSC_DRV_CMD_ENABLE], tcs_id, cmd_enable);
+ }
+ 
+ /**
+@@ -554,24 +560,21 @@ static void __tcs_buffer_write(struct rsc_drv *drv, int tcs_id, int cmd_id,
+  *
+  * Return: 0 if nothing in flight or -EBUSY if we should try again later.
+  *         The caller must re-enable interrupts between tries since that's
+- *         the only way tcs_in_use will ever be updated and the only way
+- *         RSC_DRV_CMD_ENABLE will ever be cleared.
++ *         the only way tcs_in_use will ever be cleared.
+  */
+ static int check_for_req_inflight(struct rsc_drv *drv, struct tcs_group *tcs,
+ 				  const struct tcs_request *msg)
+ {
+-	unsigned long curr_enabled;
+-	u32 addr;
+-	int j, k;
++	const struct rpmh_rsc_claim *claim;
+ 	int i = tcs->offset;
++	int j, k;
+ 
++	lockdep_assert_held(&drv->lock);
+ 	for_each_set_bit_from(i, drv->tcs_in_use, tcs->offset + tcs->num_tcs) {
+-		curr_enabled = read_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], i);
+-
+-		for_each_set_bit(j, &curr_enabled, MAX_CMDS_PER_TCS) {
+-			addr = read_tcs_cmd(drv, drv->regs[RSC_DRV_CMD_ADDR], i, j);
++		claim = &drv->claims[i - tcs->offset];
++		for (j = 0; j < claim->num_cmds; j++) {
+ 			for (k = 0; k < msg->num_cmds; k++) {
+-				if (cmd_db_match_resource_addr(msg->cmds[k].addr, addr))
++				if (cmd_db_match_resource_addr(msg->cmds[k].addr, claim->addr[j]))
+ 					return -EBUSY;
+ 			}
+ 		}
+@@ -637,13 +640,13 @@ static int claim_tcs_for_req(struct rsc_drv *drv, struct tcs_group *tcs,
+  * rpmh_rsc_send_data() - Write / trigger active-only message.
+  * @drv: The controller.
+  * @msg: The data to be sent.
++ * @cache: Update the single-request wake cache after acquiring the slot.
+  *
+  * NOTES:
+  * - This is only used for "ACTIVE_ONLY" since the limitations of this
+  *   function don't make sense for sleep/wake cases.
+  * - To do the transfer, we will grab a whole TCS for ourselves--we don't
+- *   try to share. If there are none available we'll wait indefinitely
+- *   for a free one.
++ *   try to share. Bound the wait for a free, non-conflicting TCS.
+  * - This function will not wait for the commands to be finished, only for
+  *   data to be programmed into the RPMh. See rpmh_tx_done() which will
+  *   be called when the transfer is fully complete.
+@@ -655,23 +658,51 @@ static int claim_tcs_for_req(struct rsc_drv *drv, struct tcs_group *tcs,
+  *
+  * Return: 0 on success, -EINVAL on error.
+  */
+-int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg)
++int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg, bool cache)
+ {
++	struct rpmh_rsc_claim *claim;
+ 	struct tcs_group *tcs;
+-	int tcs_id;
++	long left;
++	int tcs_id, i, ret;
+ 
+ 	might_sleep();
+ 
++	if (!msg->num_cmds || msg->num_cmds > MAX_RPMH_PAYLOAD)
++		return -EINVAL;
++
+ 	tcs = get_tcs_for_msg(drv, msg);
+ 	if (IS_ERR(tcs))
+ 		return PTR_ERR(tcs);
+ 
+ 	spin_lock_irq(&drv->lock);
+ 
+-	/* Wait forever for a free tcs. It better be there eventually! */
+-	wait_event_lock_irq(drv->tcs_wait,
+-			    (tcs_id = claim_tcs_for_req(drv, tcs, msg)) >= 0,
+-			    drv->lock);
++	left = wait_event_lock_irq_timeout(drv->tcs_wait,
++			(tcs_id = claim_tcs_for_req(drv, tcs, msg)) >= 0,
++			drv->lock, RPMH_TIMEOUT);
++	if (!left) {
++		spin_unlock_irq(&drv->lock);
++		return -ETIMEDOUT;
++	}
++
++	/* Serialize WAKE publication with ACTIVE claims for the same address. */
++	if (cache) {
++		ret = rpmh_cache_request(&drv->client, msg);
++		if (ret) {
++			spin_unlock_irq(&drv->lock);
++			return ret;
++		}
++	}
++
++	/*
++	 * CMD_ENABLE is still clear until the unlocked buffer write below.
++	 * Publish the addresses with the claim so another CPU cannot issue
++	 * a conflicting request in that window. Only one group serves active
++	 * requests, even when borrowing wake TCSes.
++	 */
++	claim = &drv->claims[tcs_id - tcs->offset];
++	claim->num_cmds = msg->num_cmds;
++	for (i = 0; i < msg->num_cmds; i++)
++		claim->addr[i] = msg->cmds[i].addr;
+ 
+ 	tcs->req[tcs_id - tcs->offset] = msg;
+ 	set_bit(tcs_id, drv->tcs_in_use);
+@@ -681,7 +712,12 @@ int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg)
+ 		 * repurposed TCS to avoid triggering them. tcs->slots will be
+ 		 * cleaned from rpmh_flush() by invoking rpmh_rsc_invalidate()
+ 		 */
+-		write_tcs_reg_sync(drv, drv->regs[RSC_DRV_CMD_ENABLE], tcs_id, 0);
++		ret = write_tcs_reg_sync(drv, drv->regs[RSC_DRV_CMD_ENABLE], tcs_id, 0);
++		if (ret)
++			goto failed;
++		spin_lock(&drv->client.cache_lock);
++		drv->client.dirty = true;
++		spin_unlock(&drv->client.cache_lock);
+ 		enable_tcs_irq(drv, tcs_id, true);
+ 	}
+ 	spin_unlock_irq(&drv->lock);
+@@ -694,10 +730,20 @@ int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg)
+ 	 * - The interrupt can't go off until we trigger w/ the last line
+ 	 *   of __tcs_set_trigger() below.
+ 	 */
+-	__tcs_buffer_write(drv, tcs_id, 0, msg);
+-	__tcs_set_trigger(drv, tcs_id, true);
++	ret = __tcs_buffer_write(drv, tcs_id, 0, msg);
++	if (!ret)
++		ret = __tcs_set_trigger(drv, tcs_id, true);
++	if (!ret)
++		return 0;
+ 
+-	return 0;
++	spin_lock_irq(&drv->lock);
++	if (tcs->type != ACTIVE_TCS)
++		enable_tcs_irq(drv, tcs_id, false);
++failed:
++	/* No trigger was issued. Quarantine the uncertain hardware slot. */
++	tcs->req[tcs_id - tcs->offset] = NULL;
++	spin_unlock_irq(&drv->lock);
++	return ret;
+ }
+ 
+ /**
+@@ -765,7 +811,7 @@ int rpmh_rsc_write_ctrl_data(struct rsc_drv *drv, const struct tcs_request *msg)
+ 	/* find the TCS id and the command in the TCS to write to */
+ 	ret = find_slots(tcs, msg, &tcs_id, &cmd_id);
+ 	if (!ret)
+-		__tcs_buffer_write(drv, tcs_id, cmd_id, msg);
++		ret = __tcs_buffer_write(drv, tcs_id, cmd_id, msg);
+ 
+ 	return ret;
+ }
+@@ -953,7 +999,7 @@ static int rpmh_rsc_pd_callback(struct notifier_block *nfb,
+ 	struct rsc_drv *drv = container_of(nfb, struct rsc_drv, genpd_nb);
+ 
+ 	if (action == GENPD_NOTIFY_PRE_OFF) {
+-		bool guard = drv->id == 2 && ylp_sleep_active();
++		bool guard = drv->id == 2;
+ 		int ret;
+ 
+ 		/* Serialize the idle test and cache flush with active transfers. */
+@@ -1131,6 +1177,13 @@ static int rpmh_rsc_probe(struct platform_device *pdev)
+ 	init_waitqueue_head(&drv->tcs_wait);
+ 	bitmap_zero(drv->tcs_in_use, MAX_TCS_NR);
+ 
++	/* Notifiers can run as soon as they are registered. */
++	spin_lock_init(&drv->client.cache_lock);
++	INIT_LIST_HEAD(&drv->client.cache);
++	INIT_LIST_HEAD(&drv->client.batch_cache);
++
++	drv->dev = &pdev->dev;
++
+ 	irq = platform_get_irq(pdev, drv->id);
+ 	if (irq < 0)
+ 		return irq;
+@@ -1176,12 +1229,7 @@ static int rpmh_rsc_probe(struct platform_device *pdev)
+ 	writel_relaxed(drv->tcs[ACTIVE_TCS].mask,
+ 		       drv->tcs_base + drv->regs[RSC_DRV_IRQ_ENABLE]);
+ 
+-	spin_lock_init(&drv->client.cache_lock);
+-	INIT_LIST_HEAD(&drv->client.cache);
+-	INIT_LIST_HEAD(&drv->client.batch_cache);
+-
+ 	dev_set_drvdata(&pdev->dev, drv);
+-	drv->dev = &pdev->dev;
+ 
+ 	return devm_of_platform_populate(&pdev->dev);
+ }
+diff --git a/drivers/soc/qcom/rpmh.c b/drivers/soc/qcom/rpmh.c
+index 360242a315e37eff41a4fec8b3db8f26a6af48e6..b1dc88f392ba8d7947fe4a1b94b39aee7b2bf5ee 100644
+--- a/drivers/soc/qcom/rpmh.c
++++ b/drivers/soc/qcom/rpmh.c
+@@ -22,8 +22,6 @@
+ 
+ #include "rpmh-internal.h"
+ 
+-#define RPMH_TIMEOUT_MS			msecs_to_jiffies(10000)
+-
+ #define DEFINE_RPMH_MSG_ONSTACK(device, s, q, name)	\
+ 	struct rpmh_request name = {			\
+ 		.msg = {				\
+@@ -79,18 +77,20 @@ static struct rpmh_ctrlr *get_rpmh_ctrlr(const struct device *dev)
+ /**
+  * rpmh_tx_done() - Signal the completion of a RPMH transfer.
+  * @msg: The request that was previously sent.
++ * @status: Controller cleanup result.
+  *
+  * Called by the RSC driver when an active-only transfer is complete.
+  * Signals any blocking waiter and frees the message if it was dynamically
+  * allocated.
+  */
+-void rpmh_tx_done(const struct tcs_request *msg)
++void rpmh_tx_done(const struct tcs_request *msg, int status)
+ {
+ 	struct rpmh_request *rpm_msg = container_of(msg, struct rpmh_request,
+ 						    msg);
+ 	struct completion *compl = rpm_msg->completion;
+ 	bool free = rpm_msg->needs_free;
+ 
++	rpm_msg->status = status;
+ 	if (!compl)
+ 		goto exit;
+ 
+@@ -116,52 +116,42 @@ static struct cache_req *__find_req(struct rpmh_ctrlr *ctrlr, u32 addr)
+ 	return req;
+ }
+ 
+-static struct cache_req *cache_rpm_request(struct rpmh_ctrlr *ctrlr,
+-					   enum rpmh_state state,
+-					   struct tcs_cmd *cmd)
++int rpmh_cache_request(struct rpmh_ctrlr *ctrlr, const struct tcs_request *msg)
+ {
+-	struct cache_req *req;
++	struct cache_req *entries[MAX_RPMH_PAYLOAD], *req;
+ 	unsigned long flags;
+-	u32 old_sleep_val, old_wake_val;
++	u32 *value;
++	int i;
+ 
+ 	spin_lock_irqsave(&ctrlr->cache_lock, flags);
+-	req = __find_req(ctrlr, cmd->addr);
+-	if (req)
+-		goto existing;
+-
+-	req = kzalloc_obj(*req, GFP_ATOMIC);
+-	if (!req) {
+-		req = ERR_PTR(-ENOMEM);
+-		goto unlock;
++	/* Reserve the whole message before publishing any changed values. */
++	for (i = 0; i < msg->num_cmds; i++) {
++		req = __find_req(ctrlr, msg->cmds[i].addr);
++		if (!req) {
++			req = kzalloc_obj(*req, GFP_ATOMIC);
++			if (!req) {
++				spin_unlock_irqrestore(&ctrlr->cache_lock, flags);
++				return -ENOMEM;
++			}
++			req->addr = msg->cmds[i].addr;
++			req->sleep_val = req->wake_val = UINT_MAX;
++			list_add_tail(&req->list, &ctrlr->cache);
++		}
++		entries[i] = req;
+ 	}
+ 
+-	req->addr = cmd->addr;
+-	req->sleep_val = req->wake_val = UINT_MAX;
+-	list_add_tail(&req->list, &ctrlr->cache);
+-
+-existing:
+-	old_sleep_val = req->sleep_val;
+-	old_wake_val = req->wake_val;
+-
+-	switch (state) {
+-	case RPMH_ACTIVE_ONLY_STATE:
+-	case RPMH_WAKE_ONLY_STATE:
+-		req->wake_val = cmd->data;
+-		break;
+-	case RPMH_SLEEP_STATE:
+-		req->sleep_val = cmd->data;
+-		break;
++	for (i = 0; i < msg->num_cmds; i++) {
++		req = entries[i];
++		value = msg->state == RPMH_SLEEP_STATE ? &req->sleep_val : &req->wake_val;
++		if (*value == msg->cmds[i].data)
++			continue;
++		*value = msg->cmds[i].data;
++		if (req->sleep_val != UINT_MAX && req->wake_val != UINT_MAX)
++			ctrlr->dirty = true;
+ 	}
+-
+-	ctrlr->dirty |= (req->sleep_val != old_sleep_val ||
+-			 req->wake_val != old_wake_val) &&
+-			 req->sleep_val != UINT_MAX &&
+-			 req->wake_val != UINT_MAX;
+-
+-unlock:
+ 	spin_unlock_irqrestore(&ctrlr->cache_lock, flags);
+ 
+-	return req;
++	return 0;
+ }
+ 
+ /**
+@@ -181,28 +171,15 @@ static int __rpmh_write(const struct device *dev, enum rpmh_state state,
+ 			struct rpmh_request *rpm_msg)
+ {
+ 	struct rpmh_ctrlr *ctrlr = get_rpmh_ctrlr(dev);
+-	int ret = -EINVAL;
+-	struct cache_req *req;
+-	int i;
++	int ret;
+ 
+-	if (rpm_msg->msg.is_read)
+-		goto send_data;
++	if (state == RPMH_ACTIVE_ONLY_STATE)
++		return rpmh_rsc_send_data(ctrlr_to_drv(ctrlr), &rpm_msg->msg,
++					  !rpm_msg->msg.is_read);
+ 
+-	/* Cache the request in our store and link the payload */
+-	for (i = 0; i < rpm_msg->msg.num_cmds; i++) {
+-		req = cache_rpm_request(ctrlr, state, &rpm_msg->msg.cmds[i]);
+-		if (IS_ERR(req))
+-			return PTR_ERR(req);
+-	}
+-
+-send_data:
+-	if (state == RPMH_ACTIVE_ONLY_STATE) {
+-		ret = rpmh_rsc_send_data(ctrlr_to_drv(ctrlr), &rpm_msg->msg);
+-	} else {
+-		/* Clean up our call by spoofing tx_done */
+-		ret = 0;
+-		rpmh_tx_done(&rpm_msg->msg);
+-	}
++	ret = rpmh_cache_request(ctrlr, &rpm_msg->msg);
++	if (!ret)
++		rpmh_tx_done(&rpm_msg->msg, 0);
+ 
+ 	return ret;
+ }
+@@ -210,7 +187,8 @@ static int __rpmh_write(const struct device *dev, enum rpmh_state state,
+ static int __fill_rpmh_msg(struct rpmh_request *req, enum rpmh_state state,
+ 		const struct tcs_cmd *cmd, u32 n, bool is_read)
+ {
+-	if (!cmd || !n || n > MAX_RPMH_PAYLOAD)
++	if (!cmd || !n || n > MAX_RPMH_PAYLOAD ||
++	    (unsigned int)state > RPMH_ACTIVE_ONLY_STATE)
+ 		return -EINVAL;
+ 
+ 	memcpy(req->cmd, cmd, n * sizeof(*cmd));
+@@ -223,6 +201,16 @@ static int __fill_rpmh_msg(struct rpmh_request *req, enum rpmh_state state,
+ 	return 0;
+ }
+ 
++static int rpmh_wait(const struct device *dev, struct rpmh_request *req)
++{
++	if (!wait_for_completion_timeout(req->completion, RPMH_TIMEOUT)) {
++		rpmh_rsc_detach(ctrlr_to_drv(get_rpmh_ctrlr(dev)), &req->msg);
++		return -ETIMEDOUT;
++	}
++
++	return req->status;
++}
++
+ /**
+  * rpmh_read: Read a resource value
+  *
+@@ -250,10 +238,11 @@ int rpmh_read(const struct device *dev, struct tcs_cmd *cmd)
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = wait_for_completion_timeout(&compl, RPMH_TIMEOUT_MS);
+-	cmd[0].data = rpm_msg.cmd[0].data;
++	ret = rpmh_wait(dev, &rpm_msg);
++	if (!ret)
++		cmd->data = rpm_msg.cmd[0].data;
+ 
+-	return (ret > 0) ? 0 : -ETIMEDOUT;
++	return ret;
+ }
+ EXPORT_SYMBOL_GPL(rpmh_read);
+ 
+@@ -282,12 +271,12 @@ int rpmh_write_async(const struct device *dev, enum rpmh_state state,
+ 	rpm_msg->needs_free = true;
+ 
+ 	ret = __fill_rpmh_msg(rpm_msg, state, cmd, n, false);
+-	if (ret) {
++	if (!ret)
++		ret = __rpmh_write(dev, state, rpm_msg);
++	if (ret)
+ 		kfree(rpm_msg);
+-		return ret;
+-	}
+ 
+-	return __rpmh_write(dev, state, rpm_msg);
++	return ret;
+ }
+ EXPORT_SYMBOL_GPL(rpmh_write_async);
+ 
+@@ -318,9 +307,7 @@ int rpmh_write(const struct device *dev, enum rpmh_state state,
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = wait_for_completion_timeout(&compl, RPMH_TIMEOUT_MS);
+-	WARN_ON(!ret);
+-	return (ret > 0) ? 0 : -ETIMEDOUT;
++	return rpmh_wait(dev, &rpm_msg);
+ }
+ EXPORT_SYMBOL_GPL(rpmh_write);
+ 
+@@ -338,8 +325,7 @@ static int flush_batch(struct rpmh_ctrlr *ctrlr)
+ {
+ 	struct batch_cache_req *req;
+ 	const struct rpmh_request *rpm_msg;
+-	int ret = 0;
+-	int i;
++	int i, ret;
+ 
+ 	/* Send Sleep/Wake requests to the controller, expect no response */
+ 	list_for_each_entry(req, &ctrlr->batch_cache, list) {
+@@ -348,11 +334,11 @@ static int flush_batch(struct rpmh_ctrlr *ctrlr)
+ 			ret = rpmh_rsc_write_ctrl_data(ctrlr_to_drv(ctrlr),
+ 						       &rpm_msg->msg);
+ 			if (ret)
+-				break;
++				return ret;
+ 		}
+ 	}
+ 
+-	return ret;
++	return 0;
+ }
+ 
+ /**
+@@ -407,7 +393,9 @@ int rpmh_write_batch(const struct device *dev, enum rpmh_state state,
+ 	rpm_msgs = req->rpm_msgs;
+ 
+ 	for (i = 0; i < count; i++) {
+-		__fill_rpmh_msg(rpm_msgs + i, state, cmd, n[i], false);
++		ret = __fill_rpmh_msg(rpm_msgs + i, state, cmd, n[i], false);
++		if (ret)
++			goto exit;
+ 		cmd += n[i];
+ 	}
+ 
+@@ -421,7 +409,7 @@ int rpmh_write_batch(const struct device *dev, enum rpmh_state state,
+ 
+ 		init_completion(compl);
+ 		rpm_msgs[i].completion = compl;
+-		ret = rpmh_rsc_send_data(ctrlr_to_drv(ctrlr), &rpm_msgs[i].msg);
++		ret = rpmh_rsc_send_data(ctrlr_to_drv(ctrlr), &rpm_msgs[i].msg, false);
+ 		if (ret) {
+ 			pr_err("Error(%d) sending RPMH message addr=%#x\n",
+ 			       ret, rpm_msgs[i].msg.cmds[0].addr);
+@@ -429,19 +417,20 @@ int rpmh_write_batch(const struct device *dev, enum rpmh_state state,
+ 		}
+ 	}
+ 
+-	time_left = RPMH_TIMEOUT_MS;
++	time_left = RPMH_TIMEOUT;
+ 	while (i--) {
+ 		time_left = wait_for_completion_timeout(&compls[i], time_left);
+ 		if (!time_left) {
+-			/*
+-			 * Better hope they never finish because they'll signal
+-			 * the completion that we're going to free once
+-			 * we've returned from this function.
+-			 */
+-			WARN_ON(1);
+-			ret = -ETIMEDOUT;
+-			goto exit;
++			/* Earlier messages may still be owned by the IRQ too. */
++			do {
++				rpmh_rsc_detach(ctrlr_to_drv(ctrlr), &rpm_msgs[i].msg);
++			} while (i--);
++			if (!ret)
++				ret = -ETIMEDOUT;
++			break;
+ 		}
++		if (!ret)
++			ret = rpm_msgs[i].status;
+ 	}
+ 
+ exit:
+@@ -496,13 +485,20 @@ int rpmh_flush(struct rpmh_ctrlr *ctrlr)
+ 	if (!spin_trylock(&ctrlr->cache_lock))
+ 		return -EBUSY;
+ 
++	if (ctrlr->batch_pending) {
++		ret = -EBUSY;
++		goto exit;
++	}
++
+ 	if (!ctrlr->dirty) {
+ 		pr_debug("Skipping flush, TCS has latest data.\n");
+ 		goto write_next_wakeup;
+ 	}
+ 
+ 	/* Invalidate the TCSes first to avoid stale data */
+-	rpmh_rsc_invalidate(ctrlr_to_drv(ctrlr));
++	ret = rpmh_rsc_invalidate(ctrlr_to_drv(ctrlr));
++	if (ret)
++		goto exit;
+ 
+ 	/* First flush the cached batch requests */
+ 	ret = flush_batch(ctrlr);
+@@ -555,3 +551,19 @@ void rpmh_invalidate(const struct device *dev)
+ 	spin_unlock_irqrestore(&ctrlr->cache_lock, flags);
+ }
+ EXPORT_SYMBOL_GPL(rpmh_invalidate);
++
++/**
++ * rpmh_set_batch_pending() - Gate flush across a serialized batch replacement
++ * @dev: owner of the controller's batch cache
++ * @pending: true before invalidation, false only after a complete replacement
++ */
++void rpmh_set_batch_pending(const struct device *dev, bool pending)
++{
++	struct rpmh_ctrlr *ctrlr = get_rpmh_ctrlr(dev);
++	unsigned long flags;
++
++	spin_lock_irqsave(&ctrlr->cache_lock, flags);
++	ctrlr->batch_pending = pending;
++	spin_unlock_irqrestore(&ctrlr->cache_lock, flags);
++}
++EXPORT_SYMBOL_GPL(rpmh_set_batch_pending);
+diff --git a/include/linux/interconnect-provider.h b/include/linux/interconnect-provider.h
+index 8a2f652a05ff7d0746096fb8b81dc0b9557c9aae..dc9386029326801d069842b7f854adefdbaaa841 100644
+--- a/include/linux/interconnect-provider.h
++++ b/include/linux/interconnect-provider.h
+@@ -122,7 +122,7 @@ void icc_node_destroy(int id);
+ int icc_node_set_name(struct icc_node *node, const struct icc_provider *provider, const char *name);
+ int icc_link_nodes(struct icc_node *src_node, struct icc_node **dst_node);
+ int icc_link_create(struct icc_node *node, const int dst_id);
+-void icc_node_add(struct icc_node *node, struct icc_provider *provider);
++int icc_node_add(struct icc_node *node, struct icc_provider *provider);
+ void icc_node_del(struct icc_node *node);
+ int icc_nodes_remove(struct icc_provider *provider);
+ void icc_provider_init(struct icc_provider *provider);
+@@ -169,8 +169,9 @@ static inline int icc_link_create(struct icc_node *node, const int dst_id)
+ 	return -ENOTSUPP;
+ }
+ 
+-static inline void icc_node_add(struct icc_node *node, struct icc_provider *provider)
++static inline int icc_node_add(struct icc_node *node, struct icc_provider *provider)
+ {
++	return -EOPNOTSUPP;
+ }
+ 
+ static inline void icc_node_del(struct icc_node *node)
+diff --git a/include/linux/iommu.h b/include/linux/iommu.h
+index 1d8f9381a358ec2309503bfe2866f08a1f236b2b..b674333b96e828287cde38b38c9dabbea24d3db3 100644
+--- a/include/linux/iommu.h
++++ b/include/linux/iommu.h
+@@ -962,7 +962,7 @@ extern phys_addr_t iommu_iova_to_phys(struct iommu_domain *domain, dma_addr_t io
+ extern void iommu_set_fault_handler(struct iommu_domain *domain,
+ 			iommu_fault_handler_t handler, void *token);
+ 
+-extern void iommu_get_resv_regions(struct device *dev, struct list_head *list);
++extern int iommu_get_resv_regions(struct device *dev, struct list_head *list);
+ extern void iommu_put_resv_regions(struct device *dev, struct list_head *list);
+ extern void iommu_set_default_passthrough(bool cmd_line);
+ extern void iommu_set_default_translated(bool cmd_line);
+@@ -1317,9 +1317,9 @@ static inline void iommu_set_fault_handler(struct iommu_domain *domain,
+ {
+ }
+ 
+-static inline void iommu_get_resv_regions(struct device *dev,
+-					struct list_head *list)
++static inline int iommu_get_resv_regions(struct device *dev, struct list_head *list)
+ {
++	return 0;
+ }
+ 
+ static inline void iommu_put_resv_regions(struct device *dev,
+diff --git a/include/linux/of_iommu.h b/include/linux/of_iommu.h
+index e61cbbe12dac6f40d739be9b77c2bc755fead974..1876ba3d4ee8fcb2bf28cf65e2273b3968e60d11 100644
+--- a/include/linux/of_iommu.h
++++ b/include/linux/of_iommu.h
+@@ -11,6 +11,8 @@ struct iommu_ops;
+ extern int of_iommu_configure(struct device *dev, struct device_node *master_np,
+ 			      const u32 *id);
+ 
++int of_iommu_derive_resv_regions(struct device *dev, struct list_head *list);
++
+ extern void of_iommu_get_resv_regions(struct device *dev,
+ 				      struct list_head *list);
+ 
+@@ -23,6 +25,11 @@ static inline int of_iommu_configure(struct device *dev,
+ 	return -ENODEV;
+ }
+ 
++static inline int of_iommu_derive_resv_regions(struct device *dev, struct list_head *list)
++{
++	return 0;
++}
++
+ static inline void of_iommu_get_resv_regions(struct device *dev,
+ 					     struct list_head *list)
+ {
+diff --git a/include/linux/pm_domain.h b/include/linux/pm_domain.h
+index 9abfa567222eefeae770bb9a8b8d09343f133ade..9c777b503af616ae688a5edeb395b9f56c0acc74 100644
+--- a/include/linux/pm_domain.h
++++ b/include/linux/pm_domain.h
+@@ -339,6 +339,8 @@ int pm_genpd_init(struct generic_pm_domain *genpd,
+ int pm_genpd_remove(struct generic_pm_domain *genpd);
+ void pm_genpd_inc_rejected(struct generic_pm_domain *genpd,
+ 			   unsigned int state_idx);
++void pm_genpd_reject_s2idle(struct generic_pm_domain *genpd,
++			    unsigned int state_idx);
+ struct device *dev_to_genpd_dev(struct device *dev);
+ int dev_pm_genpd_set_performance_state(struct device *dev, unsigned int state);
+ int dev_pm_genpd_add_notifier(struct device *dev, struct notifier_block *nb);
+@@ -391,6 +393,10 @@ static inline int pm_genpd_remove(struct generic_pm_domain *genpd)
+ 	return -EOPNOTSUPP;
+ }
+ 
++static inline void pm_genpd_reject_s2idle(struct generic_pm_domain *genpd,
++					  unsigned int state_idx)
++{ }
++
+ static inline void pm_genpd_inc_rejected(struct generic_pm_domain *genpd,
+ 					 unsigned int state_idx)
+ { }
+diff --git a/include/linux/regulator/consumer.h b/include/linux/regulator/consumer.h
+index 56fe2693d9b2284d04ebae50165f9aa7b1b3fee4..7e881b2288ae2b15781a7e2eee4ad985a59175bd 100644
+--- a/include/linux/regulator/consumer.h
++++ b/include/linux/regulator/consumer.h
+@@ -193,6 +193,7 @@ int devm_regulator_bulk_register_supply_alias(struct device *dev,
+ 
+ /* regulator output control and status */
+ int __must_check regulator_enable(struct regulator *regulator);
++int regulator_disable_checked(struct regulator *regulator, bool *released);
+ int regulator_disable(struct regulator *regulator);
+ int regulator_force_disable(struct regulator *regulator);
+ int regulator_is_enabled(struct regulator *regulator);
+@@ -209,6 +210,9 @@ int __must_check devm_regulator_bulk_get_const(
+ 	struct device *dev, int num_consumers,
+ 	const struct regulator_bulk_data *in_consumers,
+ 	struct regulator_bulk_data **out_consumers);
++int __must_check regulator_bulk_enable_checked(int num_consumers,
++					      struct regulator_bulk_data *consumers,
++					      int *rollback_error);
+ int __must_check regulator_bulk_enable(int num_consumers,
+ 				       struct regulator_bulk_data *consumers);
+ int devm_regulator_bulk_get_enable(struct device *dev, int num_consumers,
+@@ -415,6 +419,13 @@ static inline int regulator_enable(struct regulator *regulator)
+ 	return 0;
+ }
+ 
++static inline int regulator_disable_checked(struct regulator *regulator, bool *released)
++{
++	if (released)
++		*released = true;
++	return 0;
++}
++
+ static inline int regulator_disable(struct regulator *regulator)
+ {
+ 	return 0;
+@@ -457,6 +468,15 @@ static inline int devm_regulator_bulk_get_const(
+ 	return 0;
+ }
+ 
++static inline int regulator_bulk_enable_checked(int num_consumers,
++						struct regulator_bulk_data *consumers,
++						int *rollback_error)
++{
++	if (rollback_error)
++		*rollback_error = 0;
++	return 0;
++}
++
+ static inline int regulator_bulk_enable(int num_consumers,
+ 					struct regulator_bulk_data *consumers)
+ {
+diff --git a/include/linux/soc/qcom/llcc-qcom.h b/include/linux/soc/qcom/llcc-qcom.h
+index 713cb0221b14ca4bf8e6078af1571ffc5890f099..eeaa55b232e3e72545707ff40f8ce50c720460db 100644
+--- a/include/linux/soc/qcom/llcc-qcom.h
++++ b/include/linux/soc/qcom/llcc-qcom.h
+@@ -219,6 +219,9 @@ int llcc_slice_activate(struct llcc_slice_desc *desc);
+ /**
+  * llcc_slice_deactivate - Deactivate the LLCC slice
+  * @desc: Pointer to LLCC slice descriptor
++ *
++ * A valid caller releases its reference even if hardware deactivation
++ * fails. Check the result and acquire the slice again before reuse.
+  */
+ int llcc_slice_deactivate(struct llcc_slice_desc *desc);
+ 
+diff --git a/include/soc/qcom/rpmh.h b/include/soc/qcom/rpmh.h
+index 14ecbf242b6bd67c8167c176ed0970f42432f4f4..80945c707ba0a45dc43de50e0af336930ae40795 100644
+--- a/include/soc/qcom/rpmh.h
++++ b/include/soc/qcom/rpmh.h
+@@ -23,6 +23,7 @@ int rpmh_write_batch(const struct device *dev, enum rpmh_state state,
+ 		     const struct tcs_cmd *cmd, u32 *n);
+ 
+ void rpmh_invalidate(const struct device *dev);
++void rpmh_set_batch_pending(const struct device *dev, bool pending);
+ 
+ #else
+ 
+@@ -47,6 +48,10 @@ static inline void rpmh_invalidate(const struct device *dev)
+ {
+ }
+ 
++static inline void rpmh_set_batch_pending(const struct device *dev, bool pending)
++{
++}
++
+ #endif /* CONFIG_QCOM_RPMH */
+ 
+ #endif /* __SOC_QCOM_RPMH_H__ */

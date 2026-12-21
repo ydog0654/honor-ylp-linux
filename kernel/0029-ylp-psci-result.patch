@@ -1,0 +1,104 @@
+diff --git a/drivers/cpuidle/cpuidle-psci.c b/drivers/cpuidle/cpuidle-psci.c
+index 30be03e0c7e10786abbad9f812cbd7e5766958ab..fa10ba7c20ae5564bdee5e407aab92b0c54f818e 100644
+--- a/drivers/cpuidle/cpuidle-psci.c
++++ b/drivers/cpuidle/cpuidle-psci.c
+@@ -49,10 +49,11 @@ struct psci_cpuidle_domain_state {
+ 
+ #ifdef CONFIG_YLP_SOC_SLEEP
+ struct ylp_psci_sample {
+-	u64 in, out;
+-	u32 state, count, first_failed_state;
+-	int rc, first_error;
+ 	bool rd_failed;
++	u64 in, out, sys_in, sys_out;
++	u32 state, count, first_failed_state;
++	u32 cluster_ok, sys_ok, sys_fail;
++	int rc, first_error, sys_error;
+ };
+ 
+ static DEFINE_PER_CPU(struct ylp_psci_sample, ylp_psci);
+@@ -71,14 +72,15 @@ void ylp_psci_report(void)
+ 		struct ylp_psci_sample *s = per_cpu_ptr(&ylp_psci, cpu);
+ 
+ 		if (s->count)
+-			pr_info("YLP PSCI cpu=%d count=%u last=%#x in_tick=%llu out_tick=%llu rate=%u rc=%d\n",
++			pr_info("YLP PSCI cpu=%d count=%u last=%#x in_tick=%llu out_tick=%llu rate=%u rc=%d cl_ok=%u sys_ok=%u sys_fail=%u sys_err=%d sys_in=%llu sys_out=%llu\n",
+ 				cpu, s->count, s->state, s->in, s->out,
+-				arch_timer_get_rate(), s->rc);
++				arch_timer_get_rate(), s->rc, s->cluster_ok, s->sys_ok,
++				s->sys_fail, s->sys_error, s->sys_in, s->sys_out);
+ 		if (s->first_error)
+ 			pr_info("YLP PSCI failure cpu=%d first=%#x rc=%d\n",
+ 				cpu, s->first_failed_state, s->first_error);
+-		s->first_error = 0;
+-		s->count = 0;
++		/* Ordinary idle can still be using its local RD result. */
++		memset_after(s, 0, rd_failed);
+ 	}
+ }
+ #endif
+@@ -158,11 +160,28 @@ static __cpuidle int __psci_enter_domain_idle_state(struct cpuidle_device *dev,
+ 	rejected = ret != 0;
+ #ifdef CONFIG_YLP_SOC_SLEEP
+ 	if (s2idle && ylp_sleep_active()) {
+-		this_cpu_write(ylp_psci.out, arch_timer_read_counter());
+-		this_cpu_write(ylp_psci.rc, ret);
+-		if (ret && !this_cpu_read(ylp_psci.first_error)) {
+-			this_cpu_write(ylp_psci.first_failed_state, state);
+-			this_cpu_write(ylp_psci.first_error, ret);
++		struct ylp_psci_sample *s = this_cpu_ptr(&ylp_psci);
++
++		s->out = arch_timer_read_counter();
++		s->rc = ret;
++		if (ret && !s->first_error) {
++			s->first_failed_state = state;
++			s->first_error = ret;
++		}
++
++		/* A later idle iteration can select a shallower state. */
++		if (state == YLP_PSCI_SYSTEM) {
++			if (ret) {
++				if (!s->sys_error)
++					s->sys_error = ret;
++				s->sys_fail++;
++			} else {
++				s->sys_ok++;
++				s->sys_in = s->in;
++				s->sys_out = s->out;
++			}
++		} else if (state == YLP_PSCI_CLUSTER && !ret) {
++			s->cluster_ok++;
+ 		}
+ 	}
+ #endif
+diff --git a/drivers/cpuidle/ylp-sleep.c b/drivers/cpuidle/ylp-sleep.c
+index de7d990efec0f0bc0e417d628ca6194c4e39054b..1972302eb5af2ca031fd469e3a201806e2ef4ff1 100644
+--- a/drivers/cpuidle/ylp-sleep.c
++++ b/drivers/cpuidle/ylp-sleep.c
+@@ -286,10 +286,10 @@ void ylp_sleep_request(u32 state, bool s2idle)
+ 	case 0x04:
+ 		ylp_sleep_count(YLP_CORE);
+ 		break;
+-	case 0x01000054:
++	case YLP_PSCI_CLUSTER:
+ 		ylp_sleep_count(YLP_CLUSTER);
+ 		break;
+-	case 0x0200c354:
++	case YLP_PSCI_SYSTEM:
+ 		ylp_sleep_count(YLP_SYSTEM);
+ 		break;
+ 	default:
+diff --git a/include/linux/ylp_sleep.h b/include/linux/ylp_sleep.h
+index 0bc45a96094b81092ccf6065e69919b6914f845f..8320dc424e87032672b339f393718e4c7d6e7c25 100644
+--- a/include/linux/ylp_sleep.h
++++ b/include/linux/ylp_sleep.h
+@@ -24,6 +24,9 @@ enum ylp_kind {
+ 	YLP_PORT_HALL, YLP_PORT_ALS
+ };
+ 
++#define YLP_PSCI_CLUSTER	0x01000054
++#define YLP_PSCI_SYSTEM		0x0200c354
++
+ struct device;
+ #ifdef CONFIG_YLP_SOC_SLEEP
+ #include <linux/compiler.h>
