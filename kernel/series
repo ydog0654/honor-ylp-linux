@@ -34,3 +34,15 @@
 0035-ylp-display-reporting.patch
 0036-ylp-bonded-stop.patch
 0037-ylp-idle-underrun.patch
+0038-ylp-shared-flush.patch
+0039-ylp-shared-cleanup.patch
+0040-ylp-video-irq.patch
+0041-ylp-underrun-sample.patch
+0042-ylp-stop-status.patch
+0043-ylp-idle-vsync.patch
+0044-ylp-frame-retire.patch
+0045-ylp-vblank-owner.patch
+0046-ylp-vbif-remap.patch
+0047-ylp-cursor-pending.patch
+0048-ylp-atomic-handoff.patch
+0049-ylp-video-overlap.patch

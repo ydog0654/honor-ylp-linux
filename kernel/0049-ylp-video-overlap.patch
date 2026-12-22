@@ -1,0 +1,25 @@
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+index 9819ed1ff8f7ea3f83ff97559b029feeb504ad01..8cd25cbdf46e6ffc675386229c401f9756f4f518 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+@@ -1949,7 +1949,19 @@ static void _dpu_encoder_trigger_flush(struct drm_encoder *drm_enc,
+ 	    dpu_enc->cur_master->hw_pp)
+ 		return;
+ 
+-	pending_kickoff_cnt = dpu_encoder_phys_inc_pending(phys);
++	/*
++	 * CTL_FLUSH can clear before the previous VSYNC handler runs.
++	 * The shared video path tracks one busy frame and the interrupt
++	 * retires only the latest latched flush. Match that ownership
++	 * under enc_spinlock. STOP requests use their own increment.
++	 */
++	if (dpu_enc->ylp_shared_flush && phys == dpu_enc->cur_master &&
++	    dpu_enc->cur_slave && dpu_enc->cur_slave->hw_ctl == ctl) {
++		atomic_set(&phys->pending_kickoff_cnt, 1);
++		pending_kickoff_cnt = 1;
++	} else {
++		pending_kickoff_cnt = dpu_encoder_phys_inc_pending(phys);
++	}
+ 
+ 	/* Return early if encoder is writeback and in clone mode */
+ 	if (drm_enc->encoder_type == DRM_MODE_ENCODER_VIRTUAL &&

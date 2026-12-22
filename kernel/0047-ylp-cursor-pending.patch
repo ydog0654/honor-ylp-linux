@@ -1,0 +1,85 @@
+diff --git a/drivers/gpu/drm/msm/msm_atomic.c b/drivers/gpu/drm/msm/msm_atomic.c
+index 60d57994470ead03b982d96975fcb0d61e19d4ff..15a262fc8c2033e8477dba810fc3d1f215b005fa 100644
+--- a/drivers/gpu/drm/msm/msm_atomic.c
++++ b/drivers/gpu/drm/msm/msm_atomic.c
+@@ -67,13 +67,11 @@ static void msm_atomic_async_commit(struct msm_kms *kms, int crtc_idx)
+ 
+ 	lock_crtcs(kms, crtc_mask);
+ 
+-	if (!(kms->pending_crtc_mask & crtc_mask)) {
++	if (!test_and_clear_bit(crtc_idx, &kms->pending_crtc_mask)) {
+ 		unlock_crtcs(kms, crtc_mask);
+ 		goto out;
+ 	}
+ 
+-	kms->pending_crtc_mask &= ~crtc_mask;
+-
+ 	if (!kms->funcs->acquire_commit)
+ 		kms->funcs->enable_commit(kms);
+ 
+@@ -167,7 +165,7 @@ static bool can_do_async(struct drm_atomic_commit *state,
+ 		*async_crtc = crtc;
+ 	}
+ 
+-	return true;
++	return num_crtcs == 1;
+ }
+ 
+ /* Get bitmask of crtcs that will need to be flushed.  The bitmask
+@@ -220,7 +218,7 @@ void msm_atomic_commit_tail(struct drm_atomic_commit *state)
+ 	struct drm_device *dev = state->dev;
+ 	struct msm_drm_private *priv = dev->dev_private;
+ 	struct msm_kms *kms = priv->kms;
+-	struct drm_crtc *async_crtc = NULL;
++	struct drm_crtc *crtc, *async_crtc = NULL;
+ 	unsigned crtc_mask = get_crtc_mask(state);
+ 	bool async = can_do_async(state, &async_crtc);
+ 	bool transferred = false;
+@@ -266,13 +264,13 @@ void msm_atomic_commit_tail(struct drm_atomic_commit *state)
+ 		 * Start timer if we don't already have an update pending
+ 		 * on this crtc:
+ 		 */
+-		if (!(kms->pending_crtc_mask & crtc_mask)) {
++		if (!test_bit(timer->crtc_idx, &kms->pending_crtc_mask)) {
+ 			ktime_t vsync_time, wakeup_time;
+ 
+ 			if (drm_crtc_next_vblank_start(async_crtc, &vsync_time))
+ 				goto fallback;
+ 
+-			kms->pending_crtc_mask |= crtc_mask;
++			set_bit(timer->crtc_idx, &kms->pending_crtc_mask);
+ 			transferred = !!kms->funcs->acquire_commit;
+ 			wakeup_time = ktime_sub(vsync_time, ms_to_ktime(1));
+ 
+@@ -304,14 +302,12 @@ void msm_atomic_commit_tail(struct drm_atomic_commit *state)
+ 	 * If there is any async flush pending on updated crtcs, fold
+ 	 * them into the current flush.
+ 	 */
+-	if (kms->funcs->acquire_commit) {
+-		unsigned int pending = kms->pending_crtc_mask & crtc_mask;
+-
+-		/* Each folded timer owns one ref. Our own keeps registers live. */
+-		for (; pending; pending &= pending - 1)
++	/* Disjoint CRTCs have different locks but share the pending word. */
++	for_each_crtc_mask(kms->dev, crtc, crtc_mask) {
++		if (test_and_clear_bit(drm_crtc_index(crtc), &kms->pending_crtc_mask) &&
++		    kms->funcs->acquire_commit)
+ 			kms->funcs->disable_commit(kms);
+ 	}
+-	kms->pending_crtc_mask &= ~crtc_mask;
+ 
+ 	vblank_get(kms, crtc_mask);
+ 
+diff --git a/drivers/gpu/drm/msm/msm_kms.h b/drivers/gpu/drm/msm/msm_kms.h
+index 242644414e42328f334b49681a1d3dea3dad41f5..43c57b361d3cd8c21f07f02546d92dd1d25c0420 100644
+--- a/drivers/gpu/drm/msm/msm_kms.h
++++ b/drivers/gpu/drm/msm/msm_kms.h
+@@ -173,7 +173,7 @@ struct msm_kms {
+ 	 * from the crtc's pending_timer close to end of the frame:
+ 	 */
+ 	struct mutex commit_lock[MAX_CRTCS];
+-	unsigned pending_crtc_mask;
++	unsigned long pending_crtc_mask;
+ 	struct msm_pending_timer pending_timers[MAX_CRTCS];
+ 
+ 	struct workqueue_struct *wq;

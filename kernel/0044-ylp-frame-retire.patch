@@ -1,0 +1,40 @@
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+index 10e86921c90e037f1f5ae339352b446fa5a8343e..fcb80d34b285b928e200e0f588c91beee56d6550 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+@@ -1480,6 +1480,27 @@ static int dpu_encoder_disable_phys(struct dpu_encoder_virt *enc)
+ 	return 0;
+ }
+ 
++/*
++ * A lost final vblank can leave a busy frame after the watchdog was
++ * cancelled. Retire its software reference before detaching the CRTC.
++ * This does not certify that the timing engines stopped.
++ */
++static void dpu_encoder_retire_stopped_frame(struct dpu_encoder_virt *enc)
++{
++	if (!enc->ylp_shared_flush)
++		return;
++
++	guard(spinlock_irqsave)(&enc->enc_spinlock);
++	if (enc->cur_master)
++		atomic_set(&enc->cur_master->pending_kickoff_cnt, 0);
++	if (!enc->frame_busy_mask[0])
++		return;
++
++	enc->frame_busy_mask[0] = 0;
++	if (enc->crtc)
++		dpu_crtc_frame_event_cb(enc->crtc, DPU_ENCODER_FRAME_EVENT_ERROR);
++}
++
+ static void dpu_encoder_virt_atomic_disable(struct drm_encoder *drm_enc,
+ 					struct drm_atomic_commit *state)
+ {
+@@ -1527,6 +1548,7 @@ static void dpu_encoder_virt_atomic_disable(struct drm_encoder *drm_enc,
+ 	if (atomic_xchg(&dpu_enc->frame_done_timeout_ms, 0))
+ 		DPU_ERROR("enc%d timeout pending\n", drm_enc->base.id);
+ 	timer_delete_sync(&dpu_enc->frame_done_timer);
++	dpu_encoder_retire_stopped_frame(dpu_enc);
+ 
+ 	dpu_encoder_resource_control(drm_enc, DPU_ENC_RC_EVENT_STOP);
+ 

@@ -1,0 +1,30 @@
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
+index 761286c7a538456f9cb45598acd0d361f0abd12c..7ba2301eb9b5c379503102546a70538c27b26f90 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
+@@ -1113,6 +1113,8 @@ static int dpu_plane_atomic_check_sspp(struct drm_plane *plane,
+ {
+ 	struct drm_plane_state *new_plane_state =
+ 		drm_atomic_get_new_plane_state(state, plane);
++	const struct dpu_plane_state *old =
++		to_dpu_plane_state(drm_atomic_get_old_plane_state(state, plane));
+ 	struct dpu_plane *pdpu = to_dpu_plane(plane);
+ 	struct dpu_plane_state *pstate = to_dpu_plane_state(new_plane_state);
+ 
+@@ -1129,6 +1131,16 @@ static int dpu_plane_atomic_check_sspp(struct drm_plane *plane,
+ 		pipe_cfg = &pstate->pipe_cfg[i];
+ 		if (!drm_rect_width(&pipe_cfg->src_rect))
+ 			continue;
++		/*
++		 * VBIF priority belongs to the physical XIN. A virtual plane
++		 * can move from DMA to VIG, or gain a second SSPP, without
++		 * changing its CRTC mode or real-time classification.
++		 */
++		if (dpu_use_virtual_planes &&
++		    (!old->base.visible || !drm_rect_width(&old->pipe_cfg[i].src_rect) ||
++		     old->pipe[i].sspp != pipe->sspp))
++			pstate->needs_qos_remap = true;
++
+ 		DPU_DEBUG_PLANE(pdpu, "pipe %d is in use, validate it\n", i);
+ 		ret = dpu_plane_atomic_check_pipe(pdpu, pipe, pipe_cfg,
+ 						  &crtc_state->adjusted_mode,

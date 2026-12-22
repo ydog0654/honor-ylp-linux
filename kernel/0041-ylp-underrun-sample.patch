@@ -1,0 +1,138 @@
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+index 1d2d38fe68248cdf385634c726018a904a46a9a6..729b1dce3d9459fbbee3fecf3d8d5b7f893e9f32 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+@@ -171,6 +171,7 @@ enum dpu_enc_rc_states {
+  *				clks and resources after IDLE_TIMEOUT time.
+  * @topology:                   topology of the display
+  * @idle_timeout:		idle timeout duration in milliseconds
++ * @last_video_flush_ns: Timestamp just before the master video flush
+  * @wide_bus_en:		wide bus is enabled on this interface
+  * @dsc:			drm_dsc_config pointer, for DSC-enabled encoders
+  * @dsc_configured:		true once DSC registers are programmed for active video mode
+@@ -215,6 +216,7 @@ struct dpu_encoder_virt {
+ 	struct msm_display_topology topology;
+ 
+ 	u32 idle_timeout;
++	u64 last_video_flush_ns;
+ 
+ 	bool wide_bus_en;
+ 
+@@ -1647,6 +1649,44 @@ void dpu_encoder_vblank_callback(struct drm_encoder *drm_enc,
+ 	DPU_ATRACE_END("encoder_vblank_callback");
+ }
+ 
++static void dpu_encoder_report_video_underrun(struct dpu_encoder_phys *phys)
++{
++	struct dpu_hw_intf *intf = phys->hw_intf;
++	int count = atomic_read(&phys->underrun_cnt);
++
++#ifdef CONFIG_DRM_MSM_YLP_DAILYUSE
++	struct dpu_encoder_virt *enc = to_dpu_encoder_virt(phys->parent);
++	struct dpu_hw_intr *intr = phys->dpu_kms->hw_intr;
++
++	if (enc->disp_info.intf_type == INTF_DSI && enc->num_phys_encs == 2 &&
++	    intf->ops.get_status) {
++		static DEFINE_RATELIMIT_STATE(rs, DEFAULT_RATELIMIT_INTERVAL,
++					      DEFAULT_RATELIMIT_BURST);
++		struct dpu_hw_intf_status st = {};
++		u64 last, now;
++		s64 age;
++		int rc;
++
++		if (!__ratelimit(&rs))
++			return;
++
++		last = READ_ONCE(enc->last_video_flush_ns);
++		now = ktime_get_ns();
++		age = last && now >= last ? (s64)div_u64(now - last, NSEC_PER_USEC) : -1;
++		rc = READ_ONCE(enc->rc_state);
++		/* The line is sampled at service time, not latched at the fault. */
++		intf->ops.get_status(intf, &st);
++		printk_deferred(KERN_ERR "video underrun intf=%d count=%d irq=%u mask=%08x en=%u frame=%u line=%u rc_state=%d flush_us=%lld pending=%d\n",
++				intf->idx - INTF_0, count, intr->dispatch_id,
++				intr->dispatch_mask, st.is_en, st.frame_count,
++				st.line_count, rc, age, atomic_read(&phys->pending_kickoff_cnt));
++		return;
++	}
++#endif
++	DPU_ERROR_RATELIMITED("video underrun intf=%d count=%d\n",
++			      intf->idx - INTF_0, count);
++}
++
+ /**
+  * dpu_encoder_underrun_callback - Notify virtual encoder of underrun IRQ reception
+  * @drm_enc:    Pointer to drm encoder structure
+@@ -1661,6 +1701,8 @@ void dpu_encoder_underrun_callback(struct drm_encoder *drm_enc,
+ 
+ 	DPU_ATRACE_BEGIN("encoder_underrun_callback");
+ 	atomic_inc(&phy_enc->underrun_cnt);
++	if (phy_enc->intf_mode == INTF_MODE_VIDEO)
++		dpu_encoder_report_video_underrun(phy_enc);
+ 
+ 	/* trigger dump only on the first underrun */
+ 	if (atomic_read(&phy_enc->underrun_cnt) == 1)
+@@ -1846,6 +1888,10 @@ static void _dpu_encoder_trigger_flush(struct drm_encoder *drm_enc,
+ 	if (extra_flush_bits && ctl->ops.update_pending_flush)
+ 		ctl->ops.update_pending_flush(ctl, extra_flush_bits);
+ 
++#ifdef CONFIG_DRM_MSM_YLP_DAILYUSE
++	if (phys == dpu_enc->cur_master && phys->intf_mode == INTF_MODE_VIDEO)
++		WRITE_ONCE(dpu_enc->last_video_flush_ns, ktime_get_ns());
++#endif
+ 	ctl->ops.trigger_flush(ctl);
+ 
+ 	if (ctl->ops.get_pending_flush)
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
+index 5e9ddcd8767bd7d59c476fce9bf958b883d2ecbc..7e17725cd182eb36741ff2c611a873e9d70e0c09 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
+@@ -414,9 +414,6 @@ static void dpu_encoder_phys_vid_underrun_irq(void *arg)
+ 	struct dpu_encoder_phys *phys_enc = arg;
+ 
+ 	dpu_encoder_underrun_callback(phys_enc->parent, phys_enc);
+-	DPU_ERROR_RATELIMITED("video underrun intf=%d count=%d\n",
+-			      phys_enc->hw_intf->idx - INTF_0,
+-			      atomic_read(&phys_enc->underrun_cnt));
+ }
+ 
+ static bool dpu_encoder_phys_vid_needs_single_flush(
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_interrupts.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_interrupts.c
+index 606278c19ca4008dca0d7461b674eb7a94ed761e..08db5dfe90e1ec37e6c47d366f9177e23136665c 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_interrupts.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_interrupts.c
+@@ -363,6 +363,11 @@ irqreturn_t dpu_core_irq(struct msm_kms *kms)
+ 		if (!irq_status)
+ 			continue;
+ 
++#ifdef CONFIG_DRM_MSM_YLP_DAILYUSE
++		/* Preserve the enabled sample before the loop consumes its bits. */
++		intr->dispatch_mask = irq_status;
++		intr->dispatch_id++;
++#endif
+ 		/*
+ 		 * Search through matching intr status.
+ 		 */
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_interrupts.h b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_interrupts.h
+index 142358a105c5958ed991ef302087520e5a74d38c..21ec360e17ae827db8a47ad702c03df90430947d 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_interrupts.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_interrupts.h
+@@ -53,14 +53,16 @@ struct dpu_hw_intr_entry {
+  * @hw:               virtual address mapping
+  * @ops:              function pointer mapping for IRQ handling
+  * @cache_irq_mask:   array of IRQ enable masks reg storage created during init
+- * @save_irq_status:  array of IRQ status reg storage created during init
++ * @dispatch_mask:    Enabled status before individual callbacks, under irq_lock
++ * @dispatch_id:      Sequence of nonempty IRQ register samples
+  * @irq_lock:         spinlock for accessing IRQ resources
+  * @irq_cb_tbl:       array of IRQ callbacks
+  */
+ struct dpu_hw_intr {
+ 	struct dpu_hw_blk_reg_map hw;
+ 	u32 cache_irq_mask[MDP_INTR_MAX];
+-	u32 *save_irq_status;
++	u32 dispatch_mask;
++	u32 dispatch_id;
+ 	spinlock_t irq_lock;
+ 	unsigned long irq_mask;
+ 	const struct dpu_intr_reg *intr_set;

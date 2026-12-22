@@ -19,7 +19,7 @@ tools/build.sh "$work/linux" "$work/obj" check
 tools/build.sh "$work/linux" "$work/obj" full
 ```
 
-- `prepare.sh` 按[清单](../kernel/series)重放 36 个补丁，复制板级 DTS，并核对 [447 个文件的摘要](../kernel/files.sha256)。
+- `prepare.sh` 按[清单](../kernel/series)重放 48 个补丁，复制板级 DTS，并核对 [448 个文件的摘要](../kernel/files.sha256)。
 - `test.sh` 在主机上用临时文件、模拟事件和本地套接字运行 6 个脚本，不连接平板。
 - `check` 编译 41 个内核对象和基础 DTB，另用临时双无线组合检查供电接线。`full` 继续链接内核、34 个树内模块和 2 个外部 Pogo 模块。
 - 离开内核构建环境后可用 `nix-instantiate nixos -A rootfs` 求值最小 NixOS。该示例不启动桌面、远程登录或平板专属服务。
@@ -32,7 +32,9 @@ tools/build.sh "$work/linux" "$work/obj" full
 
 ## 双路显示验收
 
-2026-12-23，机主确认集成版在 3200×2136 下完成 120 → 165 → 120 Hz 切换，启动及桌面观察期间未见彩条。两路均未记录欠载或显示提交超时。[八项补丁](sources.md#display-changes)涵盖多平面取数、ICC 投票、QoS、消隐预取、停扫顺序和错误诊断。165 Hz 桌面阶段约 44 秒，长期稳定性和早期偶发彩条的根因仍待观察。[两档参数与验收范围](hardware.md#dual-dsi-display)。
+2026-12-23，机主确认集成版在 3200×2136 下完成 120 → 165 → 120 Hz 切换，启动及桌面观察期间未见彩条。两路均未记录欠载或显示提交超时。[0030–0037 八项补丁](sources.md#display-changes)涵盖多平面取数、ICC 投票、QoS、消隐预取、停扫顺序和错误诊断。165 Hz 桌面阶段约 44 秒，长期稳定性和早期偶发彩条的根因仍待观察。[两档参数与验收范围](hardware.md#dual-dsi-display)。
+
+同次启动稍后在 165 Hz 下，两路接口各记录 13 次欠载。最后一次记录早于当时观察到的系统监视器进程，无法归因于资源曲线页。锁屏转黑时也有彩条反馈。[0038–0049](sources.md#display-changes) 补齐共享 CTL、停扫、IRQ、VBIF、光标提交和帧计数处理。主机及 AArch64 用户态回放验证了构造的错误顺序。新增补丁尚未实机验收，彩条根因仍未确认。
 
 ## Linux 7.4 正式版集成验收
 

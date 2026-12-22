@@ -5,7 +5,7 @@
 ## Dual DSI display
 
 On 2026-12-23 the owner accepted a 3200 × 2136 display run on the integrated
-YLP-W00 VB with [the eight display patches](sources.md#display-changes).
+YLP-W00 VB with [display patches 0030–0037](sources.md#display-changes).
 The desktop selected 165 Hz after startup. The owner returned to 120 Hz.
 The public base device tree still uses the inherited framebuffer.
 
@@ -23,14 +23,29 @@ Neither actual DDR latency nor FIFO occupancy was measured.
 
 With the first six patches, both interfaces reported an underrun during
 the switch. The owner also saw corruption at a steady 165 Hz without a
-matching error report. Video idle could then mask underruns. The last two
-patches defer shared teardown until the master stop wait finishes and keep
+matching error report. Video idle could then mask underruns. Patches 0036 and 0037
+defer shared teardown until the master stop wait finishes and keep
 underrun reporting active while video scans during idle.
 
 The owner saw no corruption in the follow-up run. The kernel log through
 74.94 seconds contained no display underruns, DSI errors or display commit
 timeouts. About 44 seconds elapsed at 165 Hz. The run did not isolate the
 cause of the earlier artifacts or establish long-term reliability.
+
+Later in that boot, each interface recorded 13 underruns at a steady
+165 Hz. The last recorded underrun preceded the observed System Monitor
+process. The counters stayed unchanged during the next observation on the
+Resources tab. The owner also reported artifacts during screen blanking.
+Those observations do not identify a trigger or a count of corrupted frames.
+
+[Display patches 0038–0049](sources.md#display-changes) have offline
+coverage only. On the integration tree, host and AArch64 user-mode tests
+exercised extracted driver functions with simulated registers and interrupts.
+Delaying a cursor timer across a state swap produced three mismatches across
+three constructed cases before the handoff fix and none afterwards.
+With a delayed VSYNC and a second shared flush, the master pending count
+after the last latch fell from one to zero. Neither sequence was traced
+on the tablet. The cause of the observed artifacts remains open.
 
 ## Linux 7.4 · 2026-12-22
 

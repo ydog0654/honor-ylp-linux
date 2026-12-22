@@ -1,0 +1,129 @@
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+index 729b1dce3d9459fbbee3fecf3d8d5b7f893e9f32..9b22d76b168e86043e1a0b9857a2c9a525835366 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+@@ -1444,7 +1444,7 @@ static bool dpu_encoder_video_running(struct dpu_encoder_virt *enc)
+ 	return false;
+ }
+ 
+-static void dpu_encoder_disable_phys(struct dpu_encoder_virt *enc)
++static int dpu_encoder_disable_phys(struct dpu_encoder_virt *enc)
+ {
+ 	struct dpu_encoder_phys *master = enc->cur_master;
+ 	struct dpu_encoder_phys *slave = enc->cur_slave;
+@@ -1452,16 +1452,16 @@ static void dpu_encoder_disable_phys(struct dpu_encoder_virt *enc)
+ 	if (master && slave && enc->disp_info.intf_type == INTF_DSI &&
+ 	    master->intf_mode == INTF_MODE_VIDEO && slave->intf_mode == INTF_MODE_VIDEO &&
+ 	    master->hw_ctl && master->hw_ctl == slave->hw_ctl &&
+-	    of_machine_is_compatible("honor,ylp-w00")) {
+-		dpu_encoder_phys_vid_disable_pair(master, slave);
+-		return;
+-	}
++	    of_machine_is_compatible("honor,ylp-w00"))
++		return dpu_encoder_phys_vid_disable_pair(master, slave);
+ 
+ 	if (slave && slave->ops.disable)
+ 		slave->ops.disable(slave);
+ 
+ 	if (master && master->ops.disable)
+ 		master->ops.disable(master);
++
++	return 0;
+ }
+ 
+ static void dpu_encoder_virt_atomic_disable(struct drm_encoder *drm_enc,
+@@ -1470,6 +1470,7 @@ static void dpu_encoder_virt_atomic_disable(struct drm_encoder *drm_enc,
+ 	struct dpu_encoder_virt *dpu_enc = NULL;
+ 	struct drm_crtc *crtc;
+ 	struct drm_crtc_state *old_state = NULL;
++	int ret;
+ 
+ 	dpu_enc = to_dpu_encoder_virt(drm_enc);
+ 	DPU_DEBUG_ENC(dpu_enc, "\n");
+@@ -1496,11 +1497,14 @@ static void dpu_encoder_virt_atomic_disable(struct drm_encoder *drm_enc,
+ 
+ 	dpu_encoder_resource_control(drm_enc, DPU_ENC_RC_EVENT_PRE_STOP);
+ 
+-	dpu_encoder_disable_phys(dpu_enc);
++	ret = dpu_encoder_disable_phys(dpu_enc);
++	if (ret && crtc && !to_dpu_crtc(crtc)->flush_error)
++		to_dpu_crtc(crtc)->flush_error = ret;
+ 
+ 	if (crtc && dpu_encoder_video_running(dpu_enc)) {
+ 		DPU_ERROR_ENC(dpu_enc, "timing engine still active after disable\n");
+-		to_dpu_crtc(crtc)->flush_error = -ETIMEDOUT;
++		if (!to_dpu_crtc(crtc)->flush_error)
++			to_dpu_crtc(crtc)->flush_error = -ETIMEDOUT;
+ 	}
+ 
+ 	/* after phys waits for frame-done, should be no more frames pending */
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys.h b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys.h
+index 6dc2528945656721b5c2ec612db1da5426a59e76..a90696de4b1d82db7c1c981083bf10d3c2e271e9 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys.h
+@@ -293,8 +293,8 @@ struct dpu_encoder_wait_info {
+ 	s64 timeout_ms;
+ };
+ 
+-void dpu_encoder_phys_vid_disable_pair(struct dpu_encoder_phys *master,
+-				       struct dpu_encoder_phys *slave);
++int dpu_encoder_phys_vid_disable_pair(struct dpu_encoder_phys *master,
++				      struct dpu_encoder_phys *slave);
+ 
+ struct dpu_encoder_phys *dpu_encoder_phys_vid_init(struct drm_device *dev,
+ 		struct dpu_enc_phys_init_params *p);
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
+index 7e17725cd182eb36741ff2c611a873e9d70e0c09..9127630484a11e9c1da09586e577f03f1f8c4863 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
+@@ -684,23 +684,39 @@ static void dpu_encoder_phys_vid_disable(struct dpu_encoder_phys *phys_enc)
+  * tears down DSC. The slave has no vblank wait of its own. Keep the old
+  * frame intact through the master's existing stop/latch wait.
+  */
+-void dpu_encoder_phys_vid_disable_pair(struct dpu_encoder_phys *master,
+-				       struct dpu_encoder_phys *slave)
++static bool dpu_encoder_phys_vid_stopped(struct dpu_encoder_phys *phys)
++{
++	struct dpu_hw_intf_status status = {};
++
++	if (!phys->hw_intf->ops.get_status)
++		return false;
++
++	phys->hw_intf->ops.get_status(phys->hw_intf, &status);
++	if (status.is_en)
++		DPU_ERROR_VIDENC(phys, "timing engine still active before CTL cleanup\n");
++
++	return !status.is_en;
++}
++
++int dpu_encoder_phys_vid_disable_pair(struct dpu_encoder_phys *master,
++				      struct dpu_encoder_phys *slave)
+ {
+ 	bool stop_slave = dpu_encoder_phys_vid_request_stop(slave);
+ 	bool stop_master = dpu_encoder_phys_vid_request_stop(master);
++	int ret = 0;
+ 
+-	if (stop_master && stop_slave) {
++	/* A master vblank alone cannot confirm the slave has latched STOP. */
++	if (!stop_master || !stop_slave)
++		ret = -EIO;
++	else if (!dpu_encoder_phys_vid_stopped(master) ||
++		 !dpu_encoder_phys_vid_stopped(slave))
++		ret = -ETIMEDOUT;
++	else
+ 		dpu_encoder_helper_ctl_cleanup(master, slave);
+-		slave->enable_state = DPU_ENC_DISABLED;
+-		master->enable_state = DPU_ENC_DISABLED;
+-		return;
+-	}
+ 
+-	if (stop_slave)
+-		dpu_encoder_phys_vid_cleanup(slave);
+-	if (stop_master)
+-		dpu_encoder_phys_vid_cleanup(master);
++	slave->enable_state = DPU_ENC_DISABLED;
++	master->enable_state = DPU_ENC_DISABLED;
++	return ret;
+ }
+ 
+ static void dpu_encoder_phys_vid_handle_post_kickoff(

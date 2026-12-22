@@ -1,0 +1,161 @@
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
+index bdb4c6573f422a9d69aa108945f66d33a9b3ecc9..c97b62fcec3a49d931b62038397d1d5b8ef63863 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
+@@ -1176,6 +1176,12 @@ int dpu_crtc_commit_kickoff(struct drm_crtc *crtc)
+ 
+ 	DPU_ATRACE_BEGIN("crtc_commit");
+ 
++	drm_for_each_encoder_mask(encoder, crtc->dev, crtc->state->encoder_mask) {
++		ret = dpu_encoder_prepare_video_irq(encoder);
++		if (ret)
++			goto end;
++	}
++
+ 	if (drm_crtc_in_clone_mode(crtc->state)) {
+ 		ret = dpu_crtc_kickoff_clone_mode(crtc);
+ 		if (ret)
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+index 9b22d76b168e86043e1a0b9857a2c9a525835366..10e86921c90e037f1f5ae339352b446fa5a8343e 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+@@ -909,10 +909,10 @@ static void _dpu_encoder_resource_disable(struct drm_encoder *drm_enc)
+  * wake would clear pending status and lose errors from the idle interval.
+  * Full resource disable still removes both callbacks before runtime put.
+  */
+-static void dpu_encoder_video_idle_irqs(struct drm_encoder *drm_enc, bool resume)
++static int dpu_encoder_video_idle_irqs(struct drm_encoder *drm_enc, bool resume)
+ {
+ 	struct dpu_encoder_virt *enc = to_dpu_encoder_virt(drm_enc);
+-	int i;
++	int i, ret = 0;
+ 
+ 	if (enc->disp_info.intf_type == INTF_DSI && enc->num_phys_encs == 2 &&
+ 	    enc->phys_encs[0]->intf_mode == INTF_MODE_VIDEO &&
+@@ -921,15 +921,21 @@ static void dpu_encoder_video_idle_irqs(struct drm_encoder *drm_enc, bool resume
+ 		for (i = 0; i < enc->num_phys_encs; i++) {
+ 			struct dpu_encoder_phys *phys = enc->phys_encs[i];
+ 
+-			if (phys->video_vblank_held != resume &&
+-			    !phys->ops.control_vblank_irq(phys, resume))
+-				phys->video_vblank_held = resume;
++			if (phys->video_vblank_held == resume)
++				continue;
++
++			ret = phys->ops.control_vblank_irq(phys, resume);
++			if (ret)
++				return ret;
++			phys->video_vblank_held = resume;
+ 		}
+ 	} else if (resume) {
+ 		_dpu_encoder_irq_enable(drm_enc);
+ 	} else {
+ 		_dpu_encoder_irq_disable(drm_enc);
+ 	}
++
++	return ret;
+ }
+ 
+ static int dpu_encoder_resource_control(struct drm_encoder *drm_enc,
+@@ -938,6 +944,7 @@ static int dpu_encoder_resource_control(struct drm_encoder *drm_enc,
+ 	struct dpu_encoder_virt *dpu_enc;
+ 	struct msm_drm_private *priv;
+ 	bool is_vid_mode = false;
++	int ret = 0;
+ 
+ 	if (!drm_enc || !drm_enc->dev || !drm_enc->crtc) {
+ 		DPU_ERROR("invalid parameters\n");
+@@ -973,8 +980,12 @@ static int dpu_encoder_resource_control(struct drm_encoder *drm_enc,
+ 		if (dpu_enc->rc_state == DPU_ENC_RC_STATE_ON) {
+ 			DRM_DEBUG_ATOMIC("id;%u, sw_event:%d, rc in ON state\n",
+ 				      DRMID(drm_enc), sw_event);
++			/* A failed first registration must not leave ON without VSYNC. */
++			if (dpu_enc->ylp_shared_flush && dpu_enc->cur_master &&
++			    !dpu_enc->cur_master->video_vblank_held)
++				ret = dpu_encoder_video_idle_irqs(drm_enc, true);
+ 			mutex_unlock(&dpu_enc->rc_lock);
+-			return 0;
++			return ret;
+ 		} else if (dpu_enc->rc_state != DPU_ENC_RC_STATE_OFF &&
+ 				dpu_enc->rc_state != DPU_ENC_RC_STATE_IDLE) {
+ 			DRM_DEBUG_ATOMIC("id;%u, sw_event:%d, rc in state %d\n",
+@@ -985,10 +996,15 @@ static int dpu_encoder_resource_control(struct drm_encoder *drm_enc,
+ 		}
+ 
+ 		if (is_vid_mode && dpu_enc->rc_state == DPU_ENC_RC_STATE_IDLE)
+-			dpu_encoder_video_idle_irqs(drm_enc, true);
++			ret = dpu_encoder_video_idle_irqs(drm_enc, true);
+ 		else
+ 			_dpu_encoder_resource_enable(drm_enc);
+ 
++		if (ret) {
++			mutex_unlock(&dpu_enc->rc_lock);
++			return ret;
++		}
++
+ 		dpu_enc->rc_state = DPU_ENC_RC_STATE_ON;
+ 
+ 		trace_dpu_enc_rc(DRMID(drm_enc), sw_event,
+@@ -2366,6 +2382,24 @@ void dpu_encoder_abort_kickoff(struct drm_encoder *drm_enc, int error)
+ 		dpu_encoder_phys_wb_abort(enc->cur_master, error);
+ }
+ 
++/* Restore the completion IRQ before arming any writeback job or CTL. */
++int dpu_encoder_prepare_video_irq(struct drm_encoder *drm_enc)
++{
++	struct dpu_encoder_virt *enc = to_dpu_encoder_virt(drm_enc);
++	int ret;
++
++	if (!enc->ylp_shared_flush)
++		return 0;
++	if (!enc->cur_master || !enc->enabled)
++		return -EINVAL;
++
++	ret = dpu_encoder_resource_control(drm_enc, DPU_ENC_RC_EVENT_KICKOFF);
++	if (ret)
++		return ret;
++
++	return enc->cur_master->video_vblank_held ? 0 : -EIO;
++}
++
+ /**
+  * dpu_encoder_prepare_for_kickoff - schedule double buffer flip of the ctl
+  *	path (i.e. ctl flush and start) at next appropriate time.
+@@ -2395,7 +2429,8 @@ void dpu_encoder_prepare_for_kickoff(struct drm_encoder *drm_enc)
+ 	}
+ 	DPU_ATRACE_END("enc_prepare_for_kickoff");
+ 
+-	dpu_encoder_resource_control(drm_enc, DPU_ENC_RC_EVENT_KICKOFF);
++	if (!dpu_enc->ylp_shared_flush)
++		dpu_encoder_resource_control(drm_enc, DPU_ENC_RC_EVENT_KICKOFF);
+ 
+ 	/* if any phys needs reset, reset all phys, in-order */
+ 	if (needs_hw_reset) {
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.h b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.h
+index bd4b3f7cbf6d8c9bde5587b4781a45ab84c697e2..09066073f57636ca212cbc2eb5fd484eba15cc23 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.h
+@@ -47,6 +47,7 @@ void dpu_encoder_toggle_vblank_for_crtc(struct drm_encoder *encoder,
+ int dpu_encoder_wait_for_reset(struct drm_encoder *encoder);
+ int dpu_encoder_idle_writeback(struct drm_encoder *encoder);
+ void dpu_encoder_abort_kickoff(struct drm_encoder *encoder, int error);
++int dpu_encoder_prepare_video_irq(struct drm_encoder *encoder);
+ void dpu_encoder_prepare_for_kickoff(struct drm_encoder *encoder);
+ 
+ void dpu_encoder_trigger_kickoff_pending(struct drm_encoder *encoder);
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
+index 9127630484a11e9c1da09586e577f03f1f8c4863..55125a07f1171465d8a4b676910a68971071becb 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
+@@ -760,9 +760,8 @@ static void dpu_encoder_phys_vid_irq_enable(struct dpu_encoder_phys *phys_enc)
+ 
+ 	if (!phys_enc->video_vblank_held) {
+ 		ret = dpu_encoder_phys_vid_control_vblank_irq(phys_enc, true);
+-		if (ret)
+-			return;
+-		phys_enc->video_vblank_held = true;
++		if (!ret)
++			phys_enc->video_vblank_held = true;
+ 	}
+ 
+ 	if (!phys_enc->underrun_registered) {

@@ -1,0 +1,204 @@
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
+index 68232def98d66b8509aaa1e955a3eb55f32e6d07..5fce58d85a8d1ba6de150e91eb15cd8e440e55bb 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
+@@ -1225,6 +1225,24 @@ static void dpu_kms_wait_flush(struct msm_kms *kms, unsigned crtc_mask)
+ 	}
+ }
+ 
++static int dpu_kms_recheck_commit(struct msm_kms *kms, struct drm_crtc *crtc)
++{
++	struct dpu_crtc *c = to_dpu_crtc(crtc);
++	int ret;
++
++	if (!READ_ONCE(c->recheck_flush))
++		return 0;
++
++	ret = dpu_kms_wait_for_commit_done(kms, crtc);
++	if (!ret)
++		ret = dpu_crtc_wait_for_reset(crtc);
++#ifdef CONFIG_DRM_MSM_YLP_FIRST_SCANOUT
++	if (!ret)
++		ret = ylp_dsi_kick_error(kms->dsi[0], c->panel_bridge);
++#endif
++	return ret;
++}
++
+ static int dpu_kms_reserve_commit(struct msm_kms *kms, struct drm_atomic_commit *state)
+ {
+ 	struct drm_crtc_state *new_state;
+@@ -1241,13 +1259,7 @@ static int dpu_kms_reserve_commit(struct msm_kms *kms, struct drm_atomic_commit
+ 			continue;
+ 
+ 		mutex_lock(&kms->commit_lock[drm_crtc_index(crtc)]);
+-		ret = dpu_kms_wait_for_commit_done(kms, crtc);
+-		if (!ret)
+-			ret = dpu_crtc_wait_for_reset(crtc);
+-#ifdef CONFIG_DRM_MSM_YLP_FIRST_SCANOUT
+-		if (!ret)
+-			ret = ylp_dsi_kick_error(kms->dsi[0], to_dpu_crtc(crtc)->panel_bridge);
+-#endif
++		ret = dpu_kms_recheck_commit(kms, crtc);
+ 		mutex_unlock(&kms->commit_lock[drm_crtc_index(crtc)]);
+ 		if (ret)
+ 			return ret;
+@@ -1818,6 +1830,7 @@ static const struct msm_kms_funcs kms_funcs = {
+ 	.irq             = dpu_core_irq,
+ 	.acquire_commit  = dpu_kms_enable_commit,
+ 	.reserve_commit  = dpu_kms_reserve_commit,
++	.recheck_commit  = dpu_kms_recheck_commit,
+ 	.cancel_commit   = dpu_core_perf_cancel,
+ 	.prepare_commit  = dpu_kms_prepare_commit,
+ 	.retain_scanout  = dpu_plane_retain_scanout,
+diff --git a/drivers/gpu/drm/msm/msm_atomic.c b/drivers/gpu/drm/msm/msm_atomic.c
+index 15a262fc8c2033e8477dba810fc3d1f215b005fa..34217c763755c7726fb6db26f4ca164348b77440 100644
+--- a/drivers/gpu/drm/msm/msm_atomic.c
++++ b/drivers/gpu/drm/msm/msm_atomic.c
+@@ -61,12 +61,20 @@ static void unlock_crtcs(struct msm_kms *kms, unsigned int crtc_mask)
+ 
+ static void msm_atomic_async_commit(struct msm_kms *kms, int crtc_idx)
+ {
++	struct msm_pending_timer *timer = &kms->pending_timers[crtc_idx];
+ 	unsigned crtc_mask = BIT(crtc_idx);
+ 
+ 	trace_msm_atomic_async_commit_start(crtc_mask);
+ 
+ 	lock_crtcs(kms, crtc_mask);
+ 
++	/* Do not flush the old registers against a newly swapped state. */
++	if (timer->swap_pending) {
++		timer->expired = true;
++		unlock_crtcs(kms, crtc_mask);
++		goto out;
++	}
++
+ 	if (!test_and_clear_bit(crtc_idx, &kms->pending_crtc_mask)) {
+ 		unlock_crtcs(kms, crtc_mask);
+ 		goto out;
+@@ -184,6 +192,46 @@ static unsigned get_crtc_mask(struct drm_atomic_commit *state)
+ 	return mask;
+ }
+ 
++/*
++ * The preceding nonblocking tail can still fail after reserve_commit.
++ * Recheck under the same locks as deferred cursor flushes, after the DRM
++ * hw_done waits but before publishing state or switching off the light.
++ */
++int msm_atomic_prepare_swap(struct msm_kms *kms, struct drm_atomic_commit *state,
++			    int (*pre_blank)(struct drm_atomic_commit *state))
++{
++	unsigned int mask = get_crtc_mask(state);
++	struct drm_crtc_state *new_state;
++	struct drm_crtc *crtc;
++	int i, ret;
++
++	lock_crtcs(kms, mask);
++	if (kms->funcs->recheck_commit) {
++		for_each_new_crtc_in_state(state, crtc, new_state, i) {
++			if (!new_state->active || drm_atomic_crtc_needs_modeset(new_state))
++				continue;
++			ret = kms->funcs->recheck_commit(kms, crtc);
++			if (ret)
++				goto out;
++		}
++	}
++
++	ret = pre_blank(state);
++	if (ret)
++		goto out;
++
++	/* From here DRM cannot abort the swap. The next tail owns the handoff. */
++	for_each_crtc_mask(kms->dev, crtc, mask) {
++		unsigned int idx = drm_crtc_index(crtc);
++
++		if (test_bit(idx, &kms->pending_crtc_mask))
++			kms->pending_timers[idx].swap_pending = true;
++	}
++out:
++	unlock_crtcs(kms, mask);
++	return ret;
++}
++
+ int msm_atomic_check(struct drm_device *dev, struct drm_atomic_commit *state)
+ {
+ 	struct msm_drm_private *priv = dev->dev_private;
+@@ -233,6 +281,16 @@ void msm_atomic_commit_tail(struct drm_atomic_commit *state)
+ 	 * completed:
+ 	 */
+ 	lock_crtcs(kms, crtc_mask);
++	for_each_crtc_mask(kms->dev, crtc, crtc_mask) {
++		struct msm_pending_timer *timer = &kms->pending_timers[drm_crtc_index(crtc)];
++
++		timer->swap_pending = false;
++		/* An expired deadline must be serviced by this tail, not rearmed. */
++		if (timer->expired) {
++			timer->expired = false;
++			async = false;
++		}
++	}
+ 	trace_msm_atomic_wait_flush_start(crtc_mask);
+ 	kms->funcs->wait_flush(kms, crtc_mask);
+ 	trace_msm_atomic_wait_flush_finish(crtc_mask);
+diff --git a/drivers/gpu/drm/msm/msm_kms.c b/drivers/gpu/drm/msm/msm_kms.c
+index 04ed45093a4e996c1b7fae2205c7f2de37e9e40f..51fb2bd90c13c892dca0709fc589e08f87596f31 100644
+--- a/drivers/gpu/drm/msm/msm_kms.c
++++ b/drivers/gpu/drm/msm/msm_kms.c
+@@ -70,7 +70,7 @@ static const struct drm_mode_config_funcs mode_config_funcs = {
+ /* A void bridge disable cannot stop the timing engine from being shut
+  * down with the backlight on. Only blank for a real panel disable.
+  */
+-static int msm_panel_pre_swap(struct drm_atomic_commit *state)
++static int msm_panel_pre_blank(struct drm_atomic_commit *state)
+ {
+ 	struct msm_drm_private *priv = state->dev->dev_private;
+ 	struct msm_kms *kms = priv->kms;
+@@ -90,9 +90,15 @@ static int msm_panel_pre_swap(struct drm_atomic_commit *state)
+ 	    !drm_atomic_crtc_needs_modeset(new))
+ 		return 0;
+ 
+-	guard(mutex)(&kms->commit_lock[drm_crtc_index(crtc)]);
+ 	return ylp_w00_pre_blank(bridge);
+ }
++
++static int msm_panel_pre_swap(struct drm_atomic_commit *state)
++{
++	struct msm_drm_private *priv = state->dev->dev_private;
++
++	return msm_atomic_prepare_swap(priv->kms, state, msm_panel_pre_blank);
++}
+ #endif
+ 
+ static const struct drm_mode_config_helper_funcs mode_config_helper_funcs = {
+diff --git a/drivers/gpu/drm/msm/msm_kms.h b/drivers/gpu/drm/msm/msm_kms.h
+index 43c57b361d3cd8c21f07f02546d92dd1d25c0420..2e739aa600175d159a313c45e8d43243a9e6d17a 100644
+--- a/drivers/gpu/drm/msm/msm_kms.h
++++ b/drivers/gpu/drm/msm/msm_kms.h
+@@ -61,6 +61,8 @@ struct msm_kms_funcs {
+ 	 */
+ 	int (*acquire_commit)(struct msm_kms *kms);
+ 	int (*reserve_commit)(struct msm_kms *kms, struct drm_atomic_commit *state);
++	/* Called with commit_lock held after waiting for the preceding hw_done. */
++	int (*recheck_commit)(struct msm_kms *kms, struct drm_crtc *crtc);
+ 	void (*cancel_commit)(struct msm_kms *kms, struct drm_atomic_commit *state);
+ 	void (*enable_commit)(struct msm_kms *kms);
+ 	void (*disable_commit)(struct msm_kms *kms);
+@@ -134,6 +136,9 @@ struct msm_pending_timer {
+ 	struct kthread_worker *worker;
+ 	struct msm_kms *kms;
+ 	unsigned crtc_idx;
++	/* Protected by this CRTC's commit_lock. */
++	bool swap_pending;
++	bool expired;
+ };
+ 
+ /* Commit/Event thread specific structure */
+@@ -231,6 +236,9 @@ static inline void msm_kms_destroy(struct msm_kms *kms)
+ 	drm_for_each_crtc_reverse(crtc, dev) \
+ 		for_each_if (drm_crtc_mask(crtc) & (crtc_mask))
+ 
++int msm_atomic_prepare_swap(struct msm_kms *kms, struct drm_atomic_commit *state,
++			    int (*pre_blank)(struct drm_atomic_commit *state));
++
+ int msm_drm_kms_init(struct device *dev, const struct drm_driver *drv);
+ void msm_drm_kms_post_init(struct device *dev);
+ void msm_drm_kms_unregister(struct device *dev);

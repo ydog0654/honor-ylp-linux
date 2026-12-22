@@ -1,0 +1,77 @@
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+index fcb80d34b285b928e200e0f588c91beee56d6550..9819ed1ff8f7ea3f83ff97559b029feeb504ad01 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+@@ -162,6 +162,7 @@ enum dpu_enc_rc_states {
+  * 				done timeouts
+  * @frame_done_timer:		watchdog timer for frame done event
+  * @disp_info:			local copy of msm_display_info struct
++ * @ylp_crtc_vblank_held: DRM worker owns a master VSYNC reference under rc_lock
+  * @ylp_shared_flush: Bonded video uses one CTL and a master vblank.
+  * @idle_pc_supported:		indicate if idle power collaps is supported
+  * @rc_lock:			resource control mutex lock to protect
+@@ -209,6 +210,7 @@ struct dpu_encoder_virt {
+ 	struct msm_display_info disp_info;
+ 
+ 	bool ylp_shared_flush;
++	bool ylp_crtc_vblank_held;
+ 	bool idle_pc_supported;
+ 	struct mutex rc_lock;
+ 	enum dpu_enc_rc_states rc_state;
+@@ -1755,6 +1757,23 @@ void dpu_encoder_underrun_callback(struct drm_encoder *drm_enc,
+ 	DPU_ATRACE_END("encoder_underrun_callback");
+ }
+ 
++/*
++ * MSM queues DRM vblank changes on a worker. A queued disable can miss
++ * the old CRTC after detach, or arrive after the encoder has re-enabled
++ * its own VSYNC. Keep the two owners separate across these transitions.
++ */
++static void dpu_encoder_ylp_crtc_vblank(struct dpu_encoder_virt *enc, bool enable)
++{
++	struct dpu_encoder_phys *master = enc->cur_master;
++
++	lockdep_assert_held(&enc->rc_lock);
++	if (!master || enc->ylp_crtc_vblank_held == enable)
++		return;
++
++	if (!master->ops.control_vblank_irq(master, enable))
++		enc->ylp_crtc_vblank_held = enable;
++}
++
+ /**
+  * dpu_encoder_assign_crtc - Link the encoder to the crtc it's assigned to
+  * @drm_enc:	encoder pointer
+@@ -1765,11 +1784,18 @@ void dpu_encoder_assign_crtc(struct drm_encoder *drm_enc, struct drm_crtc *crtc)
+ 	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
+ 	unsigned long lock_flags;
+ 
++	if (dpu_enc->ylp_shared_flush)
++		mutex_lock(&dpu_enc->rc_lock);
+ 	spin_lock_irqsave(&dpu_enc->enc_spinlock, lock_flags);
+ 	/* crtc should always be cleared before re-assigning */
+ 	WARN_ON(crtc && dpu_enc->crtc);
+ 	dpu_enc->crtc = crtc;
+ 	spin_unlock_irqrestore(&dpu_enc->enc_spinlock, lock_flags);
++	if (dpu_enc->ylp_shared_flush) {
++		if (!crtc)
++			dpu_encoder_ylp_crtc_vblank(dpu_enc, false);
++		mutex_unlock(&dpu_enc->rc_lock);
++	}
+ }
+ 
+ /**
+@@ -1788,6 +1814,13 @@ void dpu_encoder_toggle_vblank_for_crtc(struct drm_encoder *drm_enc,
+ 
+ 	trace_dpu_enc_vblank_cb(DRMID(drm_enc), enable);
+ 
++	if (dpu_enc->ylp_shared_flush) {
++		guard(mutex)(&dpu_enc->rc_lock);
++		if (dpu_enc->crtc == crtc)
++			dpu_encoder_ylp_crtc_vblank(dpu_enc, enable);
++		return;
++	}
++
+ 	spin_lock_irqsave(&dpu_enc->enc_spinlock, lock_flags);
+ 	if (dpu_enc->crtc != crtc) {
+ 		spin_unlock_irqrestore(&dpu_enc->enc_spinlock, lock_flags);

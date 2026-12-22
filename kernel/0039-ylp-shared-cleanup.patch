@@ -1,0 +1,173 @@
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+index 7335ccb523df301709f17804d8cc1c1ce456130a..d848913735f8ee6adfc0808b86835a99a2dbf807 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+@@ -2526,49 +2526,11 @@ static void dpu_encoder_unprep_dsc(struct dpu_encoder_virt *dpu_enc)
+ 	}
+ }
+ 
+-/**
+- * dpu_encoder_helper_phys_cleanup - helper to cleanup dpu pipeline
+- * @phys_enc: Pointer to physical encoder structure
+- */
+-void dpu_encoder_helper_phys_cleanup(struct dpu_encoder_phys *phys_enc)
++static void dpu_encoder_cleanup_path(struct dpu_encoder_phys *phys_enc)
+ {
++	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(phys_enc->parent);
+ 	struct dpu_hw_ctl *ctl = phys_enc->hw_ctl;
+-	struct dpu_hw_intf_cfg intf_cfg = { 0 };
+-	int i;
+-	struct dpu_encoder_virt *dpu_enc;
+-
+-	dpu_enc = to_dpu_encoder_virt(phys_enc->parent);
+-
+-	ctl->ops.reset(ctl);
+-
+-	dpu_encoder_helper_reset_mixers(phys_enc);
+-
+-	/*
+-	 * TODO: move the once-only operation like CTL flush/trigger
+-	 * into dpu_encoder_virt_disable() and all operations which need
+-	 * to be done per phys encoder into the phys_disable() op.
+-	 */
+-	if (phys_enc->hw_wb) {
+-		/* disable the PP block */
+-		if (phys_enc->hw_wb->ops.bind_pingpong_blk)
+-			phys_enc->hw_wb->ops.bind_pingpong_blk(phys_enc->hw_wb, PINGPONG_NONE);
+-
+-		/* mark WB flush as pending */
+-		if (ctl->ops.update_pending_flush_wb)
+-			ctl->ops.update_pending_flush_wb(ctl, phys_enc->hw_wb->idx);
+-	} else {
+-		for (i = 0; i < dpu_enc->num_phys_encs; i++) {
+-			if (dpu_enc->phys_encs[i] && phys_enc->hw_intf->ops.bind_pingpong_blk)
+-				phys_enc->hw_intf->ops.bind_pingpong_blk(
+-						dpu_enc->phys_encs[i]->hw_intf,
+-						PINGPONG_NONE);
+-
+-			/* mark INTF flush as pending */
+-			if (ctl->ops.update_pending_flush_intf)
+-				ctl->ops.update_pending_flush_intf(ctl,
+-						dpu_enc->phys_encs[i]->hw_intf->idx);
+-		}
+-	}
++	struct dpu_hw_intf_cfg intf_cfg = {};
+ 
+ 	if (phys_enc->hw_pp && phys_enc->hw_pp->ops.setup_dither)
+ 		phys_enc->hw_pp->ops.setup_dither(phys_enc->hw_pp, NULL);
+@@ -2615,12 +2577,68 @@ void dpu_encoder_helper_phys_cleanup(struct dpu_encoder_phys *phys_enc)
+ 
+ 	if (ctl->ops.reset_intf_cfg)
+ 		ctl->ops.reset_intf_cfg(ctl, &intf_cfg);
++}
++
++/* A bonded pair has two interface configurations but one reset and latch. */
++void dpu_encoder_helper_ctl_cleanup(struct dpu_encoder_phys *phys_enc,
++				    struct dpu_encoder_phys *slave)
++{
++	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(phys_enc->parent);
++	struct dpu_hw_ctl *ctl = phys_enc->hw_ctl;
++	int i, ret;
++
++	ret = ctl->ops.reset(ctl);
++	if (ret) {
++		DPU_ERROR_ENC(dpu_enc, "cleanup reset failed on CTL %d: %d\n", ctl->idx, ret);
++		if (phys_enc->intf_mode == INTF_MODE_VIDEO && phys_enc->parent->crtc) {
++			struct dpu_crtc *c = to_dpu_crtc(phys_enc->parent->crtc);
++
++			if (!c->flush_error)
++				c->flush_error = ret;
++			dpu_enc->dsc = NULL;
++			dpu_enc->dsc_configured = false;
++			return;
++		}
++	}
++
++	dpu_encoder_helper_reset_mixers(phys_enc);
++
++	if (phys_enc->hw_wb) {
++		/* disable the PP block */
++		if (phys_enc->hw_wb->ops.bind_pingpong_blk)
++			phys_enc->hw_wb->ops.bind_pingpong_blk(phys_enc->hw_wb, PINGPONG_NONE);
++
++		/* mark WB flush as pending */
++		if (ctl->ops.update_pending_flush_wb)
++			ctl->ops.update_pending_flush_wb(ctl, phys_enc->hw_wb->idx);
++	} else {
++		for (i = 0; i < dpu_enc->num_phys_encs; i++) {
++			if (dpu_enc->phys_encs[i] && phys_enc->hw_intf->ops.bind_pingpong_blk)
++				phys_enc->hw_intf->ops.bind_pingpong_blk(
++						dpu_enc->phys_encs[i]->hw_intf,
++						PINGPONG_NONE);
++
++			/* mark INTF flush as pending */
++			if (ctl->ops.update_pending_flush_intf)
++				ctl->ops.update_pending_flush_intf(ctl,
++						dpu_enc->phys_encs[i]->hw_intf->idx);
++		}
++	}
++
++	if (slave)
++		dpu_encoder_cleanup_path(slave);
++	dpu_encoder_cleanup_path(phys_enc);
+ 
+ 	ctl->ops.trigger_flush(ctl);
+ 	ctl->ops.trigger_start(ctl);
+ 	ctl->ops.clear_pending_flush(ctl);
+ }
+ 
++void dpu_encoder_helper_phys_cleanup(struct dpu_encoder_phys *phys_enc)
++{
++	dpu_encoder_helper_ctl_cleanup(phys_enc, NULL);
++}
++
+ void dpu_encoder_helper_phys_setup_cwb(struct dpu_encoder_phys *phys_enc,
+ 				       bool enable)
+ {
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys.h b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys.h
+index 92c4765f64bbbb91c95043fdcf9cda01387c1b09..9de126d3f43657c063e34d64f2515b3cd4c883d0 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys.h
+@@ -347,6 +347,8 @@ int dpu_encoder_helper_wait_for_irq(struct dpu_encoder_phys *phys_enc,
+ 		void (*func)(void *arg),
+ 		struct dpu_encoder_wait_info *wait_info);
+ 
++void dpu_encoder_helper_ctl_cleanup(struct dpu_encoder_phys *phys_enc,
++				    struct dpu_encoder_phys *slave);
+ void dpu_encoder_helper_phys_cleanup(struct dpu_encoder_phys *phys_enc);
+ 
+ void dpu_encoder_helper_phys_setup_cwb(struct dpu_encoder_phys *phys_enc,
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
+index a9024a83569d3a494cff698bf22cad8210c230fd..a949a9c87dd9e14c5e958ce39a50f947e152dc9c 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
+@@ -693,6 +693,13 @@ void dpu_encoder_phys_vid_disable_pair(struct dpu_encoder_phys *master,
+ 	bool stop_slave = dpu_encoder_phys_vid_request_stop(slave);
+ 	bool stop_master = dpu_encoder_phys_vid_request_stop(master);
+ 
++	if (stop_master && stop_slave) {
++		dpu_encoder_helper_ctl_cleanup(master, slave);
++		slave->enable_state = DPU_ENC_DISABLED;
++		master->enable_state = DPU_ENC_DISABLED;
++		return;
++	}
++
+ 	if (stop_slave)
+ 		dpu_encoder_phys_vid_cleanup(slave);
+ 	if (stop_master)
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
+index 42ce8fde798bd83054f17f23e093d661d8c58624..68232def98d66b8509aaa1e955a3eb55f32e6d07 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
+@@ -541,7 +541,10 @@ static void dpu_kms_flush_commit(struct msm_kms *kms, unsigned crtc_mask)
+ 			continue;
+ 		}
+ #endif
+-		ret = dpu_crtc_wait_for_reset(crtc);
++		/* Do not submit a new frame after failed modeset teardown. */
++		ret = to_dpu_crtc(crtc)->flush_error;
++		if (!ret)
++			ret = dpu_crtc_wait_for_reset(crtc);
+ 		if (!ret)
+ 			ret = dpu_crtc_commit_kickoff(crtc);
+ 		if (ret) {

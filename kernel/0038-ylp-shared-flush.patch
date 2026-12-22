@@ -1,0 +1,63 @@
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+index c2bee6e05400d5c3a4ef938a68dd1095ab2a2a59..7335ccb523df301709f17804d8cc1c1ce456130a 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+@@ -162,6 +162,7 @@ enum dpu_enc_rc_states {
+  * 				done timeouts
+  * @frame_done_timer:		watchdog timer for frame done event
+  * @disp_info:			local copy of msm_display_info struct
++ * @ylp_shared_flush: Bonded video uses one CTL and a master vblank.
+  * @idle_pc_supported:		indicate if idle power collaps is supported
+  * @rc_lock:			resource control mutex lock to protect
+  *				virt encoder over various state changes
+@@ -206,6 +207,7 @@ struct dpu_encoder_virt {
+ 
+ 	struct msm_display_info disp_info;
+ 
++	bool ylp_shared_flush;
+ 	bool idle_pc_supported;
+ 	struct mutex rc_lock;
+ 	enum dpu_enc_rc_states rc_state;
+@@ -1817,6 +1819,17 @@ static void _dpu_encoder_trigger_flush(struct drm_encoder *drm_enc,
+ 		return;
+ 	}
+ 
++	/*
++	 * Both interfaces have already contributed their masks to this CTL.
++	 * Only the master gets a vblank to retire the shared flush. Do not
++	 * skip slave setup, or a flush to a distinct CTL.
++	 */
++	if (dpu_enc->ylp_shared_flush && phys == dpu_enc->cur_slave &&
++	    dpu_enc->cur_master && dpu_enc->cur_master->hw_ctl == ctl &&
++	    dpu_enc->cur_master->enable_state != DPU_ENC_DISABLED &&
++	    dpu_enc->cur_master->hw_pp)
++		return;
++
+ 	pending_kickoff_cnt = dpu_encoder_phys_inc_pending(phys);
+ 
+ 	/* Return early if encoder is writeback and in clone mode */
+@@ -3061,6 +3074,9 @@ struct drm_encoder *dpu_encoder_init(struct drm_device *dev,
+ 	dpu_enc->idle_timeout = IDLE_TIMEOUT;
+ 
+ 	memcpy(&dpu_enc->disp_info, disp_info, sizeof(*disp_info));
++	dpu_enc->ylp_shared_flush = disp_info->intf_type == INTF_DSI &&
++		!disp_info->is_cmd_mode && dpu_enc->num_phys_encs == 2 &&
++		of_machine_is_compatible("honor,ylp-w00");
+ 
+ 	DPU_DEBUG_ENC(dpu_enc, "created\n");
+ 
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys.h b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys.h
+index 48b5ebd75546ac4703dcf4cb055e23795567124b..92c4765f64bbbb91c95043fdcf9cda01387c1b09 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys.h
+@@ -206,7 +206,9 @@ struct dpu_encoder_phys {
+ 
+ static inline int dpu_encoder_phys_inc_pending(struct dpu_encoder_phys *phys)
+ {
+-	atomic_inc_return(&phys->pending_ctlstart_cnt);
++	/* Video has no CTL_START callback to consume this count. */
++	if (phys->intf_mode != INTF_MODE_VIDEO)
++		atomic_inc_return(&phys->pending_ctlstart_cnt);
+ 	return atomic_inc_return(&phys->pending_kickoff_cnt);
+ }
+ 

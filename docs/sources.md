@@ -8,9 +8,9 @@ patch series, build and verification record.
 | Input | Revision |
 | --- | --- |
 | Linux v7.4 | `87b69755cfd30f028f8f8822a7f1ea88036f7d88` |
-| Linux port main | `61b3d6e4651f3b944b4129f353ea093cad2b4c7f` |
-| Integration main at export | `0bd1988e6314551c5b20eb71817a27a8b7c97fd3` |
-| Previous public snapshot | [32b89a3](https://github.com/ydog0654/honor-ylp-linux/tree/32b89a3705814aaebb60d6f061794daf8e3a3e02) |
+| Linux port main | `be599af2a8a6da1b919b5d4e2f8ad15eacb9d608` |
+| Integration main at export | `f6ee8cd70988d037572de05c49754f74bc7bf21c` |
+| Previous public snapshot | [ff2cf9b](https://github.com/ydog0654/honor-ylp-linux/tree/ff2cf9b53bdd81a0fbcb44a2554a27fa582de790) |
 
 The two port hashes identify source snapshots in separate repositories.
 Only the [upstream commit](../kernel/upstream) is needed to build this
@@ -63,7 +63,8 @@ returned from one connected cycle on [each integrated build](hardware.md).
 ### Display changes
 
 The [integrated display run](hardware.md#dual-dsi-display) covered both
-refresh rates and the return to 120 Hz. Apply the following patches in order.
+refresh rates and the return to 120 Hz through patch 0037. Patches 0038–0049
+have offline coverage only. Apply the following patches in order.
 
 | Patch | Behavior |
 | --- | --- |
@@ -75,6 +76,18 @@ refresh rates and the return to 120 Hz. Apply the following patches in order.
 | [0035](../kernel/0035-ylp-display-reporting.patch) | Report accepted ICC votes, QoS settings and fetch positions with rate limits. |
 | [0036](../kernel/0036-ylp-bonded-stop.patch) | Request both timing stops and wait on the master before either side resets the shared display pipeline. |
 | [0037](../kernel/0037-ylp-idle-underrun.patch) | Keep underrun callbacks during video idle and remove them at full stop. |
+| [0038](../kernel/0038-ylp-shared-flush.patch) | Submit a single shared video CTL flush for both halves of the panel. |
+| [0039](../kernel/0039-ylp-shared-cleanup.patch) | Reset and latch the bonded display teardown once. Report reset errors. |
+| [0040](../kernel/0040-ylp-video-irq.patch) | Preserve IRQ callback ownership on registration and removal errors. |
+| [0041](../kernel/0041-ylp-underrun-sample.patch) | Correlate underruns with interrupt samples and the last master flush. |
+| [0042](../kernel/0042-ylp-stop-status.patch) | Check that both timing engines stopped before disconnecting the shared path. |
+| [0043](../kernel/0043-ylp-idle-vsync.patch) | Require the master VSYNC interrupt before submitting a new frame after idle. |
+| [0044](../kernel/0044-ylp-frame-retire.patch) | Retire an outstanding frame when stopping after a lost final vblank. |
+| [0045](../kernel/0045-ylp-vblank-owner.patch) | Balance DRM vblank references across delayed work and CRTC detach. |
+| [0046](../kernel/0046-ylp-vbif-remap.patch) | Refresh VBIF priority mappings when a virtual plane changes its fetch pipe. |
+| [0047](../kernel/0047-ylp-cursor-pending.patch) | Claim deferred cursor work atomically across CRTC locks. |
+| [0048](../kernel/0048-ylp-atomic-handoff.patch) | Recheck late failures before state exchange and defer cursor work during the handoff. |
+| [0049](../kernel/0049-ylp-video-overlap.patch) | Keep one pending master completion when a second shared flush overtakes a delayed IRQ. |
 
 ## Earlier layers
 
@@ -94,20 +107,13 @@ preserves details of earlier tests and their original limits.
 
 ## Public verification
 
-The clean source replay used `git apply --whitespace=error` and checked
-[447 SHA-256 entries](../kernel/files.sha256). The normal build completed
-`full`, including the external modules. The `YLP_TRACE=1` build completed
-`check`. Both checked the base and dual-radio DT compositions. The two resolved configurations
-differed only in `CONFIG_YLP_SLEEP_TRACE`. The six host test scripts passed.
-The minimal NixOS root filesystem was evaluated. This export has no
-root filesystem build, full schema sweep, QEMU boot or tablet deployment
-result.
+A clean replay with `git apply --whitespace=error` matched all
+[448 SHA-256 entries](../kernel/files.sha256). Both the normal and
+`YLP_TRACE=1` ARM64 configurations passed `check`, including the base
+and dual-radio DT checks. The complete `drivers/gpu/drm/msm/` directory
+built in both configurations. All six host test scripts passed.
 
-The image and DTB hashes below identify one local build with the pinned
-shell. The source manifest is the comparison to use before building.
-
-| Public output | SHA-256 |
-| --- | --- |
-| Normal `.config` | `fed5e82ec33e7a823e5ff982d082a87bc2c1eea9d07dc7b4785c471db9034914` |
-| Normal ARM64 `Image` | `7e73456367f3f7cda40b11423bc1dac61d044ba93b6a733dd3e89c8c35309a96` |
-| Base DTB in both builds | `2a83629b064d91b282bcf8fc582b8143200bc7a28969ab255146a4a94a2ff138` |
+The [previous build record](https://github.com/ydog0654/honor-ylp-linux/blob/ff2cf9b53bdd81a0fbcb44a2554a27fa582de790/docs/sources.md#public-verification)
+contains the earlier full kernel and module build, image hashes and NixOS
+evaluation. This update did not repeat that full build, boot a VM or deploy
+the public tree to a tablet.
