@@ -1,0 +1,24 @@
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
+index 58b833f972a92ca5e1b58e167dba0d8ceb3cae7d..6ae452cabbae1e856d040091b7571c55961287d2 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
+@@ -135,7 +135,18 @@ static u64 _dpu_plane_calc_bw(const struct dpu_mdss_cfg *catalog,
+ 	vfp = mode->vsync_start - mode->vdisplay;
+ 	hw_latency_lines =  catalog->perf->min_prefill_lines;
+ 
+-	plane_bw = (u64)src_width * mode->vtotal * fps * fmt->bpp;
++	/*
++	 * SSPP unpack bpp omits chroma for planar 4:2:0 and loose P010.
++	 * Keep the existing conservative two bytes for NV12/NV21.
++	 */
++	plane_bw = (u64)src_width * mode->vtotal * fps;
++	if (fmt->pixel_format == DRM_FORMAT_P010)
++		plane_bw *= 3;
++	else if (fmt->pixel_format == DRM_FORMAT_YUV420 ||
++		 fmt->pixel_format == DRM_FORMAT_YVU420)
++		plane_bw = DIV_ROUND_UP_ULL(plane_bw * 3, 2);
++	else
++		plane_bw *= fmt->bpp;
+ 	if (src_height > dst_height)
+ 		plane_bw = mul_u64_u32_div(plane_bw, src_height, dst_height);
+ 

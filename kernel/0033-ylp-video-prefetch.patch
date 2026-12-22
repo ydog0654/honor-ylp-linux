@@ -1,0 +1,59 @@
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
+index cb32ee2ee840ebc2238427aca72fc9841915601e..8735da6169402c89fb560968f77623c1455e9df8 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
+@@ -159,6 +159,31 @@ static u32 get_vertical_total(const struct dpu_hw_intf_timing_params *timing)
+ 	return active + inactive;
+ }
+ 
++/*
++ * DPU 13 SDE budgets 40 lines at 60 Hz, scaled by refresh rate.
++ * Both YLP modes exhaust VFP. Leave its first line clear as required
++ * by delayed programmable fetch. The cached mode is still full width.
++ */
++static u32 ylp_vid_fetch_lines(struct dpu_encoder_phys *phys_enc)
++{
++	const struct drm_display_mode *mode = &phys_enc->cached_mode;
++	u32 hz = ylp_w00_mode_hz(mode);
++	u32 vfp, start, budget;
++
++	if (!hz || phys_enc->hw_intf->cap->type != INTF_DSI ||
++	    phys_enc->split_role == ENC_ROLE_SOLO ||
++	    !of_machine_is_compatible("honor,ylp-w00"))
++		return 0;
++
++	vfp = mode->vsync_start - mode->vdisplay;
++	start = mode->vtotal - mode->vsync_start;
++	budget = 40 * hz / 60;
++	if (budget <= start + 1 || vfp <= 1)
++		return 0;
++
++	return min(vfp, budget - start) - 1;
++}
++
+ /*
+  * programmable_fetch_get_num_lines:
+  *	Number of fetch lines in vertical front porch
+@@ -182,7 +207,10 @@ static u32 programmable_fetch_get_num_lines(
+ 	u32 start_of_frame_lines =
+ 	    timing->v_back_porch + timing->vsync_pulse_width;
+ 	u32 needed_vfp_lines = worst_case_needed_lines - start_of_frame_lines;
+-	u32 actual_vfp_lines = 0;
++	u32 actual_vfp_lines = ylp_vid_fetch_lines(phys_enc);
++
++	if (actual_vfp_lines)
++		return actual_vfp_lines;
+ 
+ 	/* Fetch must be outside active lines, otherwise undefined. */
+ 	if (start_of_frame_lines >= worst_case_needed_lines) {
+@@ -725,7 +753,9 @@ static int dpu_encoder_phys_vid_get_frame_count(
+ 	phys_enc->hw_intf->ops.get_status(phys_enc->hw_intf, &s);
+ 
+ 	if (s.is_prog_fetch_en && s.is_en) {
+-		fetch_start = mode.vtotal - (mode.vsync_start - mode.vdisplay);
++		u32 lines = ylp_vid_fetch_lines(phys_enc);
++
++		fetch_start = mode.vtotal - (lines ?: mode.vsync_start - mode.vdisplay);
+ 		if ((s.line_count > fetch_start) &&
+ 			(s.line_count <= mode.vtotal))
+ 			return s.frame_count + 1;

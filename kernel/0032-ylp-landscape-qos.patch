@@ -1,0 +1,154 @@
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_13_0_kaanapali.h b/drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_13_0_kaanapali.h
+index 1ee0d7556c3b666bf450276af378ee9b1a0753ea..274e568c416378cccc533138ac625391bec2d4b5 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_13_0_kaanapali.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_13_0_kaanapali.h
+@@ -445,12 +445,14 @@ static const struct dpu_perf_cfg kaanapali_perf_data = {
+ 		{.nentry = ARRAY_SIZE(sc7180_qos_nrt),
+ 		.entries = sc7180_qos_nrt
+ 		},
+-		/* TODO: macrotile-qseed is different from macrotile */
+ 	},
+ 	.cdp_cfg = {
+ 		{.rd_enable = 1, .wr_enable = 1},
+ 		{.rd_enable = 1, .wr_enable = 0}
+ 	},
++	.qseed_creq = 0x0011223366666666,
++	.landscape_safe = 0xfff0,
++	.qos_target_ns = 11160,
+ 	.clk_inefficiency_factor = 105,
+ 	.bw_inefficiency_factor = 120,
+ };
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_catalog.h b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_catalog.h
+index 8bd1a86809191bf2e4124e3a86a12486e05a6c3d..699f29bcef1ee6f10dd33f89180f5dfdd76eb248 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_catalog.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_catalog.h
+@@ -656,6 +656,9 @@ struct dpu_mdss_version {
+ 
+ /**
+  * struct dpu_perf_cfg - performance control settings
++ * @qseed_creq: optional RT request LUT when QSEED is enabled
++ * @landscape_safe: optional RT safe LUT for landscape scanout
++ * @qos_target_ns: target latency for selecting the landscape LUT
+  * @max_bw_low         low threshold of maximum bandwidth (kbps)
+  * @max_bw_high        high threshold of maximum bandwidth (kbps)
+  * @min_core_ib        minimum bandwidth for core (kbps)
+@@ -681,6 +684,9 @@ struct dpu_mdss_version {
+  * @cdp_cfg            cdp use case configurations
+  */
+ struct dpu_perf_cfg {
++	u64 qseed_creq;
++	u32 landscape_safe;
++	u32 qos_target_ns;
+ 	u32 max_bw_low;
+ 	u32 max_bw_high;
+ 	u32 min_core_ib;
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
+index 6ae452cabbae1e856d040091b7571c55961287d2..541334e7d3901dfc86b63864e045bd6218471689 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
+@@ -254,8 +254,28 @@ static int _dpu_plane_calc_fill_level(struct drm_plane *plane,
+ 	return total_fl;
+ }
+ 
++static void dpu_plane_adjust_rt_qos(const struct dpu_perf_cfg *perf,
++				    const struct drm_display_mode *mode,
++				    bool qseed, struct dpu_hw_qos_cfg *cfg)
++{
++	u32 lines_per_sec;
++
++	if (qseed && perf->qseed_creq)
++		cfg->creq_lut = perf->qseed_creq;
++
++	if (!perf->landscape_safe || mode->hdisplay <= mode->vdisplay)
++		return;
++
++	/* SDE uses the landscape entry below five pairs of scanlines. */
++	lines_per_sec = drm_mode_vrefresh(mode) * mode->vtotal;
++	if (lines_per_sec && perf->qos_target_ns < 10ULL *
++	    DIV_ROUND_UP_ULL(NSEC_PER_SEC, lines_per_sec))
++		cfg->safe_lut = perf->landscape_safe;
++}
++
+ /**
+  * _dpu_plane_set_qos_lut - set QoS LUT of the given plane
++ * @qseed: whether the scaler was enabled
+  * @plane:		Pointer to drm plane
+  * @pipe:		Pointer to software pipe
+  * @fmt:		Pointer to source buffer format
+@@ -263,10 +283,11 @@ static int _dpu_plane_calc_fill_level(struct drm_plane *plane,
+  */
+ static void _dpu_plane_set_qos_lut(struct drm_plane *plane,
+ 		struct dpu_sw_pipe *pipe,
+-		const struct msm_format *fmt, struct dpu_sw_pipe_cfg *pipe_cfg)
++		const struct msm_format *fmt, struct dpu_sw_pipe_cfg *pipe_cfg,
++		bool qseed)
+ {
+ 	struct dpu_plane *pdpu = to_dpu_plane(plane);
+-	struct dpu_hw_qos_cfg cfg;
++	struct dpu_hw_qos_cfg cfg = {};
+ 	u32 total_fl, lut_usage;
+ 
+ 	if (!pdpu->is_rt_pipe) {
+@@ -285,6 +306,10 @@ static void _dpu_plane_set_qos_lut(struct drm_plane *plane,
+ 	cfg.danger_lut = pdpu->catalog->perf->danger_lut_tbl[lut_usage];
+ 	cfg.safe_lut = pdpu->catalog->perf->safe_lut_tbl[lut_usage];
+ 
++	if (pdpu->is_rt_pipe && !(pipe_cfg->rotation & DRM_MODE_ROTATE_90))
++		dpu_plane_adjust_rt_qos(pdpu->catalog->perf,
++					&plane->state->crtc->state->adjusted_mode, qseed, &cfg);
++
+ 	if (pipe->sspp->idx != SSPP_CURSOR0 &&
+ 	    pipe->sspp->idx != SSPP_CURSOR1 &&
+ 	    pdpu->is_rt_pipe)
+@@ -536,7 +561,7 @@ static const struct dpu_csc_cfg *_dpu_plane_get_csc(struct dpu_sw_pipe *pipe,
+ 	return csc_ptr;
+ }
+ 
+-static void _dpu_plane_setup_scaler(struct dpu_sw_pipe *pipe,
++static bool _dpu_plane_setup_scaler(struct dpu_sw_pipe *pipe,
+ 		const struct msm_format *fmt, bool color_fill,
+ 		struct dpu_sw_pipe_cfg *pipe_cfg)
+ {
+@@ -577,10 +602,12 @@ static void _dpu_plane_setup_scaler(struct dpu_sw_pipe *pipe,
+ 	 * ONLY for RECT0
+ 	 */
+ 	if (pipe_hw->ops.setup_scaler &&
+-			pipe->multirect_index != DPU_SSPP_RECT_1)
+-		pipe_hw->ops.setup_scaler(pipe_hw,
+-				&scaler3_cfg,
+-				fmt);
++			pipe->multirect_index != DPU_SSPP_RECT_1) {
++		pipe_hw->ops.setup_scaler(pipe_hw, &scaler3_cfg, fmt);
++		return scaler3_cfg.enable;
++	}
++
++	return false;
+ }
+ 
+ static void _dpu_plane_color_fill_pipe(struct dpu_plane_state *pstate,
+@@ -1499,6 +1526,7 @@ static void dpu_plane_sspp_update_pipe(struct drm_plane *plane,
+ 				       int frame_rate,
+ 				       struct dpu_hw_fmt_layout *layout)
+ {
++	bool qseed;
+ 	uint32_t src_flags;
+ 	struct dpu_plane *pdpu = to_dpu_plane(plane);
+ 	struct drm_plane_state *state = plane->state;
+@@ -1524,7 +1552,7 @@ static void dpu_plane_sspp_update_pipe(struct drm_plane *plane,
+ 				pipe_cfg);
+ 	}
+ 
+-	_dpu_plane_setup_scaler(pipe, fmt, false, pipe_cfg);
++	qseed = _dpu_plane_setup_scaler(pipe, fmt, false, pipe_cfg);
+ 
+ 	if (pipe->sspp->ops.setup_multirect)
+ 		pipe->sspp->ops.setup_multirect(
+@@ -1555,7 +1583,7 @@ static void dpu_plane_sspp_update_pipe(struct drm_plane *plane,
+ 		}
+ 	}
+ 
+-	_dpu_plane_set_qos_lut(plane, pipe, fmt, pipe_cfg);
++	_dpu_plane_set_qos_lut(plane, pipe, fmt, pipe_cfg, qseed);
+ 
+ 	if (pipe->sspp->idx != SSPP_CURSOR0 &&
+ 	    pipe->sspp->idx != SSPP_CURSOR1)

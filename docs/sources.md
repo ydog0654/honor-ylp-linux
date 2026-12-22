@@ -8,9 +8,9 @@ patch series, build and verification record.
 | Input | Revision |
 | --- | --- |
 | Linux v7.4 | `87b69755cfd30f028f8f8822a7f1ea88036f7d88` |
-| Linux port main | `7c13f432e5ffe915c0c2d36b1cdb129c829bec65` |
-| Integration main at export | `6f2b8498989da9b79eb67cbd878a8337db825385` |
-| Previous public snapshot | [935e496](https://github.com/ydog0654/honor-ylp-linux/tree/935e49638fe079691dc80fa9292a21901caf3cb0) |
+| Linux port main | `61b3d6e4651f3b944b4129f353ea093cad2b4c7f` |
+| Integration main at export | `0bd1988e6314551c5b20eb71817a27a8b7c97fd3` |
+| Previous public snapshot | [32b89a3](https://github.com/ydog0654/honor-ylp-linux/tree/32b89a3705814aaebb60d6f061794daf8e3a3e02) |
 
 The two port hashes identify source snapshots in separate repositories.
 Only the [upstream commit](../kernel/upstream) is needed to build this
@@ -49,7 +49,7 @@ tree fragments are copied with the board, outside the patch sequence.
 
 ### Suspend changes
 
-The four final patches preserve the individual changes from the tested
+Patches 0026–0029 preserve the individual changes from the tested
 kernel. Their normal and error paths have offline coverage. The tablet
 returned from one connected cycle on [each integrated build](hardware.md).
 
@@ -59,6 +59,22 @@ returned from one connected cycle on [each integrated build](hardware.md).
 | [0027](../kernel/0027-ylp-spmi-wake.patch) | Reconcile a failed child unmask before enabling wake on the parent. |
 | [0028](../kernel/0028-ylp-ufs-mx-recovery.patch) | Verify the MX vote before unwinding UFS parking. Keep Hibern8 if the prerequisite remains uncertain. |
 | [0029](../kernel/0029-ylp-psci-result.patch) | Retain system-level PSCI results across idle iterations so a later iteration cannot hide the outcome. |
+
+### Display changes
+
+The [integrated display run](hardware.md#dual-dsi-display) covered both
+refresh rates and the return to 120 Hz. Apply the following patches in order.
+
+| Patch | Behavior |
+| --- | --- |
+| [0030](../kernel/0030-ylp-plane-bandwidth.patch) | Include chroma traffic for planar 4:2:0 and P010 without changing SSPP format encoding. |
+| [0031](../kernel/0031-ylp-icc-votes.patch) | Round average votes up and derive the Kaanapali peak request from aggregate demand per memory channel. |
+| [0032](../kernel/0032-ylp-landscape-qos.patch) | Select landscape SAFE and scaler CREQ independently. |
+| [0033](../kernel/0033-ylp-video-prefetch.patch) | Start bonded video fetch in vertical blanking and preserve the first front porch line. |
+| [0034](../kernel/0034-ylp-display-errors.patch) | Report the interface on underrun and the DSI host error status. |
+| [0035](../kernel/0035-ylp-display-reporting.patch) | Report accepted ICC votes, QoS settings and fetch positions with rate limits. |
+| [0036](../kernel/0036-ylp-bonded-stop.patch) | Request both timing stops and wait on the master before either side resets the shared display pipeline. |
+| [0037](../kernel/0037-ylp-idle-underrun.patch) | Keep underrun callbacks during video idle and remove them at full stop. |
 
 ## Earlier layers
 
@@ -79,7 +95,7 @@ preserves details of earlier tests and their original limits.
 ## Public verification
 
 The clean source replay used `git apply --whitespace=error` and checked
-[445 SHA-256 entries](../kernel/files.sha256). The normal build completed
+[447 SHA-256 entries](../kernel/files.sha256). The normal build completed
 `full`, including the external modules. The `YLP_TRACE=1` build completed
 `check`. Both checked the base and dual-radio DT compositions. The two resolved configurations
 differed only in `CONFIG_YLP_SLEEP_TRACE`. The six host test scripts passed.
@@ -93,5 +109,5 @@ shell. The source manifest is the comparison to use before building.
 | Public output | SHA-256 |
 | --- | --- |
 | Normal `.config` | `fed5e82ec33e7a823e5ff982d082a87bc2c1eea9d07dc7b4785c471db9034914` |
-| Normal ARM64 `Image` | `cef07482522e3ca2ffa71d3b59b8840d0776fbd2a782a298db9a359890a32475` |
+| Normal ARM64 `Image` | `7e73456367f3f7cda40b11423bc1dac61d044ba93b6a733dd3e89c8c35309a96` |
 | Base DTB in both builds | `2a83629b064d91b282bcf8fc582b8143200bc7a28969ab255146a4a94a2ff138` |

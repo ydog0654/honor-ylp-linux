@@ -1,0 +1,27 @@
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
+index 8735da6169402c89fb560968f77623c1455e9df8..1f63eb114f38b528a19472fea3f479471f4b78b0 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
+@@ -409,6 +409,9 @@ static void dpu_encoder_phys_vid_underrun_irq(void *arg)
+ 	struct dpu_encoder_phys *phys_enc = arg;
+ 
+ 	dpu_encoder_underrun_callback(phys_enc->parent, phys_enc);
++	DPU_ERROR_RATELIMITED("video underrun intf=%d count=%d\n",
++			      phys_enc->hw_intf->idx - INTF_0,
++			      atomic_read(&phys_enc->underrun_cnt));
+ }
+ 
+ static bool dpu_encoder_phys_vid_needs_single_flush(
+diff --git a/drivers/gpu/drm/msm/dsi/dsi_host.c b/drivers/gpu/drm/msm/dsi/dsi_host.c
+index ba2e5a85313487e8de66ec459b14de5a55df881c..9bfc893db17e99e3f4caa325d6512966fb5734bf 100644
+--- a/drivers/gpu/drm/msm/dsi/dsi_host.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_host.c
+@@ -1683,7 +1683,7 @@ static void dsi_err_worker(struct work_struct *work)
+ 	/* A reset must not interleave with a command or a video mode change. */
+ 	guard(mutex)(&msm_host->cmd_mutex);
+ 	status = atomic_xchg(&msm_host->err_work_state, 0);
+-	pr_err_ratelimited("%s: status=%x\n", __func__, status);
++	pr_err_ratelimited("%s: host=%d status=%x\n", __func__, msm_host->id, status);
+ 	if ((status & DSI_ERR_STATE_MDP_FIFO_UNDERFLOW) && !dsi_tx_busy(msm_host))
+ 		dsi_sw_reset(msm_host);
+ 

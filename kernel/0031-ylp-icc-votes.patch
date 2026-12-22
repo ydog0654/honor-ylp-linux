@@ -1,0 +1,75 @@
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_13_0_kaanapali.h b/drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_13_0_kaanapali.h
+index 85f455a9f29c8d6db17487f1affaa497598fb6fe..1ee0d7556c3b666bf450276af378ee9b1a0753ea 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_13_0_kaanapali.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_13_0_kaanapali.h
+@@ -430,6 +430,8 @@ static const struct dpu_perf_cfg kaanapali_perf_data = {
+ 	.min_core_ib = 2500000,
+ 	.min_llcc_ib = 0,
+ 	.min_dram_ib = 800000,
++	.dram_channels = 4,
++	.dram_efficiency = 64,
+ 	.min_prefill_lines = 35,
+ 	.danger_lut_tbl = {0x0ffff, 0x0ffff, 0x0},
+ 	.safe_lut_tbl = {0xff00, 0xff00, 0xffff},
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c
+index da2ac9f92cf48d02b687699d630905eeff9b9aa5..f860d00d71917f856bda39aaac40dbe3669c5b7f 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c
+@@ -247,6 +247,16 @@ static void dpu_core_perf_max(struct dpu_core_perf_params *a,
+ 	a->core_clk_rate = max(a->core_clk_rate, b->core_clk_rate);
+ }
+ 
++/* BCM scales average by channel count, but peak is per channel. */
++static u32 dpu_core_perf_dram_ib(const struct dpu_perf_cfg *cfg, u64 bw)
++{
++	if (!cfg || !cfg->dram_channels || !cfg->dram_efficiency)
++		return 0;
++
++	return DIV_ROUND_UP_ULL(bw * 100,
++				1000 * cfg->dram_channels * cfg->dram_efficiency);
++}
++
+ static int dpu_core_perf_apply(struct dpu_kms *kms)
+ {
+ 	struct dpu_core_perf *perf = &kms->perf;
+@@ -272,7 +282,8 @@ static int dpu_core_perf_apply(struct dpu_kms *kms)
+ 		rate = max(rate, demand.core_clk_rate);
+ 	}
+ 
+-	avg = div_u64(bw, 1000);
++	avg = DIV_ROUND_UP_ULL(bw, 1000);
++	peak = max(peak, dpu_core_perf_dram_ib(perf->perf_cfg, bw));
+ 	if (perf->perf_tune.mode == DPU_PERF_MODE_FIXED) {
+ 		avg = perf->fix_core_ab_vote;
+ 		peak = perf->fix_core_ib_vote;
+@@ -283,7 +294,7 @@ static int dpu_core_perf_apply(struct dpu_kms *kms)
+ 	}
+ 
+ 	if (kms->num_paths) {
+-		ret = dpu_core_perf_set_bw(kms, avg / kms->num_paths, peak);
++		ret = dpu_core_perf_set_bw(kms, DIV_ROUND_UP(avg, kms->num_paths), peak);
+ 		if (ret)
+ 			return ret;
+ 	}
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_catalog.h b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_catalog.h
+index f45faf87333e89bbd463504ae3219609ef6209bd..8bd1a86809191bf2e4124e3a86a12486e05a6c3d 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_catalog.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_catalog.h
+@@ -673,6 +673,8 @@ struct dpu_mdss_version {
+  * @min_prefill_lines  minimum pipeline latency in lines
+  * @clk_inefficiency_factor DPU src clock inefficiency factor
+  * @bw_inefficiency_factor DPU axi bus bw inefficiency factor
++ * @dram_channels: number of DDR channels for aggregate AB to IB conversion
++ * @dram_efficiency: usable DDR bandwidth in percent, zero disables conversion
+  * @safe_lut_tbl: LUT tables for safe signals
+  * @danger_lut_tbl: LUT tables for danger signals
+  * @qos_lut_tbl: LUT tables for QoS signals
+@@ -695,6 +697,8 @@ struct dpu_perf_cfg {
+ 	u32 min_prefill_lines;
+ 	u32 clk_inefficiency_factor;
+ 	u32 bw_inefficiency_factor;
++	u32 dram_channels;
++	u32 dram_efficiency;
+ 	u32 safe_lut_tbl[DPU_QOS_LUT_USAGE_MAX];
+ 	u32 danger_lut_tbl[DPU_QOS_LUT_USAGE_MAX];
+ 	struct dpu_qos_lut_tbl qos_lut_tbl[DPU_QOS_LUT_USAGE_MAX];

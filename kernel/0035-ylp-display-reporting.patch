@@ -1,0 +1,49 @@
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c
+index f860d00d71917f856bda39aaac40dbe3669c5b7f..413987bd7e918fff07a3f9753785e06c27432fe8 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c
+@@ -236,6 +236,11 @@ static int dpu_core_perf_set_bw(struct dpu_kms *kms, u32 avg, u32 peak)
+ 	perf->avg_bw = avg;
+ 	perf->peak_bw = peak;
+ 	perf->bus_dirty = false;
++#ifdef CONFIG_DRM_MSM_YLP_DAILYUSE
++	if (kms->num_paths)
++		pr_info_ratelimited("ylpdpu icc paths=%u ab=%u ib=%u\n",
++				    kms->num_paths, avg, peak);
++#endif
+ 	return 0;
+ }
+ 
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
+index 1f63eb114f38b528a19472fea3f479471f4b78b0..84cc06f49c92a630e47b0bd363d5edac6de55280 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
+@@ -280,6 +280,11 @@ static void programmable_fetch_config(struct dpu_encoder_phys *phys_enc,
+ 	spin_lock_irqsave(phys_enc->enc_spinlock, lock_flags);
+ 	phys_enc->hw_intf->ops.setup_prg_fetch(phys_enc->hw_intf, &f);
+ 	spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
++#ifdef CONFIG_DRM_MSM_YLP_DAILYUSE
++	pr_info_ratelimited("ylpdpu fetch intf=%d lines=%u start=%u en=%d\n",
++			    phys_enc->hw_intf->idx - INTF_0, vfp_fetch_lines,
++			    f.fetch_start, f.enable);
++#endif
+ }
+ 
+ static void dpu_encoder_phys_vid_setup_timing_engine(
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
+index 541334e7d3901dfc86b63864e045bd6218471689..761286c7a538456f9cb45598acd0d361f0abd12c 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
+@@ -343,6 +343,12 @@ static void _dpu_plane_set_qos_lut(struct drm_plane *plane,
+ 			cfg.safe_lut);
+ 
+ 	pipe->sspp->ops.setup_qos_lut(pipe->sspp, &cfg);
++#ifdef CONFIG_DRM_MSM_YLP_DAILYUSE
++	if (to_dpu_plane_state(plane->state)->needs_qos_remap && pdpu->is_rt_pipe)
++		pr_info_ratelimited("ylpdpu qos sspp=%d fmt=%p4cc creq=%llx safe=%x danger=%x en=%d\n",
++				    pipe->sspp->idx, &fmt->pixel_format, cfg.creq_lut,
++				    cfg.safe_lut, cfg.danger_lut, cfg.danger_safe_en);
++#endif
+ }
+ 
+ /**

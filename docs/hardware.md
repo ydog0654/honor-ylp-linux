@@ -2,9 +2,39 @@
 
 [Overview](../README.md) · [Build scope](build.md) · [Integration](integration.md) · [Patch guide](sources.md)
 
+## Dual DSI display
+
+On 2026-12-23 the owner accepted a 3200 × 2136 display run on the integrated
+YLP-W00 VB with [the eight display patches](sources.md#display-changes).
+The desktop selected 165 Hz after startup. The owner returned to 120 Hz.
+The public base device tree still uses the inherited framebuffer.
+
+| Mode | Scanout | Average / peak ICC vote (kB/s) | Extra fetch lines per interface | Fetch start |
+| --- | --- | --- | --- | --- |
+| 120 Hz at startup | XR24 | 4066100 / 1588320 | 42 | 1774481 |
+| 165 Hz | XR30 | 5519924 / 2156220 | 14 | 1307057 |
+| 120 Hz on return | XR30 | 4066100 / 1588320 | 42 | 1774481 |
+
+The single memory path received the higher vote before the first switch
+and the lower vote after both interfaces completed the return. Both halves
+used SAFE 0xfff0 and DANGER 0xffff. These values describe driver requests.
+The peak calculation uses four channels and assumes 64% efficiency.
+Neither actual DDR latency nor FIFO occupancy was measured.
+
+With the first six patches, both interfaces reported an underrun during
+the switch. The owner also saw corruption at a steady 165 Hz without a
+matching error report. Video idle could then mask underruns. The last two
+patches defer shared teardown until the master stop wait finishes and keep
+underrun reporting active while video scans during idle.
+
+The owner saw no corruption in the follow-up run. The kernel log through
+74.94 seconds contained no display underruns, DSI errors or display commit
+timeouts. About 44 seconds elapsed at 165 Hz. The run did not isolate the
+cause of the earlier artifacts or establish long-term reliability.
+
 ## Linux 7.4 · 2026-12-22
 
-The integrated tablet used [the Linux port revision](sources.md), a composed
+The integrated tablet used the earlier Linux port revision `7c13f432e`, a composed
 DTB, private firmware and an existing desktop. The public base DTB leaves
 several devices disabled. These measurements apply only to the integrated
 system on one YLP-W00 VB.

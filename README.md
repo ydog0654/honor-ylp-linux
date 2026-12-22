@@ -18,10 +18,10 @@ a working tablet.
 
 | Scope | Evidence |
 | --- | --- |
-| Public source | A clean replay of 28 patches and the board files matched 445 source digests. The ARM64 kernel, base DTB, 34 in-tree modules and two external relay modules built. The NixOS root filesystem derivation evaluated. |
+| Public source | A clean replay of 36 patches and the board files matched 447 source digests. The ARM64 kernel, base DTB, 34 in-tree modules and two external relay modules built. The NixOS root filesystem derivation evaluated. |
 | [U-Boot source](u-boot/README.md) | Five patches against the pinned upstream commit reproduce 68 port files. The board ELF links and the in-memory read test passes. The deployed loader uses a separate integration. |
-| Integrated tablet | On one VB tablet, Linux 7.4 booted NixOS, reconnected the sensor service, recorded and played audio, decoded video and returned from one USB-connected suspend. [Read the measurements and limits](docs/hardware.md). |
-| Still open | Unplugged wake remains unresolved. Firefox video stalled once while audio continued, then recovered. Occasional single-frame corruption and quiet microphone capture remain open. The public build has no on-device result. |
+| Integrated tablet | On one VB tablet, Linux 7.4 booted NixOS, reconnected the sensor service, recorded and played audio, decoded video and returned from one USB-connected suspend. A later display run completed 120 → 165 → 120 Hz without a reported underrun. [Read the measurements and limits](docs/hardware.md). |
+| Still open | Unplugged wake remains unresolved. Firefox video stalled once while audio continued, then recovered. Long-term display stability and quiet microphone capture remain under observation. The public build has no on-device result. |
 
 ## Try the source
 

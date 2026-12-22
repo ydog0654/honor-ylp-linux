@@ -1,0 +1,65 @@
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+index c9ab54978c81dc02b19da9f4e2b377d2eeae4d10..c2bee6e05400d5c3a4ef938a68dd1095ab2a2a59 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+@@ -899,6 +899,33 @@ static void _dpu_encoder_resource_disable(struct drm_encoder *drm_enc)
+ 	pm_runtime_put_sync(&dpu_kms->pdev->dev);
+ }
+ 
++/*
++ * Bonded YLP video keeps scanning while commits are idle. Drop only the
++ * encoder's vblank reference here. Re-registering the underrun IRQ on
++ * wake would clear pending status and lose errors from the idle interval.
++ * Full resource disable still removes both callbacks before runtime put.
++ */
++static void dpu_encoder_video_idle_irqs(struct drm_encoder *drm_enc, bool resume)
++{
++	struct dpu_encoder_virt *enc = to_dpu_encoder_virt(drm_enc);
++	int i;
++
++	if (enc->disp_info.intf_type == INTF_DSI && enc->num_phys_encs == 2 &&
++	    enc->phys_encs[0]->intf_mode == INTF_MODE_VIDEO &&
++	    enc->phys_encs[1]->intf_mode == INTF_MODE_VIDEO &&
++	    of_machine_is_compatible("honor,ylp-w00")) {
++		for (i = 0; i < enc->num_phys_encs; i++) {
++			struct dpu_encoder_phys *phys = enc->phys_encs[i];
++
++			WARN_ON(phys->ops.control_vblank_irq(phys, resume));
++		}
++	} else if (resume) {
++		_dpu_encoder_irq_enable(drm_enc);
++	} else {
++		_dpu_encoder_irq_disable(drm_enc);
++	}
++}
++
+ static int dpu_encoder_resource_control(struct drm_encoder *drm_enc,
+ 		u32 sw_event)
+ {
+@@ -952,7 +979,7 @@ static int dpu_encoder_resource_control(struct drm_encoder *drm_enc,
+ 		}
+ 
+ 		if (is_vid_mode && dpu_enc->rc_state == DPU_ENC_RC_STATE_IDLE)
+-			_dpu_encoder_irq_enable(drm_enc);
++			dpu_encoder_video_idle_irqs(drm_enc, true);
+ 		else
+ 			_dpu_encoder_resource_enable(drm_enc);
+ 
+@@ -1007,7 +1034,7 @@ static int dpu_encoder_resource_control(struct drm_encoder *drm_enc,
+ 
+ 		if (is_vid_mode &&
+ 			  dpu_enc->rc_state == DPU_ENC_RC_STATE_IDLE) {
+-			_dpu_encoder_irq_enable(drm_enc);
++			dpu_encoder_video_idle_irqs(drm_enc, true);
+ 		}
+ 		/* skip if is already OFF or IDLE, resources are off already */
+ 		else if (dpu_enc->rc_state == DPU_ENC_RC_STATE_OFF ||
+@@ -1082,7 +1109,7 @@ static int dpu_encoder_resource_control(struct drm_encoder *drm_enc,
+ 		}
+ 
+ 		if (is_vid_mode)
+-			_dpu_encoder_irq_disable(drm_enc);
++			dpu_encoder_video_idle_irqs(drm_enc, false);
+ 		else
+ 			_dpu_encoder_resource_disable(drm_enc);
+ 

@@ -19,7 +19,7 @@ tools/build.sh "$work/linux" "$work/obj" check
 tools/build.sh "$work/linux" "$work/obj" full
 ```
 
-- `prepare.sh` 按[清单](../kernel/series)重放 28 个补丁，复制板级 DTS，并核对 [445 个文件的摘要](../kernel/files.sha256)。
+- `prepare.sh` 按[清单](../kernel/series)重放 36 个补丁，复制板级 DTS，并核对 [447 个文件的摘要](../kernel/files.sha256)。
 - `test.sh` 在主机上用临时文件、模拟事件和本地套接字运行 6 个脚本，不连接平板。
 - `check` 编译 41 个内核对象和基础 DTB，另用临时双无线组合检查供电接线。`full` 继续链接内核、34 个树内模块和 2 个外部 Pogo 模块。
 - 离开内核构建环境后可用 `nix-instantiate nixos -A rootfs` 求值最小 NixOS。该示例不启动桌面、远程登录或平板专属服务。
@@ -29,6 +29,10 @@ tools/build.sh "$work/linux" "$work/obj" full
 [U-Boot 构建指南](../u-boot/README.md)使用单独的 `nix-shell --pure u-boot/shell.nix`。固定上游 `e82ab63c`，重放 5 个补丁，核对 68 个移植文件和一份配置。AArch64 ELF 链接通过，内存模拟覆盖读取成功、分段失败和重试。
 
 公开源码保留原有卷和文件摘要核对。实机上的开发加载器另有集成差异。公开 ELF 未上板，不含控制树、设备选择记录、封装或刷写工具。
+
+## 双路显示验收
+
+2026-12-23，机主确认集成版在 3200×2136 下完成 120 → 165 → 120 Hz 切换，启动及桌面观察期间未见彩条。两路均未记录欠载或显示提交超时。[八项补丁](sources.md#display-changes)涵盖多平面取数、ICC 投票、QoS、消隐预取、停扫顺序和错误诊断。165 Hz 桌面阶段约 44 秒，长期稳定性和早期偶发彩条的根因仍待观察。[两档参数与验收范围](hardware.md#dual-dsi-display)。
 
 ## Linux 7.4 正式版集成验收
 

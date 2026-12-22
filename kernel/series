@@ -26,3 +26,11 @@
 0027-ylp-spmi-wake.patch
 0028-ylp-ufs-mx-recovery.patch
 0029-ylp-psci-result.patch
+0030-ylp-plane-bandwidth.patch
+0031-ylp-icc-votes.patch
+0032-ylp-landscape-qos.patch
+0033-ylp-video-prefetch.patch
+0034-ylp-display-errors.patch
+0035-ylp-display-reporting.patch
+0036-ylp-bonded-stop.patch
+0037-ylp-idle-underrun.patch
