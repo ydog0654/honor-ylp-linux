@@ -1,0 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/* Optional SuperSpeed peripheral. Keep the high-speed board unchanged. */
+#include "kaanapali-honor-ylp-w00.dts"
+#include "honor-ylp-w00-ss.dtsi"

@@ -1,0 +1,1046 @@
+diff --git a/drivers/ufs/core/ufs-mcq.c b/drivers/ufs/core/ufs-mcq.c
+index 005a7046247303e7790be330b126493b2a736734..0d77f2b5ba050ab54783bddde43be23d719bc54d 100644
+--- a/drivers/ufs/core/ufs-mcq.c
++++ b/drivers/ufs/core/ufs-mcq.c
+@@ -452,6 +452,69 @@ void ufshcd_mcq_make_queues_operational(struct ufs_hba *hba)
+ }
+ EXPORT_SYMBOL_GPL(ufshcd_mcq_make_queues_operational);
+ 
++/* Compare the state programmed above while dispatch is quiesced and the
++ * host is clocked. A reset bank may look empty even with both pointers zero.
++ */
++static bool ylp_mcq_retained(struct ufs_hba *hba, struct ufs_hw_queue *q, int i)
++{
++	void __iomem *cfg = hba->mcq_base + ufshcd_mcq_cfg_offset(0, i);
++	bool irq = i < hba->nr_hw_queues - hba->nr_queues[HCTX_TYPE_POLL];
++	u32 attr = BIT(QUEUE_EN_OFFSET) | (q->max_entries * MCQ_ENTRY_SIZE_IN_DWORD - 1);
++	u32 mask = BIT(QUEUE_EN_OFFSET) | GENMASK(15, 0);
++
++	if (q->id != i || !!q->ylp_esi_irq != irq ||
++	    (readl(cfg + REG_CQATTR) & mask) != attr ||
++	    (readl(cfg + REG_SQATTR) & (mask | GENMASK(23, 16))) !=
++	    (attr | (i << QUEUE_ID_OFFSET)) ||
++	    !!(readl(mcq_opr_base(hba, OPR_CQIS, i) + REG_CQIE) & BIT(0)) != irq)
++		return false;
++
++	return readl(cfg + REG_SQLBA) == lower_32_bits(q->sqe_dma_addr) &&
++		readl(cfg + REG_SQUBA) == upper_32_bits(q->sqe_dma_addr) &&
++		readl(cfg + REG_CQLBA) == lower_32_bits(q->cqe_dma_addr) &&
++		readl(cfg + REG_CQUBA) == upper_32_bits(q->cqe_dma_addr) &&
++		readl(cfg + REG_SQDAO) == ufshcd_mcq_opr_offset(hba, OPR_SQD, i) &&
++		readl(cfg + REG_SQISAO) == ufshcd_mcq_opr_offset(hba, OPR_SQIS, i) &&
++		readl(cfg + REG_CQDAO) == ufshcd_mcq_opr_offset(hba, OPR_CQD, i) &&
++		readl(cfg + REG_CQISAO) == ufshcd_mcq_opr_offset(hba, OPR_CQIS, i);
++}
++
++static bool ylp_mcq_drained(struct ufs_hw_queue *q)
++{
++	u32 sq, cq;
++
++	scoped_guard(spinlock_irqsave, &q->sq_lock) {
++		sq = q->sq_tail_slot * sizeof(struct utp_transfer_req_desc);
++		if (readl(q->mcq_sq_head) != sq || readl(q->mcq_sq_tail) != sq)
++			return false;
++	}
++	/* scsi_done() may wake the waiter before the ISR updates CQHP. */
++	guard(spinlock_irqsave)(&q->cq_lock);
++	cq = q->cq_head_slot * sizeof(struct cq_entry);
++	return ufshcd_mcq_is_cq_empty(q) &&
++		readl(q->mcq_cq_head) == cq && readl(q->mcq_cq_tail) == cq;
++}
++
++int ufshcd_ylp_mcq_idle(struct ufs_hba *hba)
++{
++	unsigned int i;
++
++	if (!hba->mcq_enabled || !hba->nr_hw_queues || !hba->uhq ||
++	    ufshcd_readl(hba, REG_UFS_MEM_CFG) != (MCQ_MODE_SELECT | ESI_ENABLE) ||
++	    FIELD_GET(MCQ_CFG_MAC_MASK, ufshcd_readl(hba, REG_UFS_MCQ_CFG)) + 1 != hba->nutrs)
++		return -EIO;
++
++	for (i = 0; i < hba->nr_hw_queues; i++) {
++		struct ufs_hw_queue *q = &hba->uhq[i];
++
++		if (!ylp_mcq_retained(hba, q, i))
++			return -EIO;
++		if (!ylp_mcq_drained(q))
++			return -EBUSY;
++	}
++	return 0;
++}
++
+ void ufshcd_mcq_enable(struct ufs_hba *hba)
+ {
+ 	ufshcd_rmwl(hba, MCQ_MODE_SELECT, MCQ_MODE_SELECT, REG_UFS_MEM_CFG);
+diff --git a/drivers/ufs/core/ufshcd-priv.h b/drivers/ufs/core/ufshcd-priv.h
+index 99f654b79035fcf4a518ac2fa52eedb03d0e175a..ef3a4241360c1a91bcb4bc9b4ccc8f0d59e5be61 100644
+--- a/drivers/ufs/core/ufshcd-priv.h
++++ b/drivers/ufs/core/ufshcd-priv.h
+@@ -68,6 +68,7 @@ void ufshcd_auto_hibern8_update(struct ufs_hba *hba, u32 ahit);
+ void ufshcd_compl_one_cqe(struct ufs_hba *hba, int task_tag,
+ 			  struct cq_entry *cqe);
+ int ufshcd_mcq_init(struct ufs_hba *hba);
++int ufshcd_ylp_mcq_idle(struct ufs_hba *hba);
+ void ufshcd_mcq_disable(struct ufs_hba *hba);
+ int ufshcd_get_hba_mac(struct ufs_hba *hba);
+ int ufshcd_mcq_memory_alloc(struct ufs_hba *hba);
+diff --git a/drivers/ufs/core/ufshcd.c b/drivers/ufs/core/ufshcd.c
+index 716b3f71d8381dbebcd08b3ad44b8bc763b3b49c..ce557f4adc3e05aad1261d9d0b6a6598cffa1178 100644
+--- a/drivers/ufs/core/ufshcd.c
++++ b/drivers/ufs/core/ufshcd.c
+@@ -110,12 +110,9 @@ enum {
+ /* bMaxNumOfRTT is equal to two after device manufacturing */
+ #define DEFAULT_MAX_NUM_RTT 2
+ 
+-/* Use the SDB path validated with the inherited controller. */
+-static bool use_mcq_mode;
+-
+ static bool is_mcq_supported(struct ufs_hba *hba)
+ {
+-	return hba->mcq_sup && use_mcq_mode;
++	return hba->mcq_sup && hba->mcq_enabled;
+ }
+ 
+ static unsigned int uic_cmd_timeout = UIC_CMD_TIMEOUT_DEFAULT;
+@@ -345,10 +342,23 @@ static void ufshcd_wb_toggle_buf_flush_during_h8(struct ufs_hba *hba,
+ static void ufshcd_hba_vreg_set_lpm(struct ufs_hba *hba);
+ static void ufshcd_hba_vreg_set_hpm(struct ufs_hba *hba);
+ 
++/* The private HBA IRQ completes UIC commands. ESI completes I/O separately. */
++static void ylp_esi_irqs(struct ufs_hba *hba, void (*op)(unsigned int))
++{
++	unsigned int i;
++
++	if (!hba->ylp_private_irq || !hba->mcq_esi_enabled)
++		return;
++
++	for (i = 0; i < hba->nr_hw_queues - hba->nr_queues[HCTX_TYPE_POLL]; i++)
++		op(hba->uhq[i].ylp_esi_irq);
++}
++
+ void ufshcd_enable_irq(struct ufs_hba *hba)
+ {
+ 	if (!hba->is_irq_enabled) {
+ 		enable_irq(hba->irq);
++		ylp_esi_irqs(hba, enable_irq);
+ 		hba->is_irq_enabled = true;
+ 	}
+ }
+@@ -357,6 +367,7 @@ EXPORT_SYMBOL_GPL(ufshcd_enable_irq);
+ void ufshcd_disable_irq(struct ufs_hba *hba)
+ {
+ 	if (hba->is_irq_enabled) {
++		ylp_esi_irqs(hba, disable_irq);
+ 		disable_irq(hba->irq);
+ 		hba->is_irq_enabled = false;
+ 	}
+@@ -2529,7 +2540,8 @@ static int bp_execute(struct ufs_hba *hba, struct request *rq)
+ {
+ 	unsigned long left;
+ 
+-	if (!blk_mq_is_reserved_rq(rq) || rq->tag != 0 || hba->mcq_enabled ||
++	if (!blk_mq_is_reserved_rq(rq) || rq->tag != 0 ||
++	    (hba->mcq_enabled && !hba->mcq_esi_enabled) ||
+ 	    hba->dev_cmd.type != DEV_CMD_TYPE_NOP)
+ 		return -EINVAL;
+ 	scoped_guard(spinlock_irqsave, &hba->outstanding_lock) {
+@@ -2582,6 +2594,7 @@ static bool bp_timed_out(struct ufs_hba *hba, struct scsi_cmnd *cmd)
+  * can already be clear while a callback still has the command. A slot can
+  * be reused inside scsi_done(), before the older callback has returned.
+  */
++/* SDB and MCQ share a single host-wide blk-mq tag space on YLP. */
+ struct ylp_sdb_stats {
+ 	struct ufs_hba *owner;
+ 	unsigned long live, data;
+@@ -2592,8 +2605,8 @@ struct ylp_sdb_stats {
+ static DEFINE_SPINLOCK(ylp_sdb_lock);
+ static struct ylp_sdb_stats ylp_sdb;
+ 
+-static void ylp_sdb_submit(struct ufs_hba *hba, int tag, bool scsi, bool data,
+-			   unsigned int read_bytes, bool data_out)
++static unsigned int ylp_sdb_submit(struct ufs_hba *hba, int tag, bool scsi, bool data,
++				   unsigned int read_bytes, bool data_out)
+ {
+ 	struct ylp_sdb_stats *s = &ylp_sdb;
+ 
+@@ -2603,7 +2616,7 @@ static void ylp_sdb_submit(struct ufs_hba *hba, int tag, bool scsi, bool data,
+ 	if (s->owner != hba || tag < 0 || tag >= BITS_PER_LONG ||
+ 	    (s->live & BIT(tag)) || (data && !scsi) || (read_bytes && !data)) {
+ 		s->faults++;
+-		return;
++		return 0;
+ 	}
+ 	s->submitted++;
+ 	s->scsi += scsi;
+@@ -2617,6 +2630,7 @@ static void ylp_sdb_submit(struct ufs_hba *hba, int tag, bool scsi, bool data,
+ 		s->reads++;
+ 		s->bytes += read_bytes;
+ 	}
++	return hweight_long(s->live);
+ }
+ 
+ static void ylp_sdb_complete(struct ufs_hba *hba, int tag, bool data, bool good)
+@@ -2652,6 +2666,77 @@ static bool ylp_sdb_busy(struct ufs_hba *hba, struct ylp_sdb_stats *s)
+ 		s->mapped != s->released;
+ }
+ 
++/* Record a submission before publishing either doorbell. Never use the SDB
++ * outstanding bitmap for MCQ. A reserved NOP may be published only once.
++ */
++static bool ylp_account_xfer(struct ufs_hba *hba, struct scsi_cmnd *cmd)
++	__must_hold(&hba->outstanding_lock)
++{
++	struct ufshcd_lrb *lrbp = scsi_cmd_priv(cmd);
++	int tag = scsi_cmd_to_rq(cmd)->tag;
++	bool scsi = ufshcd_is_scsi_cmd(cmd);
++	bool data = scsi && scsi_sg_count(cmd);
++	unsigned int bytes = 0, live;
++
++	if (bp_owner(hba)) {
++		if (bp.expired || atomic_read(&bp.fault) || READ_ONCE(hba->shutting_down) ||
++		    READ_ONCE(bp.sleep_h8) || tag < 0 || tag >= hba->nutrs)
++			goto denied;
++		if (!bp.nop_verified) {
++			if (bp.sent || bp.rq != scsi_cmd_to_rq(cmd) || tag ||
++			    hba->dev_cmd.type != DEV_CMD_TYPE_NOP)
++				goto denied;
++			bp.sent = true;
++		}
++	}
++
++	if (data && (cmd->cmnd[0] == READ_6 || cmd->cmnd[0] == READ_10 ||
++		     cmd->cmnd[0] == READ_12 || cmd->cmnd[0] == READ_16))
++		bytes = scsi_bufflen(cmd);
++	live = ylp_sdb_submit(hba, tag, scsi, data, bytes,
++			      scsi && (lrbp->ucd_req_ptr->header.flags & UPIU_CMD_FLAGS_WRITE));
++	if (!bp_owner(hba))
++		return true;
++	if (!live && hba->mcq_enabled)
++		goto denied;
++	if (!scsi || cmd->device->lun)
++		return true;
++
++	/* Issued LUN0 commands, not completed or durable bytes. */
++	switch (cmd->cmnd[0]) {
++	case READ_6:
++	case READ_10:
++	case READ_12:
++	case READ_16:
++		bp.io.reads++;
++		bp.io.read_bytes += scsi_bufflen(cmd);
++		break;
++	case WRITE_6:
++	case WRITE_10:
++	case WRITE_12:
++	case WRITE_16:
++		bp.io.writes++;
++		bp.io.write_bytes += scsi_bufflen(cmd);
++		break;
++	}
++	bp.io.retry_marks += !!cmd->retries;
++	if (!hba->mcq_enabled)
++		live = hweight_long(hba->outstanding_reqs | BIT(tag));
++	bp.io.peak = max_t(unsigned int, bp.io.peak, live);
++	return true;
++denied:
++	atomic_cmpxchg(&bp.fault, 0, -EPERM);
++	return false;
++}
++
++static void ufshcd_submit_mcq(struct ufs_hw_queue *hwq, struct ufshcd_lrb *lrbp)
++{
++	guard(spinlock)(&hwq->sq_lock);
++	memcpy(hwq->sqe_base_addr + hwq->sq_tail_slot, lrbp->utr_descriptor_ptr,
++	       sizeof(struct utp_transfer_req_desc));
++	ufshcd_inc_sq_tail(hwq);
++}
++
+ /**
+  * ufshcd_send_command - Send SCSI or device management commands
+  * @hba: per adapter instance
+@@ -2664,7 +2749,6 @@ static inline bool ufshcd_send_command(struct ufs_hba *hba,
+ {
+ 	struct ufshcd_lrb *lrbp = scsi_cmd_priv(cmd);
+ 	const int tag = scsi_cmd_to_rq(cmd)->tag;
+-	unsigned long flags;
+ 
+ 	if (hba->monitor.enabled) {
+ 		lrbp->issue_time_stamp = ktime_get();
+@@ -2680,74 +2764,33 @@ static inline bool ufshcd_send_command(struct ufs_hba *hba,
+ 	}
+ 
+ 	if (hba->mcq_enabled) {
+-		int utrd_size = sizeof(struct utp_transfer_req_desc);
+-		struct utp_transfer_req_desc *src = lrbp->utr_descriptor_ptr;
+-		struct utp_transfer_req_desc *dest;
+-
+-		spin_lock(&hwq->sq_lock);
+-		dest = hwq->sqe_base_addr + hwq->sq_tail_slot;
+-		memcpy(dest, src, utrd_size);
+-		ufshcd_inc_sq_tail(hwq);
+-		spin_unlock(&hwq->sq_lock);
+-	} else {
+-		spin_lock_irqsave(&hba->outstanding_lock, flags);
+ 		if (bp_owner(hba)) {
+-			if (bp.expired || atomic_read(&bp.fault) || READ_ONCE(hba->shutting_down))
+-				goto denied;
+-			if (!bp.nop_verified) {
+-				if (bp.sent || bp.rq != scsi_cmd_to_rq(cmd) || tag ||
+-				    hba->dev_cmd.type != DEV_CMD_TYPE_NOP)
+-					goto denied;
+-				bp.sent = true;
++			guard(spinlock_irqsave)(&hba->outstanding_lock);
++			if (!hba->mcq_esi_enabled || !hwq) {
++				atomic_cmpxchg(&bp.fault, 0, -EIO);
++				return false;
++			}
++			if (!ylp_account_xfer(hba, cmd))
++				return false;
++			/* Serialize the first NOP with its timeout. Data queues
++			 * publish independently under their own SQ lock.
++			 */
++			if (!tag) {
++				ufshcd_submit_mcq(hwq, lrbp);
++				return true;
+ 			}
+ 		}
++		ufshcd_submit_mcq(hwq, lrbp);
++	} else {
++		guard(spinlock_irqsave)(&hba->outstanding_lock);
++		if (!ylp_account_xfer(hba, cmd))
++			return false;
+ 		if (hba->vops && hba->vops->setup_xfer_req)
+-			hba->vops->setup_xfer_req(hba, tag,
+-						  ufshcd_is_scsi_cmd(cmd));
+-		/* SCSI data requests have passed scsi_dma_map() at this point. */
+-		{
+-			bool scsi = ufshcd_is_scsi_cmd(cmd);
+-			bool data = scsi && scsi_sg_count(cmd);
+-			unsigned int bytes = 0;
+-
+-			if (data && (cmd->cmnd[0] == READ_6 || cmd->cmnd[0] == READ_10 ||
+-				     cmd->cmnd[0] == READ_12 || cmd->cmnd[0] == READ_16))
+-				bytes = scsi_bufflen(cmd);
+-			ylp_sdb_submit(hba, tag, scsi, data, bytes,
+-				       scsi && (lrbp->ucd_req_ptr->header.flags & UPIU_CMD_FLAGS_WRITE));
+-		}
++			hba->vops->setup_xfer_req(hba, tag, ufshcd_is_scsi_cmd(cmd));
+ 		__set_bit(tag, &hba->outstanding_reqs);
+-		/* Count issued LUN0 data CDBs, not completed or durable bytes. */
+-		if (bp_owner(hba) && ufshcd_is_scsi_cmd(cmd) && !cmd->device->lun) {
+-			switch (cmd->cmnd[0]) {
+-			case READ_6:
+-			case READ_10:
+-			case READ_12:
+-			case READ_16:
+-				bp.io.reads++;
+-				bp.io.read_bytes += scsi_bufflen(cmd);
+-				break;
+-			case WRITE_6:
+-			case WRITE_10:
+-			case WRITE_12:
+-			case WRITE_16:
+-				bp.io.writes++;
+-				bp.io.write_bytes += scsi_bufflen(cmd);
+-				break;
+-			}
+-			bp.io.retry_marks += !!cmd->retries;
+-			bp.io.peak = max_t(unsigned int, bp.io.peak,
+-					   hweight_long(hba->outstanding_reqs));
+-		}
+-		ufshcd_writel(hba, 1 << tag, REG_UTP_TRANSFER_REQ_DOOR_BELL);
+-		spin_unlock_irqrestore(&hba->outstanding_lock, flags);
++		ufshcd_writel(hba, BIT(tag), REG_UTP_TRANSFER_REQ_DOOR_BELL);
+ 	}
+ 	return true;
+-
+-denied:
+-	atomic_cmpxchg(&bp.fault, 0, -EPERM);
+-	spin_unlock_irqrestore(&hba->outstanding_lock, flags);
+-	return false;
+ }
+ 
+ /**
+@@ -5548,6 +5591,49 @@ static bool ylp181ar_ready(u32 hcs)
+ 		!(hcs & ~(UFSHCD_STATUS_READY | DEVICE_PRESENT | BIT(8)));
+ }
+ 
++struct ylp_dma_region {
++	u64 start;
++	u64 size;
++};
++
++static int ylp_mcq_geometry(struct ufs_hba *hba, const u64 *base, const u64 *size,
++			    unsigned int nr, u64 top)
++{
++	struct ylp_dma_region *r __free(kfree) = NULL;
++	unsigned int i, j, n = nr;
++
++	if (!hba->uhq || !hba->nr_hw_queues || hba->nutrs > BITS_PER_LONG)
++		return -EINVAL;
++	r = kcalloc(nr + 2 * hba->nr_hw_queues, sizeof(*r), GFP_KERNEL);
++	if (!r)
++		return -ENOMEM;
++	for (i = 0; i < nr; i++)
++		r[i] = (struct ylp_dma_region){ base[i], size[i] };
++	for (i = 0; i < hba->nr_hw_queues; i++) {
++		struct ufs_hw_queue *q = &hba->uhq[i];
++
++		if (!q->sqe_base_addr || !q->cqe_base_addr ||
++		    q->max_entries != hba->nutrs + 1 ||
++		    !IS_ALIGNED(q->sqe_dma_addr | q->cqe_dma_addr, SZ_1K))
++			return -EINVAL;
++		r[n++] = (struct ylp_dma_region){
++			q->sqe_dma_addr, q->max_entries * sizeof(*q->sqe_base_addr)
++		};
++		r[n++] = (struct ylp_dma_region){
++			q->cqe_dma_addr, q->max_entries * sizeof(*q->cqe_base_addr)
++		};
++	}
++	for (i = nr; i < n; i++) {
++		if (r[i].start > top - (r[i].size - 1))
++			return -ERANGE;
++		for (j = 0; j < i; j++)
++			if (r[i].start <= r[j].start + (r[j].size - 1) &&
++			    r[j].start <= r[i].start + (r[i].size - 1))
++				return -ERANGE;
++	}
++	return 0;
++}
++
+ static int ylp181ar_geometry(struct ufs_hba *hba)
+ {
+ 	u64 base[] = { hba->utrdl_dma_addr, hba->utmrdl_dma_addr,
+@@ -5556,10 +5642,11 @@ static int ylp181ar_geometry(struct ufs_hba *hba)
+ 	u64 top = hba->capabilities & MASK_64_ADDRESSING_SUPPORT ? U64_MAX : U32_MAX;
+ 	unsigned int i, j;
+ 
+-	if (hba->mcq_enabled || !hba->utrdl_base_addr || !hba->utmrdl_base_addr ||
++	if (!hba->utrdl_base_addr || !hba->utmrdl_base_addr ||
+ 	    !hba->ucdl_base_addr || !hba->devman_ucd_base_addr ||
+ 	    hba->nutrs <= UFSHCD_NUM_RESERVED ||
+-	    hba->nutrs != (hba->capabilities & MASK_TRANSFER_REQUESTS_SLOTS_SDB) + 1 ||
++	    (!hba->mcq_enabled &&
++	     hba->nutrs != (hba->capabilities & MASK_TRANSFER_REQUESTS_SLOTS_SDB) + 1) ||
+ 	    hba->nutmrs != ((hba->capabilities & MASK_TASK_MANAGEMENT_REQUEST_SLOTS) >> 16) + 1 ||
+ 	    !IS_ALIGNED(base[0] | base[1], SZ_1K) ||
+ 	    !IS_ALIGNED(base[2] | base[3] | stride, 128))
+@@ -5584,28 +5671,32 @@ static int ylp181ar_geometry(struct ufs_hba *hba)
+ 		if (le64_to_cpu(hba->utrdl_base_addr[i].command_desc_base_addr) != expected)
+ 			return -EINVAL;
+ 	}
++	if (hba->mcq_enabled)
++		return ylp_mcq_geometry(hba, base, size, ARRAY_SIZE(base), top);
+ 	return 0;
+ }
+ 
+-/* SDB only. Empty doorbells do not imply both lists are stopped. */
++/* v7.4 publishes the two legacy lists before initializing MCQ. */
+ static int ylp181bn_lists(struct ufs_hba *hba, bool running)
+ {
+ 	if (READ_ONCE(hba->shutting_down) || READ_ONCE(hba->outstanding_reqs) ||
+ 	    READ_ONCE(hba->outstanding_tasks))
+ 		return -EBUSY;
+-	if (hba->mcq_enabled || (hba->capabilities & MASK_LSDB_SUPPORT))
++	if (hba->capabilities & MASK_LSDB_SUPPORT)
+ 		return -EOPNOTSUPP;
+-	if ((hba->capabilities & MASK_MCQ_SUPPORT) &&
+-	    ufshcd_readl(hba, REG_UFS_MEM_CFG))
++	if ((hba->capabilities & MASK_MCQ_SUPPORT) && !hba->mcq_esi_enabled &&
++	    ufshcd_readl(hba, REG_UFS_MEM_CFG) != (hba->mcq_enabled ? MCQ_MODE_SELECT : 0))
+ 		return -EIO;
+ 	if (ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_LIST_RUN_STOP) !=
+ 	    (running ? UTP_TRANSFER_REQ_LIST_RUN_STOP_BIT : 0) ||
+ 	    ufshcd_readl(hba, REG_UTP_TASK_REQ_LIST_RUN_STOP) !=
+ 	    (running ? UTP_TASK_REQ_LIST_RUN_STOP_BIT : 0) ||
+-	    ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL) ||
++	    (!hba->mcq_enabled && ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL)) ||
+ 	    ufshcd_readl(hba, REG_UTP_TASK_REQ_DOOR_BELL))
+ 		return -EBUSY;
+ 
++	if (hba->mcq_esi_enabled)
++		return ufshcd_ylp_mcq_idle(hba);
+ 	return 0;
+ }
+ 
+@@ -5662,7 +5753,9 @@ int ufshcd_make_hba_operational(struct ufs_hba *hba)
+ 		return err;
+ 
+ 	/* Enable required interrupts */
+-	ufshcd_enable_intr(hba, UFSHCD_ENABLE_INTRS);
++	/* MCQ completions must never enter the SDB poll path with queue -1. */
++	ufshcd_enable_intr(hba, hba->mcq_enabled ?
++			   UFSHCD_ENABLE_INTRS & ~UTP_TRANSFER_REQ_COMPL : UFSHCD_ENABLE_INTRS);
+ 
+ 	/* Configure interrupt aggregation */
+ 	if (ufshcd_is_intr_aggr_allowed(hba))
+@@ -5939,7 +6032,7 @@ static int ufshcd_link_startup(struct ufs_hba *hba)
+ 	if (bp_owner(hba)) {
+ 		if (atomic_read(&bp.fault))
+ 			return -EIO;
+-		bp.stage = "sdb";
++		bp.stage = hba->mcq_enabled ? "mcq-lists" : "sdb";
+ 	}
+ 	ret = ufshcd_make_hba_operational(hba);
+ out:
+@@ -6482,6 +6575,23 @@ void ufshcd_release_scsi_cmd(struct ufs_hba *hba, struct scsi_cmnd *cmd)
+ 	ufshcd_clk_scaling_update_busy(hba);
+ }
+ 
++/* UFSHCI 4.0 derives the tag from the UCD address. Check the full address
++ * before using the quotient as a tag, including the separate tag-zero UCD.
++ */
++static bool ylp_mcq_live(struct ufs_hba *hba, int tag, struct cq_entry *cqe)
++{
++	u64 addr;
++
++	if (!cqe || tag < 0 || tag >= hba->nutrs || tag >= BITS_PER_LONG)
++		return false;
++	addr = le64_to_cpu(cqe->command_desc_base_addr) & GENMASK_ULL(63, 7);
++	if (addr != le64_to_cpu(hba->utrdl_base_addr[tag].command_desc_base_addr))
++		return false;
++
++	guard(spinlock_irqsave)(&ylp_sdb_lock);
++	return ylp_sdb.owner == hba && (ylp_sdb.live & BIT(tag));
++}
++
+ /**
+  * ufshcd_compl_one_cqe - handle a completion queue entry
+  * @hba: per adapter instance
+@@ -6491,16 +6601,29 @@ void ufshcd_release_scsi_cmd(struct ufs_hba *hba, struct scsi_cmnd *cmd)
+ void ufshcd_compl_one_cqe(struct ufs_hba *hba, int task_tag,
+ 			  struct cq_entry *cqe)
+ {
+-	struct scsi_cmnd *cmd = ufshcd_tag_to_cmd(hba, task_tag);
+-	struct ufshcd_lrb *lrbp = scsi_cmd_priv(cmd);
+-	bool sdb = !hba->mcq_enabled;
++	struct scsi_cmnd *cmd;
++	struct ufshcd_lrb *lrbp;
++	bool track = !hba->mcq_enabled || bp_owner(hba);
+ 	bool data = false;
+ 	enum utp_ocs ocs;
+ 
++	if (hba->mcq_enabled && bp_owner(hba) && !ylp_mcq_live(hba, task_tag, cqe)) {
++		atomic_cmpxchg(&bp.fault, 0, -EIO);
++		return;
++	}
++	cmd = ufshcd_tag_to_cmd(hba, task_tag);
+ 	if (WARN_ONCE(!cmd, "invalid completion tag %d, cqe->command_desc_base_addr = %#llx\n",
+ 		      task_tag, cqe ? le64_to_cpu(cqe->command_desc_base_addr) : 0ULL))
+ 		return;
+ 
++	lrbp = scsi_cmd_priv(cmd);
++	if (cqe && !task_tag && bp_owner(hba) && in_interrupt()) {
++		guard(spinlock_irqsave)(&hba->outstanding_lock);
++		if (!bp.nop_verified && bp.sent && !bp.expired && bp.rq == scsi_cmd_to_rq(cmd) &&
++		    hba->dev_cmd.type == DEV_CMD_TYPE_NOP)
++			bp.irq_done = true;
++	}
++
+ 	if (hba->monitor.enabled) {
+ 		lrbp->compl_time_stamp = ktime_get();
+ 		lrbp->compl_time_stamp_local_clock = local_clock();
+@@ -6525,12 +6648,13 @@ void ufshcd_compl_one_cqe(struct ufs_hba *hba, int task_tag,
+ 			(struct utp_upiu_req *)lrbp->ucd_rsp_ptr);
+ 		cmd->result = 0;
+ 	}
+-	if (sdb)
+-		ylp_sdb_complete(hba, task_tag, data,
+-				 lrbp->utr_descriptor_ptr->header.ocs == OCS_SUCCESS);
++	if (track) {
++		ocs = cqe ? ufshcd_get_tr_ocs(lrbp, cqe) : lrbp->utr_descriptor_ptr->header.ocs;
++		ylp_sdb_complete(hba, task_tag, data, ocs == OCS_SUCCESS);
++	}
+ 	/* The command and slot may be reused inside scsi_done(). */
+ 	scsi_done(cmd);
+-	if (sdb)
++	if (track)
+ 		ylp_sdb_returned();
+ }
+ 
+@@ -8035,9 +8159,13 @@ static irqreturn_t ufshcd_sl_intr(struct ufs_hba *hba, u32 intr_status)
+ 	if (intr_status & UTP_TASK_REQ_COMPL)
+ 		retval |= ufshcd_tmc_handler(hba);
+ 
+-	if (intr_status & UTP_TRANSFER_REQ_COMPL)
++	if ((intr_status & UTP_TRANSFER_REQ_COMPL) && !hba->mcq_enabled)
+ 		retval |= ufshcd_transfer_req_compl(hba);
+ 
++	/* Don't dereference the queue pointers before ufshcd_config_mcq(). */
++	if (hba->ylp_private_irq && !smp_load_acquire(&hba->mcq_esi_enabled))
++		return retval;
++
+ 	if (intr_status & MCQ_CQ_EVENT_STATUS)
+ 		retval |= ufshcd_handle_mcq_cq_events(hba, false);
+ 
+@@ -9892,6 +10020,8 @@ static int ufshcd_alloc_mcq(struct ufs_hba *hba)
+ 	ret = ufshcd_get_hba_mac(hba);
+ 	if (ret < 0)
+ 		return ret;
++	if (bp_owner(hba) && (ret <= UFSHCD_NUM_RESERVED || ret > BITS_PER_LONG))
++		return -ERANGE;
+ 
+ 	hba->nutrs = ret;
+ 	ret = ufshcd_mcq_init(hba);
+@@ -9922,21 +10052,33 @@ static int ufshcd_alloc_mcq(struct ufs_hba *hba)
+ 	return ret;
+ }
+ 
+-static void ufshcd_config_mcq(struct ufs_hba *hba)
++static int ufshcd_config_mcq(struct ufs_hba *hba)
+ {
++	bool first = !hba->mcq_esi_enabled;
+ 	int ret;
+ 
+ 	ret = ufshcd_mcq_vops_config_esi(hba);
+-	hba->mcq_esi_enabled = !ret;
++	if (hba->ylp_private_irq && ret)
++		return ret;
+ 	dev_info(hba->dev, "ESI %sconfigured\n", ret ? "is not " : "");
+ 
+ 	ufshcd_mcq_make_queues_operational(hba);
+ 	ufshcd_mcq_config_mac(hba, hba->nutrs);
++	if (hba->ylp_private_irq) {
++		ret = ufshcd_ylp_mcq_idle(hba);
++		if (ret)
++			return ret;
++	}
++	/* Publish every queue pointer to the already live controller IRQ. */
++	smp_store_release(&hba->mcq_esi_enabled, !ret);
++	if (first && hba->is_irq_enabled)
++		ylp_esi_irqs(hba, enable_irq);
+ 
+ 	dev_info(hba->dev, "MCQ configured, nr_queues=%d, io_queues=%d, read_queue=%d, poll_queues=%d, queue_depth=%d\n",
+ 		 hba->nr_hw_queues, hba->nr_queues[HCTX_TYPE_DEFAULT],
+ 		 hba->nr_queues[HCTX_TYPE_READ], hba->nr_queues[HCTX_TYPE_POLL],
+ 		 hba->nutrs);
++	return 0;
+ }
+ 
+ /**
+@@ -9980,8 +10122,9 @@ static ssize_t ylp_link_show(struct device *dev, struct device_attribute *attr,
+ 	spin_unlock_irqrestore(&hba->outstanding_lock, flags);
+ 
+ 	return sysfs_emit(buf,
+-		"%s\nA1_SDB reads=%llu read_bytes=%llu writes=%llu write_bytes=%llu retry_marks=%llu peak=%u fault=%d\n",
+-		bp.link, io.reads, io.read_bytes, io.writes, io.write_bytes,
++		"%s\nA1_%s reads=%llu read_bytes=%llu writes=%llu write_bytes=%llu retry_marks=%llu peak=%u fault=%d\n",
++		bp.link, hba->mcq_enabled ? "MCQ" : "SDB",
++		io.reads, io.read_bytes, io.writes, io.write_bytes,
+ 		io.retry_marks, io.peak, atomic_read(&bp.fault));
+ }
+ static DEVICE_ATTR_RO(ylp_link);
+@@ -10259,7 +10402,9 @@ static int ufshcd_device_init(struct ufs_hba *hba, bool init_dev_params)
+ 
+ 	/* Reconfigure MCQ upon reset */
+ 	if (hba->mcq_enabled && !init_dev_params) {
+-		ufshcd_config_mcq(hba);
++		ret = ufshcd_config_mcq(hba);
++		if (ret)
++			return ret;
+ 		ufshcd_mcq_enable(hba);
+ 	}
+ 
+@@ -10283,7 +10428,9 @@ static int ufshcd_device_init(struct ufs_hba *hba, bool init_dev_params)
+ 			return ret;
+ 		if (is_mcq_supported(hba) &&
+ 		    hba->quirks & UFSHCD_QUIRK_REINIT_AFTER_MAX_GEAR_SWITCH) {
+-			ufshcd_config_mcq(hba);
++			ret = ufshcd_config_mcq(hba);
++			if (ret)
++				return ret;
+ 			ufshcd_mcq_enable(hba);
+ 		}
+ 	}
+@@ -11715,9 +11862,19 @@ static int ylp_h8_change(struct ufs_hba *hba, bool resume)
+ 
+ 	ret = -EBUSY;
+ 	if (ufshcd_ylp_terminal_busy(hba) || !ufshcd_is_hba_active(hba) ||
+-	    ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL) ||
++	    (!hba->mcq_enabled && ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL)) ||
+ 	    ufshcd_readl(hba, REG_UTP_TASK_REQ_DOOR_BELL))
+ 		goto release;
++	/* On restore this check runs before unmasking either kind of IRQ. */
++	if (hba->mcq_enabled && !resume) {
++		ret = ufshcd_ylp_mcq_idle(hba);
++		if (ret) {
++			if (ret != -EBUSY)
++				ret = ylp_h8_fail(hba, ret);
++			goto release;
++		}
++		ret = -EBUSY;
++	}
+ 	mask = ufshcd_readl(hba, REG_INTERRUPT_ENABLE);
+ 	if ((mask & UFSHCD_UIC_HIBERN8_MASK) != UFSHCD_UIC_HIBERN8_MASK ||
+ 	    (ufshcd_readl(hba, REG_INTERRUPT_STATUS) & UFSHCD_UIC_PWR_MASK))
+@@ -11761,6 +11918,13 @@ static int ylp_restore_h8(struct ufs_hba *hba)
+ 	ret = ufs_qcom_ylp_unpark(hba);
+ 	if (ret || !ufs_qcom_ylp_sleep_ready(hba) || !ufshcd_is_hba_active(hba))
+ 		return ylp_h8_fail(hba, ret ?: -EIO);
++	if (hba->mcq_enabled) {
++		if (!hba->mcq_esi_enabled || ylp181bn_bases(hba))
++			return ylp_h8_fail(hba, -EIO);
++		ret = ylp181bn_lists(hba, true);
++		if (ret)
++			return ylp_h8_fail(hba, ret);
++	}
+ 	ufshcd_enable_irq(hba);
+ 	ret = ylp_h8_change(hba, true);
+ 	if (IS_ENABLED(CONFIG_YLP_SLEEP_TRACE))
+@@ -12174,10 +12338,11 @@ int ufshcd_runtime_resume(struct device *dev)
+ EXPORT_SYMBOL(ufshcd_runtime_resume);
+ #endif /* CONFIG_PM */
+ 
+-/* Shutdown observation only. No IRQ masking, command or power transition. */
++/* Common to both H8 paths and the read-only shutdown observation. */
+ static int ufshcd_ylp_snapshot_guard(struct ufs_hba *hba)
+ {
+-	if (!hba->scsi_host_added || !hba->is_powered || hba->mcq_enabled ||
++	if (!hba->scsi_host_added || !hba->is_powered ||
++	    (hba->mcq_enabled && !hba->mcq_esi_enabled) ||
+ 	    hba->pm_op_in_progress || hba->ufshcd_state != UFSHCD_STATE_OPERATIONAL ||
+ 	    !ufshcd_is_link_active(hba) || !ufshcd_is_ufs_dev_active(hba) ||
+ 	    ufshcd_is_clkgating_allowed(hba) || ufshcd_is_auto_hibern8_enabled(hba))
+@@ -12224,7 +12389,14 @@ static int ufshcd_ylp_sdb_snapshot(struct ufs_hba *hba, bool observe)
+ 	if (ret)
+ 		goto resume;
+ 	budget = ufshcd_pending_cmds(hba);
+-	tr = ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL);
++	if (hba->mcq_enabled) {
++		ret = ufshcd_ylp_mcq_idle(hba);
++		if (ret)
++			goto resume;
++		tr = 0;
++	} else {
++		tr = ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL);
++	}
+ 	tm = ufshcd_readl(hba, REG_UTP_TASK_REQ_DOOR_BELL);
+ 	requests = READ_ONCE(hba->outstanding_reqs);
+ 	tasks = READ_ONCE(hba->outstanding_tasks);
+@@ -12232,9 +12404,10 @@ static int ufshcd_ylp_sdb_snapshot(struct ufs_hba *hba, bool observe)
+ 	busy = ylp_sdb_busy(hba, &stats);
+ 	ufshcd_resume_command_processing(hba);
+ 
+-	dev_info(hba->dev, "YLP sdb submitted=%llu scsi=%llu reads=%llu bytes=%llu "
++	dev_info(hba->dev, "YLP %s submitted=%llu scsi=%llu reads=%llu bytes=%llu "
+ 		 "mapped=%llu released=%llu completed=%llu returned=%llu live=%lx data=%lx "
+ 		 "bad_ocs=%llu faults=%llu busy=%u\n",
++		 hba->mcq_enabled ? "mcq" : "sdb",
+ 		 stats.submitted, stats.scsi, stats.reads, stats.bytes,
+ 		 stats.mapped, stats.released, stats.completed, stats.returned,
+ 		 stats.live, stats.data, stats.bad_ocs, stats.faults, busy);
+@@ -12445,6 +12618,33 @@ static const struct blk_mq_ops ufshcd_tmf_ops = {
+ 	.queue_rq = ufshcd_queue_tmf,
+ };
+ 
++/* Select MCQ only on the explicit two-window YLP tree. The handoff and
++ * HCE checks still run in the original mode. Allocation can free the old
++ * SDB descriptors, so abort initialization on any error.
++ */
++static int ylp_select_mcq(struct ufs_hba *hba)
++{
++	int ret;
++
++	if (!bp_owner(hba) || device_property_match_string(hba->dev, "reg-names", "mcq") < 0)
++		return 0;
++
++	bp.stage = "mcq-alloc";
++	if (!hba->mcq_sup || hba->ufs_version != ufshci_version(4, 0) ||
++	    !hba->ylp_private_irq || !device_property_present(hba->dev, "msi-parent") ||
++	    ufshcd_readl(hba, REG_UFS_MEM_CFG))
++		return -EOPNOTSUPP;
++	ret = ufshcd_alloc_mcq(hba);
++	if (ret)
++		return ret;
++
++	ufshcd_mcq_enable(hba);
++	if (ufshcd_readl(hba, REG_UFS_MEM_CFG) != MCQ_MODE_SELECT)
++		return -EIO;
++	bp.stage = "scsi-host";
++	return 0;
++}
++
+ static int ufshcd_add_scsi_host(struct ufs_hba *hba)
+ {
+ 	int err;
+@@ -12452,17 +12652,9 @@ static int ufshcd_add_scsi_host(struct ufs_hba *hba)
+ 	WARN_ON_ONCE(!hba->host->can_queue);
+ 	WARN_ON_ONCE(!hba->host->cmd_per_lun);
+ 
+-	if (is_mcq_supported(hba)) {
+-		ufshcd_mcq_enable(hba);
+-		err = ufshcd_alloc_mcq(hba);
+-		if (err) {
+-			/* Continue with SDB mode */
+-			ufshcd_mcq_disable(hba);
+-			use_mcq_mode = false;
+-			dev_err(hba->dev, "MCQ mode is disabled, err=%d\n",
+-				err);
+-		}
+-	}
++	err = ylp_select_mcq(hba);
++	if (err)
++		return err;
+ 	if (!is_mcq_supported(hba) && !hba->lsdb_sup) {
+ 		dev_err(hba->dev,
+ 			"%s: failed to initialize (legacy doorbell mode not supported)\n",
+@@ -12813,14 +13005,19 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
+ 	if (err)
+ 		goto out_host;
+ 
+-	if (bp_owner(hba) && (hba->mcq_enabled || atomic_read(&bp.fault) ||
+-			       (hba->quirks & UFSHCD_QUIRK_SKIP_PH_CONFIGURATION))) {
++	if (bp_owner(hba) && (atomic_read(&bp.fault) ||
++			      (hba->quirks & UFSHCD_QUIRK_SKIP_PH_CONFIGURATION))) {
+ 		err = -EIO;
+ 		goto held;
+ 	}
+ 
+-	if (hba->mcq_enabled)
+-		ufshcd_config_mcq(hba);
++	if (hba->mcq_enabled) {
++		if (bp_owner(hba))
++			bp.stage = "mcq-config";
++		err = ufshcd_config_mcq(hba);
++		if (err)
++			goto out_host;
++	}
+ 
+ 	if (hba->quirks & UFSHCD_QUIRK_SKIP_PH_CONFIGURATION)
+ 		goto initialized;
+@@ -12844,9 +13041,11 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
+ 
+ 		bp.stage = "nop-in";
+ 		synchronize_irq(hba->irq);
++		ylp_esi_irqs(hba, synchronize_irq);
+ 		busy = ylp_sdb_busy(hba, &stats);
+-		dev_info(dev, "YLP nop-in tag=0 ocs=0 irq=%d sdb=%llu/%llu/%llu scsi=%llu busy=%d\n",
+-			 bp.irq_done, stats.submitted, stats.completed,
++		dev_info(dev, "YLP nop-in tag=0 ocs=0 irq=%d %s=%llu/%llu/%llu scsi=%llu busy=%d\n",
++			 bp.irq_done, hba->mcq_enabled ? "mcq" : "sdb",
++			 stats.submitted, stats.completed,
+ 			 stats.returned, stats.scsi, busy);
+ 		if (busy || !bp.irq_done || !bp.sent || !bp.callback ||
+ 		    stats.submitted != 1 || stats.scsi || stats.mapped ||
+diff --git a/drivers/ufs/host/ufs-qcom.c b/drivers/ufs/host/ufs-qcom.c
+index 7a9452b9385926f2ff78eab234e1d96c825d4835..0360c61fb4070b544b8686723fdbc557df849039 100644
+--- a/drivers/ufs/host/ufs-qcom.c
++++ b/drivers/ufs/host/ufs-qcom.c
+@@ -1730,6 +1730,8 @@ static const struct reset_control_ops ufs_qcom_reset_ops = {
+  */
+ struct ylp_ufs_resources {
+ 	struct ufs_qcom_host host;
++	struct regulator *ref_pad;
++	struct regulator *vccq_parent;
+ 	struct device *mx;
+ 	struct notifier_block mx_nb;
+ #ifdef CONFIG_YLP_UFS_S2IDLE_H8
+@@ -1878,6 +1880,63 @@ static int ylp_ufs_guard(struct device *owner, struct device *supplier)
+ 	return devm_add_action_or_reset(owner, ylp_ufs_drop_guard, supplier);
+ }
+ 
++static void ufs_qcom_ylp_put_inputs(void *data)
++{
++	struct ylp_ufs_resources *res = data;
++	int ret;
++
++	if (res->ref_pad) {
++		ret = regulator_disable(res->ref_pad);
++		if (ret)
++			pr_err("YLP UFS reference pad release failed: %d\n", ret);
++	}
++	if (res->vccq_parent) {
++		ret = regulator_disable(res->vccq_parent);
++		if (ret)
++			pr_err("YLP UFS VCCQ input release failed: %d\n", ret);
++	}
++}
++
++/*
++ * Resolve both inputs before the first enable. The YLP host keeps the
++ * reference clock and an ACTIVE device across both forms of Hibern8.
++ * Bracket the host lifetime, including generic probe failure, so the
++ * radio can independently drop its reference to the shared input.
++ */
++static int ufs_qcom_ylp_get_inputs(struct device *dev, struct ylp_ufs_resources *res)
++{
++	int ret;
++
++	if (of_property_present(dev->of_node, "vddp-ref-clk-supply")) {
++		res->ref_pad = devm_regulator_get_optional(dev, "vddp-ref-clk");
++		if (IS_ERR(res->ref_pad))
++			return PTR_ERR(res->ref_pad);
++	}
++	if (of_property_present(dev->of_node, "vccq-parent-supply")) {
++		res->vccq_parent = devm_regulator_get_optional(dev, "vccq-parent");
++		if (IS_ERR(res->vccq_parent))
++			return PTR_ERR(res->vccq_parent);
++	}
++	if (!res->ref_pad && !res->vccq_parent)
++		return 0;
++
++	if (res->ref_pad) {
++		ret = regulator_enable(res->ref_pad);
++		if (ret)
++			return ret;
++	}
++	if (res->vccq_parent) {
++		ret = regulator_enable(res->vccq_parent);
++		if (ret) {
++			res->vccq_parent = NULL;
++			ufs_qcom_ylp_put_inputs(res);
++			return ret;
++		}
++	}
++
++	return devm_add_action_or_reset(dev, ufs_qcom_ylp_put_inputs, res);
++}
++
+ static int ufs_qcom_ylp_prepare(struct device *dev)
+ {
+ 	struct ylp_ufs_resources *res;
+@@ -1949,6 +2008,8 @@ static int ufs_qcom_ylp_prepare(struct device *dev)
+ 	if (!ret && regulator_get_mode(vccq) != REGULATOR_MODE_FAST)
+ 		ret = -EIO;
+ 	devm_regulator_put(vccq);
++	if (!ret)
++		ret = ufs_qcom_ylp_get_inputs(dev, res);
+ 	if (!ret)
+ 		dev_info(dev, "YLP UFS MX NOM, VCCQ FAST, suppliers ready\n");
+ 	return ret;
+@@ -2853,6 +2914,23 @@ static void ufs_qcom_config_scaling_param(struct ufs_hba *hba,
+ 	hba->clk_scaling.suspend_on_no_request = true;
+ }
+ 
++static int ylp_mcq_check_resource(struct ufs_hba *hba, struct resource *mcq)
++{
++	struct platform_device *pdev = to_platform_device(hba->dev);
++	struct resource *std = platform_get_resource_byname(pdev, IORESOURCE_MEM, "std");
++	unsigned int nr = hba->nr_hw_queues;
++
++	/* Match the fixed QCOM operation offsets before mapping a second bank. */
++	if (!std || std != platform_get_resource(pdev, IORESOURCE_MEM, 0) ||
++	    resource_size(std) < REG_UFS_CFG3 + sizeof(u32) ||
++	    !nr || nr > MAX_ESI_VEC || nr <= hba->nr_queues[HCTX_TYPE_POLL] ||
++	    ufshcd_mcq_queue_cfg_addr(hba) != UFS_QCOM_MCQ_CONFIG_OFFSET ||
++	    mcq->start != std->start + UFS_QCOM_MCQ_CONFIG_OFFSET ||
++	    resource_size(mcq) < UFS_QCOM_MCQ_SQD_OFFSET + nr * UFS_QCOM_MCQ_STRIDE)
++		return -EINVAL;
++	return 0;
++}
++
+ static int ufs_qcom_mcq_config_resource(struct ufs_hba *hba)
+ {
+ 	struct platform_device *pdev = to_platform_device(hba->dev);
+@@ -2865,6 +2943,9 @@ static int ufs_qcom_mcq_config_resource(struct ufs_hba *hba)
+ 		return -ENODEV;
+ 	}
+ 
++	if (hba->ylp_private_irq && ylp_mcq_check_resource(hba, res))
++		return dev_err_probe(hba->dev, -EINVAL, "Inconsistent MCQ window or queues\n");
++
+ 	hba->mcq_base = devm_ioremap_resource(hba->dev, res);
+ 	if (IS_ERR(hba->mcq_base)) {
+ 		dev_err(hba->dev, "Failed to map MCQ region: %ld\n",
+@@ -2963,9 +3044,18 @@ static irqreturn_t ufs_qcom_mcq_esi_handler(int irq, void *data)
+ 	return IRQ_HANDLED;
+ }
+ 
++static bool ylp_esi_ready(struct ufs_hba *hba, struct ufs_qcom_host *host)
++{
++	return host->esi_enabled &&
++		ufshcd_readl(hba, REG_UFS_ESILBA) == host->esi_msg.address_lo &&
++		ufshcd_readl(hba, REG_UFS_ESIUBA) == host->esi_msg.address_hi &&
++		FIELD_GET(ESI_VEC_MASK, ufshcd_readl(hba, REG_UFS_CFG3)) == MAX_ESI_VEC - 1;
++}
++
+ static int ufs_qcom_config_esi(struct ufs_hba *hba)
+ {
+ 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
++	unsigned long flags = hba->ylp_private_irq ? IRQF_NO_AUTOEN : IRQF_SHARED;
+ 	struct ufs_qcom_irq *qi;
+ 	int nr_irqs, ret;
+ 
+@@ -2983,8 +3073,8 @@ static int ufs_qcom_config_esi(struct ufs_hba *hba)
+ 	ret = platform_device_msi_init_and_alloc_irqs(hba->dev, nr_irqs,
+ 						      ufs_qcom_write_msi_msg);
+ 	if (ret) {
+-		dev_warn(hba->dev, "Platform MSI not supported or failed, continuing without ESI\n");
+-		return ret; /* Continue without ESI */
++		dev_warn(hba->dev, "Platform MSI allocation failed: %d\n", ret);
++		return ret;
+ 	}
+ 
+ 	qi = devm_kzalloc_objs(hba->dev, *qi, nr_irqs);
+@@ -2998,8 +3088,9 @@ static int ufs_qcom_config_esi(struct ufs_hba *hba)
+ 		qi[idx].idx = idx;
+ 		qi[idx].hba = hba;
+ 
+-		ret = devm_request_irq(hba->dev, qi[idx].irq, ufs_qcom_mcq_esi_handler,
+-				       IRQF_SHARED, "qcom-mcq-esi", qi + idx);
++		ret = qi[idx].irq ? devm_request_irq(hba->dev, qi[idx].irq,
++						    ufs_qcom_mcq_esi_handler, flags,
++						    "qcom-mcq-esi", qi + idx) : -ENXIO;
+ 		if (ret) {
+ 			/* Free previously allocated IRQs */
+ 			for (int j = 0; j < idx; j++)
+@@ -3010,6 +3101,11 @@ static int ufs_qcom_config_esi(struct ufs_hba *hba)
+ 		}
+ 	}
+ 
++	/* The core starts these private IRQs only after initializing all CQs. */
++	if (hba->ylp_private_irq) {
++		for (int i = 0; i < nr_irqs; i++)
++			hba->uhq[i].ylp_esi_irq = qi[i].irq;
++	}
+ 	host->esi_enabled = true;
+ 
+ enable:
+@@ -3017,6 +3113,8 @@ static int ufs_qcom_config_esi(struct ufs_hba *hba)
+ 		ufshcd_rmwl(hba, ESI_VEC_MASK, FIELD_PREP(ESI_VEC_MASK, MAX_ESI_VEC - 1),
+ 			    REG_UFS_CFG3);
+ 	}
++	if (hba->ylp_private_irq && !ylp_esi_ready(hba, host))
++		return -EIO;
+ 	ufshcd_mcq_enable_esi(hba);
+ 	return 0;
+ }
+@@ -3631,7 +3729,8 @@ bool ufs_qcom_ylp_sleep_ready(struct ufs_hba *hba)
+ 		return false;
+ 	host = &res->host;
+ 	return ylp_suppliers_on(hba, res) && host->is_lane_clks_enabled &&
+-		dev_gpd_data(res->mx)->performance_state == RPMH_REGULATOR_LEVEL_NOM;
++		dev_gpd_data(res->mx)->performance_state == RPMH_REGULATOR_LEVEL_NOM &&
++		(!hba->mcq_enabled || ylp_esi_ready(hba, host));
+ }
+ 
+ /* AXI and AGGRE share a parent. Leave QMP, reference and both GDSCs on. */
+diff --git a/include/ufs/ufshcd.h b/include/ufs/ufshcd.h
+index 3e5269c0f0ecdb231615fc72fa52e8c77063f4e4..a62c5ad0f449a07e2bfddfe5826dab1ce5fb7b26 100644
+--- a/include/ufs/ufshcd.h
++++ b/include/ufs/ufshcd.h
+@@ -989,7 +989,7 @@ enum ufshcd_mcq_opr {
+  * @priv: pointer to variant specific private data
+  * @sg_entry_size: size of struct ufshcd_sg_entry (may include variant fields)
+  * @irq: Irq number of the controller
+- * @ylp_private_irq: diagnostic HLOS SDB IRQ requested without IRQF_SHARED
++ * @ylp_private_irq: YLP controller and any ESI IRQs are not shared
+  * @is_irq_enabled: whether or not the UFS controller interrupt is enabled.
+  * @dev_ref_clk_freq: reference clock frequency
+  * @quirks: bitmask with information about deviations from the UFSHCI standard.
+@@ -1304,6 +1304,7 @@ struct ufs_hba {
+  * @cqe_dma_addr: completion queue dma address
+  * @max_entries: max number of slots in this hardware queue
+  * @id: hardware queue ID
++ * @ylp_esi_irq: YLP private completion IRQ, zero for a polled queue
+  * @sq_tail_slot: current slot to which SQ tail pointer is pointing
+  * @sq_lock: serialize submission queue access
+  * @cq_tail_slot: current slot to which CQ tail pointer is pointing
+@@ -1323,6 +1324,7 @@ struct ufs_hw_queue {
+ 	dma_addr_t cqe_dma_addr;
+ 	u32 max_entries;
+ 	u32 id;
++	unsigned int ylp_esi_irq;
+ 	u32 sq_tail_slot;
+ 	spinlock_t sq_lock;
+ 	u32 cq_tail_slot;

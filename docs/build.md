@@ -22,7 +22,7 @@ tools/prepare.sh "$work/upstream" "$work/linux"
 An existing Linux Git repository with [the required commit](../kernel/upstream)
 works in place of `"$work/upstream"`. The script archives that commit
 without changing the input checkout. It applies the [series](../kernel/series)
-in file order, copies [the board sources](../board/) and checks all 448
+in file order, copies [the board sources](../board/) and checks all 470
 listed files. Look for `Verified Linux sources`. A missing commit, patch
 error or hash mismatch stops preparation. Use a fresh destination outside
 any Git checkout for each replay.
@@ -48,11 +48,22 @@ They do not load drivers or communicate with a tablet.
 [The build script](../tools/build.sh) verifies the digests again and
 replaces the **output** `.config` with the [preview configuration](../kernel/preview.config).
 Use a dedicated output directory. It checks the selected options, compiles
-41 objects and builds the base DTB. [The DT check](../tools/check-dtb.sh)
+67 objects and builds the base DTB. [The DT check](../tools/check-dtb.sh)
 resolves the supply phandles and PMIC temperature channel in the base tree
 and a temporary dual-radio composition. The temporary variant is discarded.
 The check uses Kbuild's usual warning settings for inherited node addresses.
-It covers the listed connections only. It does not run a full schema audit.
+The checks also compose and inspect the [optional native trees](integration.md#native-usb-rtc-and-ufs).
+Clang can warn about `-nostdlibinc`. When compiled alone, the RTC overlay
+has no interrupt parent. The script verifies the SPMI interrupt controller
+and four-cell specifier in the applied tree. This check covers selected
+connections only.
+
+For the optional USB2 host and device paths, choose a separate output
+directory. This adds the DWC3 role and host objects and platform xHCI.
+
+```sh
+YLP_USB=otg tools/build.sh "$work/linux" "$work/otg" check
+```
 
 ## 3. Link the kernel and modules
 
@@ -69,7 +80,7 @@ wc -l "$work/obj/modules.order"
 | --- | --- |
 | `arch/arm64/boot/Image` | ARM64 kernel with an empty embedded firmware list |
 | `arch/arm64/boot/dts/qcom/kaanapali-honor-ylp-w00.dtb` | Base board, including the M31 and UFS REFGEN connections |
-| `modules.order` | Build order for 34 in-tree modules |
+| `modules.order` | Build order for the selected in-tree modules |
 | `relay/ylp-oem.ko` and `relay/crc-itu-t.ko` | External Pogo relay and CRC modules |
 
 The preview leaves sleep tracing, stage display, debugfs and dynamic
@@ -102,3 +113,14 @@ The [example](../nixos/configuration.nix) expects an external kernel,
 stage 1 and an ext4 root labelled `YLP-ROOTFS`. The root account is locked.
 It supplies no credentials, desktop, remote access or automatic hardware
 services. The example does not turn the kernel outputs into a boot image.
+
+## Optional desktop replay
+
+Outside the build shell, run the GNOME Shell 51.1 brightness test with the
+pinned Nixpkgs. It exercises the original and patched code with GJS and
+real GLib variants. The Python suspend tests run under `tools/test.sh`
+with simulated display, audio and power state.
+
+```sh
+nix-build nixos/tests/gnome-brightness.nix --no-out-link
+```

@@ -1,0 +1,84 @@
+diff --git a/drivers/soc/qcom/llcc-qcom.c b/drivers/soc/qcom/llcc-qcom.c
+index fa06799042912fe3a1d48d39e50bc87e5580cef6..d05021e566308f85c8d5a10709837e15970bd040 100644
+--- a/drivers/soc/qcom/llcc-qcom.c
++++ b/drivers/soc/qcom/llcc-qcom.c
+@@ -5381,7 +5381,8 @@ static int _qcom_llcc_cfg_program(const struct llcc_slice_config *config,
+ }
+ 
+ static int _qcom_llcc_cfg_program_v6(const struct llcc_slice_config *config,
+-				     const struct qcom_llcc_config *cfg)
++				     const struct qcom_llcc_config *cfg,
++				     bool program_cap_alloc)
+ {
+ 	u32 stale_en, stale_cap_en, mru_uncap_en, mru_rollover;
+ 	u32 alloc_oneway_en, ovcap_en, ovcap_prio, vict_prio;
+@@ -5432,6 +5433,17 @@ static int _qcom_llcc_cfg_program_v6(const struct llcc_slice_config *config,
+ 	slice_offset = config->slice_id % 32;
+ 	reg_offset = (config->slice_id / 32) * 4;
+ 
++	if (program_cap_alloc) {
++		u32 reg = cfg->reg_offset[LLCC_TRP_SID_DIS_CAP_ALLOC] + reg_offset;
++		u32 mask = BIT(slice_offset);
++
++		/* Apply the table before activation, preserving unrelated SCIDs. */
++		ret = regmap_update_bits(drv_data->bcast_regmap, reg, mask,
++					 config->dis_cap_alloc ? mask : 0);
++		if (ret)
++			return ret;
++	}
++
+ 	wren = config->write_scid_en << slice_offset;
+ 	ret = regmap_update_bits(drv_data->bcast_regmap,
+ 				 cfg->reg_offset[LLCC_TRP_WRS_EN] + reg_offset,
+@@ -5513,8 +5525,8 @@ static int _qcom_llcc_cfg_program_v6(const struct llcc_slice_config *config,
+ 	return ret;
+ }
+ 
+-static int qcom_llcc_cfg_program(struct platform_device *pdev,
+-				 const struct qcom_llcc_config *cfg)
++static int qcom_llcc_cfg_program(const struct qcom_llcc_config *cfg,
++				 bool program_cap_alloc)
+ {
+ 	int i;
+ 	u32 sz;
+@@ -5532,7 +5544,8 @@ static int qcom_llcc_cfg_program(struct platform_device *pdev,
+ 
+ 	if (drv_data->version >= LLCC_VERSION_6_0_0_0) {
+ 		for (i = 0; i < sz; i++) {
+-			ret = _qcom_llcc_cfg_program_v6(&llcc_table[i], cfg);
++			ret = _qcom_llcc_cfg_program_v6(&llcc_table[i], cfg,
++							program_cap_alloc);
+ 			if (ret)
+ 				return ret;
+ 		}
+@@ -5696,6 +5709,7 @@ static int qcom_llcc_probe(struct platform_device *pdev)
+ 	struct platform_device *llcc_edac;
+ 	const struct qcom_sct_config *cfgs;
+ 	const struct qcom_llcc_config *cfg;
++	bool program_cap_alloc = false;
+ 	u8 cfg_index;
+ 	u32 version;
+ 	struct regmap *regmap;
+@@ -5805,11 +5819,12 @@ static int qcom_llcc_probe(struct platform_device *pdev)
+ 		drv_data->cfg = cfg->sct_data;
+ 		drv_data->cfg_size = cfg->size;
+ 
+-		/* Canoe VB reserves one more KiB for the DSP island. */
++		/* Canoe VB also reserves one extra KiB for the DSP island. */
+ 		if (cfg->sct_data == kaanapali_data &&
+ 		    of_machine_is_compatible("honor,ylp-w00")) {
+ 			struct llcc_slice_config *table;
+ 
++			program_cap_alloc = !cfg->skip_llcc_cfg;
+ 			table = devm_kmemdup(dev, kaanapali_data,
+ 					     sizeof(kaanapali_data), GFP_KERNEL);
+ 			if (!table) {
+@@ -5830,7 +5845,7 @@ static int qcom_llcc_probe(struct platform_device *pdev)
+ 			goto err;
+ 		}
+ 
+-		ret = qcom_llcc_cfg_program(pdev, cfg);
++		ret = qcom_llcc_cfg_program(cfg, program_cap_alloc);
+ 		if (ret)
+ 			goto err;
+ 	}

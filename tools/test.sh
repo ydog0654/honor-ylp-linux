@@ -7,3 +7,5 @@ for test_file in pogo/tests/*.py nixos/tests/*.py; do
     printf '\nRunning %s\n' "$test_file"
     python3 -IB "$test_file"
 done
+printf '\nRunning nixos/usb/test.sh\n'
+bash nixos/usb/test.sh

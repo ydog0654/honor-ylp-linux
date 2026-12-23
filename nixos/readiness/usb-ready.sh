@@ -6,6 +6,12 @@ udc=/sys/class/udc/a600000.usb/state
 online=/sys/class/power_supply/qcom-battmgr-usb/online
 usb_type=/sys/class/power_supply/qcom-battmgr-usb/usb_type
 test -d /run/ylp && ! test -e /run/ylp/pc-seen || exit 0
+# A Type-C data graph makes the kernel the sole owner. The provider-only
+# overlay deliberately has no switch and still uses the existing watcher.
+if test -e /sys/bus/platform/devices/a600000.usb/of_node/usb-role-switch; then
+  mkdir /run/ylp/pc-seen
+  exit 0
+fi
 test -r "$state" && grep -q '^up=1 retired=0 ' "$state" || exit 0
 test -r "$udc" || exit 0
 port=$(cat "$udc") || exit 0

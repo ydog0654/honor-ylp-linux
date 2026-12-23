@@ -1,0 +1,360 @@
+diff --git a/drivers/clk/qcom/clk-branch.c b/drivers/clk/qcom/clk-branch.c
+index 444e7d8648d42ca9acc76bf3b054e3e2a7507aa1..f4dc0c14ea1d3db9b3b7e1cfa49a10960799333d 100644
+--- a/drivers/clk/qcom/clk-branch.c
++++ b/drivers/clk/qcom/clk-branch.c
+@@ -95,17 +95,36 @@ static int clk_branch_toggle(struct clk_hw *hw, bool en,
+ 		bool (check_halt)(const struct clk_branch *, bool))
+ {
+ 	struct clk_branch *br = to_clk_branch(hw);
++	struct clk_regmap *clkr = &br->clkr;
++	bool changed = false;
+ 	int ret;
+ 
+ 	if (en) {
+-		ret = clk_enable_regmap(hw);
++		if (br->rollback_on_timeout)
++			ret = regmap_update_bits_check(clkr->regmap, clkr->enable_reg,
++						       clkr->enable_mask, clkr->enable_mask,
++						       &changed);
++		else
++			ret = clk_enable_regmap(hw);
+ 		if (ret)
+ 			return ret;
+ 	} else {
+ 		clk_disable_regmap(hw);
+ 	}
+ 
+-	return clk_branch_wait(br, en, check_halt);
++	ret = clk_branch_wait(br, en, check_halt);
++	/* CCF only disables the parent when the child's enable fails. */
++	if (ret && changed) {
++		int err = regmap_clear_bits(clkr->regmap, clkr->enable_reg, clkr->enable_mask);
++
++		if (err)
++			pr_err_ratelimited("%s: failed to undo clock vote: %d\n",
++					   clk_hw_get_name(hw), err);
++		else
++			clk_branch_wait(br, false, check_halt);
++	}
++
++	return ret;
+ }
+ 
+ static int clk_branch_enable(struct clk_hw *hw)
+diff --git a/drivers/clk/qcom/clk-branch.h b/drivers/clk/qcom/clk-branch.h
+index 6bc2ba2b5350554005b7f0c84f933580b7582fc7..08961b719eed01125a5cbec4e76aa4f50b0d8aed 100644
+--- a/drivers/clk/qcom/clk-branch.h
++++ b/drivers/clk/qcom/clk-branch.h
+@@ -17,6 +17,7 @@
+  * @halt_reg: halt register
+  * @halt_bit: ANDed with @halt_reg to test for clock halted
+  * @halt_check: type of halt checking to perform
++ * @rollback_on_timeout: undo a new single-bit, active-high MMIO vote on timeout
+  * @clkr: handle between common and hardware-specific interfaces
+  *
+  * Clock which can gate its output.
+@@ -35,6 +36,7 @@ struct clk_branch {
+ #define BRANCH_HALT_DELAY		2 /* No bit to check; just delay */
+ #define BRANCH_HALT_SKIP		3 /* Don't check halt bit */
+ 
++	bool	rollback_on_timeout;
+ 	struct clk_regmap clkr;
+ };
+ 
+diff --git a/drivers/clk/qcom/clk-rcg2.c b/drivers/clk/qcom/clk-rcg2.c
+index c44c51d860e1fc464ae54755d0f43c8cae1ce236..a45d3a1013ea67f58f7ef74383c87dd9c65ca65a 100644
+--- a/drivers/clk/qcom/clk-rcg2.c
++++ b/drivers/clk/qcom/clk-rcg2.c
+@@ -1319,14 +1319,14 @@ const struct clk_ops clk_gfx3d_ops = {
+ };
+ EXPORT_SYMBOL_GPL(clk_gfx3d_ops);
+ 
+-static int clk_rcg2_set_force_enable(struct clk_hw *hw)
++static int clk_rcg2_set_force_enable(struct clk_hw *hw, bool *changed)
+ {
+ 	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
+ 	const char *name = clk_hw_get_name(hw);
+ 	int ret, count;
+ 
+-	ret = regmap_update_bits(rcg->clkr.regmap, rcg->cmd_rcgr + CMD_REG,
+-				 CMD_ROOT_EN, CMD_ROOT_EN);
++	ret = regmap_update_bits_check(rcg->clkr.regmap, rcg->cmd_rcgr + CMD_REG,
++				       CMD_ROOT_EN, CMD_ROOT_EN, changed);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -1353,23 +1353,30 @@ static int clk_rcg2_clear_force_enable(struct clk_hw *hw)
+ 					CMD_ROOT_EN, 0);
+ }
+ 
++static int clk_rcg2_finish_force_enable(struct clk_hw *hw, bool changed, int ret)
++{
++	int err;
++
++	/* On failure undo only a force-enable asserted by this operation. */
++	if (ret && !changed)
++		return ret;
++
++	err = clk_rcg2_clear_force_enable(hw);
++	return ret ?: err;
++}
++
+ static int
+ clk_rcg2_shared_force_enable_clear(struct clk_hw *hw, const struct freq_tbl *f)
+ {
+ 	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
++	bool changed = false;
+ 	int ret;
+ 
+-	ret = clk_rcg2_set_force_enable(hw);
+-	if (ret)
+-		return ret;
++	ret = clk_rcg2_set_force_enable(hw, &changed);
++	if (!ret)
++		ret = clk_rcg2_configure(rcg, f);
+ 
+-	ret = clk_rcg2_configure(rcg, f);
+-	if (ret) {
+-		clk_rcg2_clear_force_enable(hw);
+-		return ret;
+-	}
+-
+-	return clk_rcg2_clear_force_enable(hw);
++	return clk_rcg2_finish_force_enable(hw, changed, ret);
+ }
+ 
+ static int __clk_rcg2_shared_set_rate(struct clk_hw *hw, unsigned long rate,
+@@ -1428,26 +1435,17 @@ static int clk_rcg2_shared_set_floor_rate_and_parent(struct clk_hw *hw,
+ static int clk_rcg2_shared_enable(struct clk_hw *hw)
+ {
+ 	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
++	bool changed = false;
+ 	int ret;
+ 
+-	/*
+-	 * Set the update bit because required configuration has already
+-	 * been written in clk_rcg2_shared_set_rate()
+-	 */
+-	ret = clk_rcg2_set_force_enable(hw);
+-	if (ret)
+-		return ret;
+-
+-	/* Write back the stored configuration corresponding to current rate */
+-	ret = regmap_write(rcg->clkr.regmap, rcg->cmd_rcgr + CFG_REG, rcg->parked_cfg);
+-	if (ret)
+-		return ret;
+-
+-	ret = update_config(rcg);
+-	if (ret)
+-		return ret;
++	ret = clk_rcg2_set_force_enable(hw, &changed);
++	if (!ret)
++		ret = regmap_write(rcg->clkr.regmap, rcg->cmd_rcgr + CFG_REG,
++				   rcg->parked_cfg);
++	if (!ret)
++		ret = update_config(rcg);
+ 
+-	return clk_rcg2_clear_force_enable(hw);
++	return clk_rcg2_finish_force_enable(hw, changed, ret);
+ }
+ 
+ static void clk_rcg2_shared_disable(struct clk_hw *hw)
+@@ -1468,7 +1466,7 @@ static void clk_rcg2_shared_disable(struct clk_hw *hw)
+ 	 * the safe source is always on while application processor subsystem
+ 	 * is online. Therefore, the RCG can safely switch its parent.
+ 	 */
+-	clk_rcg2_set_force_enable(hw);
++	clk_rcg2_set_force_enable(hw, NULL);
+ 
+ 	regmap_write(rcg->clkr.regmap, rcg->cmd_rcgr + CFG_REG,
+ 		     rcg->safe_src_index << CFG_SRC_SEL_SHIFT);
+diff --git a/drivers/clk/qcom/gcc-kaanapali.c b/drivers/clk/qcom/gcc-kaanapali.c
+index df0e597ae1d4b18d6103a32e5a5bc7d7ad7675a4..485d6f39ecbf30c689d94b6a9a170211b40bca29 100644
+--- a/drivers/clk/qcom/gcc-kaanapali.c
++++ b/drivers/clk/qcom/gcc-kaanapali.c
+@@ -3483,8 +3483,9 @@ static void clk_kaanapali_regs_configure(struct device *dev, struct regmap *regm
+ 	regmap_update_bits(regmap, 0x52010, BIT(20), BIT(20)); /* GCC_PCIE_RSCC_CFG_AHB_CLK */
+ 	regmap_update_bits(regmap, 0x52010, BIT(21), BIT(21)); /* GCC_PCIE_RSCC_XO_CLK */
+ 
+-	/* FORCE_MEM_CORE_ON for ufs phy ice core clocks */
++	/* Retain the MCQ configuration across suspend as well as the ICE state. */
+ 	qcom_branch_set_force_mem_core(regmap, gcc_ufs_phy_ice_core_clk, true);
++	qcom_branch_set_force_mem_core(regmap, gcc_ufs_phy_axi_clk, true);
+ 
+ 	qcom_branch_set_force_mem_core(regmap, gcc_pcie_0_pipe_clk, true);
+ 	qcom_branch_set_force_periph_on(regmap, gcc_pcie_0_pipe_clk, true);
+@@ -3516,18 +3517,51 @@ static const struct of_device_id gcc_kaanapali_match_table[] = {
+ };
+ MODULE_DEVICE_TABLE(of, gcc_kaanapali_match_table);
+ 
++/* Polled, single-bit gates used by the YLP I/O resume paths. */
++static void gcc_kaanapali_ylp_clock_rollback(void)
++{
++	gcc_pcie_0_aux_clk.rollback_on_timeout = true;
++	gcc_pcie_0_cfg_ahb_clk.rollback_on_timeout = true;
++	gcc_pcie_0_slv_axi_clk.rollback_on_timeout = true;
++	gcc_pcie_0_slv_q2a_axi_clk.rollback_on_timeout = true;
++	gcc_cnoc_pcie_sf_axi_clk.rollback_on_timeout = true;
++	gcc_pcie_0_phy_aux_clk.rollback_on_timeout = true;
++	gcc_pcie_0_phy_rchng_clk.rollback_on_timeout = true;
++
++	gcc_ufs_phy_axi_clk.rollback_on_timeout = true;
++	gcc_aggre_ufs_phy_axi_clk.rollback_on_timeout = true;
++	gcc_ufs_phy_ahb_clk.rollback_on_timeout = true;
++	gcc_ufs_phy_unipro_core_clk.rollback_on_timeout = true;
++
++	gcc_cfg_noc_usb3_prim_axi_clk.rollback_on_timeout = true;
++	gcc_usb30_prim_master_clk.rollback_on_timeout = true;
++	gcc_aggre_usb3_prim_axi_clk.rollback_on_timeout = true;
++	gcc_usb30_prim_sleep_clk.rollback_on_timeout = true;
++	gcc_usb30_prim_mock_utmi_clk.rollback_on_timeout = true;
++}
++
+ static int gcc_kaanapali_probe(struct platform_device *pdev)
+ {
+ 	if (IS_ENABLED(CONFIG_SUSPEND) && of_machine_is_compatible("honor,ylp-w00")) {
++		gcc_kaanapali_ylp_clock_rollback();
++
+ 		/* Root host and its separate PHY supplier. No forced power-on. */
+ 		gcc_ufs_phy_gdsc.keep_on_s2idle = true;
+ 		gcc_ufs_mem_phy_gdsc.keep_on_s2idle = true;
+ 
++		gcc_pcie_0_gdsc.rollback_vote = true;
++		gcc_pcie_0_phy_gdsc.rollback_vote = true;
++
++		/* Runtime idle reduces bandwidth while the Gen3 link needs NOM. */
++		gcc_pcie_0_gdsc.pd.flags |= GENPD_FLAG_CHECK_RESUME |
++					    GENPD_FLAG_KEEP_RPM_PSTATE;
++
+ 		/* These consumers also fence access after noirq errors. */
+-		gcc_pcie_0_gdsc.pd.flags |= GENPD_FLAG_CHECK_RESUME;
+ 		gcc_pcie_0_phy_gdsc.pd.flags |= GENPD_FLAG_CHECK_RESUME;
+-		/* SW_COLLAPSE only, no regulator or ICC references to duplicate. */
++		/* SW_COLLAPSE only. Release the master's OPP after confirmed OFF. */
+ 		gcc_usb30_prim_gdsc.pd.flags |= GENPD_FLAG_CHECK_RESUME |
++					       GENPD_FLAG_S2IDLE_PSTATE |
++					       GENPD_FLAG_DEFER_RESUME |
+ 					       GENPD_FLAG_ROLLBACK_OFF;
+ 	}
+ 
+diff --git a/drivers/clk/qcom/gdsc.c b/drivers/clk/qcom/gdsc.c
+index 1a1182348fa8fec1306f56d482c26755b359dd3f..cfa87c8e59ddc7dbc1bbca159c5a5c0910dcd1e1 100644
+--- a/drivers/clk/qcom/gdsc.c
++++ b/drivers/clk/qcom/gdsc.c
+@@ -125,7 +125,7 @@ static int gdsc_poll_status(struct gdsc *sc, enum gdsc_status status)
+ 	return -ETIMEDOUT;
+ }
+ 
+-static int gdsc_update_collapse_bit(struct gdsc *sc, bool val)
++static int gdsc_update_collapse_bit(struct gdsc *sc, bool val, bool *changed)
+ {
+ 	u32 reg, mask;
+ 	int ret;
+@@ -138,7 +138,7 @@ static int gdsc_update_collapse_bit(struct gdsc *sc, bool val)
+ 		mask = SW_COLLAPSE_MASK;
+ 	}
+ 
+-	ret = regmap_update_bits(sc->regmap, reg, mask, val ? mask : 0);
++	ret = regmap_update_bits_check(sc->regmap, reg, mask, val ? mask : 0, changed);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -159,7 +159,7 @@ static int gdsc_update_collapse_bit(struct gdsc *sc, bool val)
+ static int gdsc_enable(struct generic_pm_domain *domain);
+ 
+ static int gdsc_toggle_logic(struct gdsc *sc, enum gdsc_status status,
+-		bool wait)
++			     bool wait, bool *changed)
+ {
+ 	/* The OFF poll failed before the supply or ICC vote was released. */
+ 	bool acquire = status == GDSC_ON && !sc->pd.restore_error;
+@@ -177,7 +177,7 @@ static int gdsc_toggle_logic(struct gdsc *sc, enum gdsc_status status,
+ 			goto err_disable_supply;
+ 	}
+ 
+-	ret = gdsc_update_collapse_bit(sc, status == GDSC_OFF);
++	ret = gdsc_update_collapse_bit(sc, status == GDSC_OFF, changed);
+ 	if (ret) {
+ 		if (status == GDSC_ON && (sc->pd.flags & GENPD_FLAG_CHECK_RESUME))
+ 			pr_err("YLP GDSC name=%s stage=vote up=-1 rc=%d\n", sc->pd.name, ret);
+@@ -315,6 +315,8 @@ static int gdsc_retain_ff_on(struct gdsc *sc)
+ static int gdsc_enable(struct generic_pm_domain *domain)
+ {
+ 	struct gdsc *sc = domain_to_gdsc(domain);
++	bool track_vote = sc->rollback_vote && !domain->restore_error;
++	bool changed = false;
+ 	int ret;
+ 
+ 	if (sc->pwrsts == PWRSTS_ON)
+@@ -332,9 +334,22 @@ static int gdsc_enable(struct generic_pm_domain *domain)
+ 		gdsc_deassert_clamp_io(sc);
+ 	}
+ 
+-	ret = gdsc_toggle_logic(sc, GDSC_ON, false);
+-	if (ret)
++	ret = gdsc_toggle_logic(sc, GDSC_ON, false, track_vote ? &changed : NULL);
++	if (ret) {
++		/*
++		 * genpd drops the parent references without calling power_off.
++		 * Release only our new vote, never one held before this call
++		 * or a vote restoring a domain that is still logically on.
++		 */
++		if (changed) {
++			int err = gdsc_toggle_logic(sc, GDSC_OFF, false, NULL);
++
++			if (err)
++				pr_err("%s: failed to withdraw power-up vote: %d\n",
++				       domain->name, err);
++		}
+ 		return ret;
++	}
+ 
+ 	if (sc->pwrsts & PWRSTS_OFF)
+ 		gdsc_force_mem_on(sc);
+@@ -416,7 +431,7 @@ static int gdsc_disable(struct generic_pm_domain *domain)
+ 	if (sc->pwrsts == PWRSTS_RET_ON)
+ 		return 0;
+ 
+-	ret = gdsc_toggle_logic(sc, GDSC_OFF, domain->synced_poweroff);
++	ret = gdsc_toggle_logic(sc, GDSC_OFF, domain->synced_poweroff, NULL);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -493,7 +508,7 @@ static int gdsc_init(struct gdsc *sc)
+ 
+ 	/* Force gdsc ON if only ON state is supported */
+ 	if (sc->pwrsts == PWRSTS_ON) {
+-		ret = gdsc_toggle_logic(sc, GDSC_ON, false);
++		ret = gdsc_toggle_logic(sc, GDSC_ON, false, NULL);
+ 		if (ret)
+ 			return ret;
+ 	}
+@@ -515,7 +530,7 @@ static int gdsc_init(struct gdsc *sc)
+ 		 * If a Votable GDSC is ON, make sure we have a Vote.
+ 		 */
+ 		if (sc->flags & VOTABLE) {
+-			ret = gdsc_update_collapse_bit(sc, false);
++			ret = gdsc_update_collapse_bit(sc, false, NULL);
+ 			if (ret)
+ 				goto err_disable_supply;
+ 		}
+diff --git a/drivers/clk/qcom/gdsc.h b/drivers/clk/qcom/gdsc.h
+index e18fde2efff5936b5892d8676b7475b4f0837233..32870462cf18028172d18a968928c84e5db67db7 100644
+--- a/drivers/clk/qcom/gdsc.h
++++ b/drivers/clk/qcom/gdsc.h
+@@ -31,6 +31,7 @@ struct reset_controller_dev;
+  * @resets: ids of resets associated with this gdsc
+  * @reset_count: number of @resets
+  * @keep_on_s2idle: reject collapse of an active domain in suspend-to-idle
++ * @rollback_vote: withdraw a newly acquired APCS vote on power-up failure
+  * @rcdev: reset controller
+  */
+ struct gdsc {
+@@ -71,6 +72,7 @@ struct gdsc {
+ #define NO_RET_PERIPH	BIT(8)
+ #define HW_CTRL_TRIGGER	BIT(9)
+ 	bool				keep_on_s2idle;
++	bool				rollback_vote;
+ 	struct reset_controller_dev	*rcdev;
+ 	unsigned int			*resets;
+ 	unsigned int			reset_count;

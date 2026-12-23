@@ -1,6 +1,15 @@
 // SPDX-License-Identifier: BSD-3-Clause
-/* L3I also supplies the PCIe0 PHY when the radio is present. */
 &apps_rsc {
+	regulators-1 {
+		/* Shared with both DSI PHYs on the display-equipped tree. */
+		ylp_l3d: ldo3 {
+			regulator-name = "pmh0110_d_l3";
+			regulator-min-microvolt = <880000>;
+			regulator-max-microvolt = <880000>;
+		};
+	};
+
+	/* L3I also supplies the PCIe0 PHY when the radio is present. */
 	regulators-6 {
 		compatible = "qcom,pmh0110-rpmh-regulators";
 		qcom,pmic-id = "I_E0";
@@ -14,6 +23,7 @@
 };
 
 &ufs_mem_phy {
+	vdda-qref-supply = <&ylp_l3d>;
 	vdda-refgen-supply = <&ylp_l3i>;
 };
 

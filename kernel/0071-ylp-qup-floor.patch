@@ -1,0 +1,18 @@
+diff --git a/drivers/interconnect/qcom/kaanapali.c b/drivers/interconnect/qcom/kaanapali.c
+index c534b61753d5889536be1add8caccda0f4468ce1..88f5165fd266ca1e7b296b6e0583509f3506d4c1 100644
+--- a/drivers/interconnect/qcom/kaanapali.c
++++ b/drivers/interconnect/qcom/kaanapali.c
+@@ -1865,6 +1865,13 @@ static int __init qnoc_driver_init(void)
+ 		/* Keep the dcvs_fp requests across AMC updates. */
+ 		bcm_mc4.wake_on_idle = true;
+ 		bcm_sh5.wake_on_idle = true;
++
++		/* Keep the QUP core minimum in ACTIVE and WAKE only. */
++		bcm_qup0.keepalive = true;
++		bcm_qup1.keepalive = true;
++		bcm_qup2.keepalive = true;
++		bcm_qup3.keepalive = true;
++		bcm_qup4.keepalive = true;
+ 	}
+ 
+ 	return platform_driver_register(&qnoc_driver);

@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/dts-v1/;
+/plugin/;
+
+/* Apply only after the connector and the high-speed data graph. */
+&{/pmic-glink/connector@0} {
+	power-role = "dual";
+	data-role = "dual";
+};
+
+&{/soc@0/usb@a600000} {
+	dr_mode = "otg";
+	role-switch-default-mode = "peripheral";
+};

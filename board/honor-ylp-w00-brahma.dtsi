@@ -11,12 +11,6 @@
 
 &apps_rsc {
 	regulators-2 {
-		ylp_s7f: smps7 {
-			regulator-name = "pmh0110_f_s7";
-			regulator-min-microvolt = <1224000>;
-			regulator-max-microvolt = <1430000>;
-		};
-
 		ylp_s8f: smps8 {
 			regulator-name = "pmh0110_f_s8";
 			regulator-min-microvolt = <1800000>;

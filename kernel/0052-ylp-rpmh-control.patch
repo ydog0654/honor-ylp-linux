@@ -1,0 +1,698 @@
+diff --git a/drivers/pmdomain/qcom/rpmhpd.c b/drivers/pmdomain/qcom/rpmhpd.c
+index 377de7e2361953c8514ff6cc81e13b6a44006ca7..61b322b747aa78ddf9eed135b62f9b15ed7273de 100644
+--- a/drivers/pmdomain/qcom/rpmhpd.c
++++ b/drivers/pmdomain/qcom/rpmhpd.c
+@@ -14,6 +14,9 @@
+ #include <linux/pm_opp.h>
+ #include <linux/suspend.h>
+ #include <linux/ylp_sleep.h>
++#ifdef CONFIG_YLP_SOC_SLEEP
++#include <clocksource/arm_arch_timer.h>
++#endif
+ #include <soc/qcom/cmd-db.h>
+ #include <soc/qcom/rpmh.h>
+ #include <dt-bindings/power/qcom-rpmpd.h>
+@@ -49,6 +52,7 @@ struct rpmhpd_domain {
+  * @addr:		Resource address as looped up using resource name from
+  *			cmd-db
+  * @early_mx:		Use explicit MX client levels during board bring-up
++ * @wait_on_drop:	Require an ARC response for asynchronous ACTIVE decreases
+  * @state_synced:	Indicator that sync_state has been invoked for the rpmhpd resource
+  */
+ struct rpmhpd {
+@@ -70,6 +74,7 @@ struct rpmhpd {
+ 	u32		addr;
+ 	bool		state_synced;
+ 	bool		early_mx;
++	bool		wait_on_drop;
+ };
+ 
+ struct rpmhpd_desc {
+@@ -78,6 +83,8 @@ struct rpmhpd_desc {
+ };
+ 
+ static DEFINE_MUTEX(rpmhpd_lock);
++/* Single YLP USB master, serialized with both MX peer votes. */
++static bool ylp_usb_master;
+ 
+ /* RPMH powerdomains */
+ 
+@@ -980,7 +987,16 @@ static int rpmhpd_send_corner(struct rpmhpd *pd, int state,
+ 		.data = corner,
+ 	};
+ 
+-	/* Rising levels and the early MX handover need a response. */
++	/*
++	 * YLP-W00 gates PRE_OFF on the last AMC completing. Request an ARC
++	 * response even when the CX voter itself need not block on a drop.
++	 * Leave the cached SLEEP and WAKE commands alone.
++	 */
++	if (pd->wait_on_drop && state == RPMH_ACTIVE_ONLY_STATE &&
++	    !sync && corner < pd->active_corner)
++		cmd.wait = 1;
++
++	/* Rising levels and the early MX handover also block the caller. */
+ 	if (sync)
+ 		return rpmh_write(pd->dev, state, &cmd, 1);
+ 	else
+@@ -1037,11 +1053,13 @@ static int rpmhpd_aggregate_corner(struct rpmhpd *pd, unsigned int corner)
+ 
+ 	active_corner = max(this_active_corner, peer_active_corner);
+ 
+-	/* Lower only SLEEP for the parked UFS link. Keep ACTIVE and WAKE
+-	 * at least NOM for the shared GCC paths. Preserve larger peer votes.
++	/*
++	 * The 200 MHz USB master needs NOM even in ordinary runtime H8.
++	 * Neither this requirement nor the s2idle UFS floor applies to SLEEP.
+ 	 */
+-	if (IS_ENABLED(CONFIG_YLP_UFS_S2IDLE_H8) && pd->early_mx &&
+-	    pm_suspend_target_state == PM_SUSPEND_TO_IDLE && mx.enabled) {
++	if (pd->early_mx &&
++	    (ylp_usb_master || (IS_ENABLED(CONFIG_YLP_UFS_S2IDLE_H8) &&
++				pm_suspend_target_state == PM_SUSPEND_TO_IDLE && mx.enabled))) {
+ 		unsigned int i;
+ 
+ 		for (i = 0; i < pd->level_count; i++)
+@@ -1109,6 +1127,153 @@ static int rpmhpd_aggregate_corner(struct rpmhpd *pd, unsigned int corner)
+ 	return 0;
+ }
+ 
++#if defined(CONFIG_YLP_SOC_SLEEP) && defined(CONFIG_QCOM_RPMHPD)
++/* One bounded slot per site. Concurrent DPM callbacks can overlap. */
++struct ylp_noirq_slot {
++	atomic_t hits;
++	u64 begin, end;
++	int rc, sample;
++	u32 leaf, saved;
++	struct ylp_rail cx, mx;
++	bool dirty;
++};
++
++static struct ylp_noirq_slot ylp_slots[YLP_NOIRQ_STEPS];
++
++static void ylp_request(const struct rpmhpd *pd, struct ylp_rail *rail)
++{
++	rail->addr = pd->addr;
++	rail->request = pd->active_corner;
++	rail->valid = pd->corners_valid;
++	rail->needs_sync = pd->needs_sync;
++}
++
++void ylp_noirq_mark(enum ylp_noirq_step step, struct device *dev, int rc)
++{
++	struct ylp_noirq_slot *s = &ylp_slots[step];
++
++	if (READ_ONCE(ylp_phase) != YLP_RESUME)
++		return;
++	if ((step == YLP_USB_PRE || step == YLP_USB_POST) &&
++	    strcmp(dev_name(dev), "a600000.usb"))
++		return;
++	if (atomic_inc_return(&s->hits) != 1)
++		return;
++
++	s->begin = arch_timer_read_counter();
++	s->rc = rc;
++	/* Bound genpd consumers, serialized against their own runtime PM. */
++	if (dev) {
++		s->leaf = READ_ONCE(dev_gpd_data(dev)->performance_state);
++		s->saved = READ_ONCE(dev_gpd_data(dev)->rpm_pstate);
++	}
++	s->sample = -EBUSY;
++	if (mutex_trylock(&rpmhpd_lock)) {
++		s->sample = -ENODEV;
++		if (cx.pd && mx.pd && cx.dev && cx.dev == mx.dev) {
++			ylp_request(&cx, &s->cx);
++			ylp_request(&mx, &s->mx);
++			s->sample = ylp_rpmh_peek(cx.dev, &s->cx, &s->mx, &s->dirty);
++		}
++		mutex_unlock(&rpmhpd_lock);
++	}
++	s->end = arch_timer_read_counter();
++}
++
++/* Called after parent power-on and PRE_ON approval, before the provider. */
++void ylp_noirq_gate(struct generic_pm_domain *pd)
++{
++	if (READ_ONCE(ylp_phase) != YLP_RESUME || !(pd->flags & GENPD_FLAG_CHECK_RESUME))
++		return;
++	if (!strcmp(pd->name, "gcc_pcie_0_phy_gdsc"))
++		ylp_noirq_mark(YLP_PHY_PRE, NULL, 0);
++	else if (!strcmp(pd->name, "gcc_pcie_0_gdsc"))
++		ylp_noirq_mark(YLP_RC_PRE, NULL, 0);
++}
++
++/* DPM has joined its workers. Print even missing or rejected observations. */
++void ylp_noirq_report(u64 cycle)
++{
++	static const char * const names[] = {
++		[YLP_USB_PRE] = "usb_pre", [YLP_USB_POST] = "usb_post",
++		[YLP_PHY_PRE] = "phy_pre", [YLP_RC_PRE] = "rc_pre",
++		[YLP_OPP_PRE] = "opp_pre", [YLP_OPP_POST] = "opp_post",
++		[YLP_LTSSM_PRE] = "ltssm_pre",
++	};
++	int i;
++
++	for (i = 0; i < YLP_NOIRQ_STEPS; i++) {
++		const struct ylp_noirq_slot *s = &ylp_slots[i];
++		const struct ylp_rail *a = &s->cx, *b = &s->mx;
++
++		pr_info("YLP RAIL cycle=%llu step=%s hits=%d begin=%llu end=%llu rc=%d sample=%d leaf=%u saved=%u dirty=%d cx=%u,%u,%u,%u,%d,%d,%d,%d mx=%u,%u,%u,%u,%d,%d,%d,%d\n",
++			cycle, names[i], atomic_read(&s->hits), s->begin, s->end,
++			s->rc, s->sample, s->leaf, s->saved, s->dirty,
++			a->request, a->active, a->sleep, a->wake,
++			a->valid, a->needs_sync, a->known, a->pending,
++			b->request, b->active, b->sleep, b->wake,
++			b->valid, b->needs_sync, b->known, b->pending);
++	}
++	memset(ylp_slots, 0, sizeof(ylp_slots));
++}
++
++/*
++ * A failed noirq release can leave the old CX request in genpd while
++ * the lower ACTIVE command is still in flight. PCIe may retrain before
++ * the consumer that tried the release gets its ordinary resume.
++ */
++int ylp_pcie_sync_cx(void)
++{
++	guard(mutex)(&rpmhpd_lock);
++	if (!cx.needs_sync)
++		return 0;
++	if (!cx.enabled || !cx.corners_valid)
++		return -EIO;
++
++	return rpmhpd_aggregate_corner(&cx, max(cx.corner, cx.enable_corner));
++}
++
++/*
++ * USB's GDSC propagates the master OPP to CX only. Re-evaluate MX with
++ * the current ordinary and active-only users, including a parked UFS link.
++ * Do not change their genpd states or rely on an unconfirmed ACTIVE vote.
++ */
++int ylp_usb_master_mx(bool on)
++{
++	unsigned int corner;
++	int ret;
++
++	guard(mutex)(&rpmhpd_lock);
++	if (!mx.pd || !mx.early_mx)
++		return -EPROBE_DEFER;
++
++	/*
++	 * A timed-out CX drop can complete after genpd kept the old OPP.
++	 * Restoring that same OPP need not call this provider again. Confirm
++	 * the current aggregate before letting the USB master start.
++	 */
++	if (on && cx.needs_sync) {
++		if (!cx.enabled || !cx.corners_valid)
++			return -EIO;
++		ret = rpmhpd_aggregate_corner(&cx, max(cx.corner, cx.enable_corner));
++		if (ret)
++			return ret;
++	}
++
++	corner = mx.enabled ? max(mx.corner, mx.enable_corner) : 0;
++	ylp_usb_master = on;
++	if (mx.corners_valid && !mx.needs_sync &&
++	    mx.level[corner] >= RPMH_REGULATOR_LEVEL_NOM)
++		return 0;
++
++	ret = rpmhpd_aggregate_corner(&mx, corner);
++	if (ret)
++		ylp_usb_master = false;
++	return ret;
++}
++EXPORT_SYMBOL_GPL(ylp_usb_master_mx);
++#endif
++
+ #ifdef CONFIG_YLP_UFS_S2IDLE_H8
+ /*
+  * On failure genpd restores the consumer's previous level in software.
+@@ -1260,11 +1425,13 @@ static int rpmhpd_probe(struct platform_device *pdev)
+ 	struct genpd_onecell_data *data;
+ 	struct rpmhpd **rpmhpds;
+ 	const struct rpmhpd_desc *desc;
++	bool ylp;
+ 
+ 	desc = of_device_get_match_data(dev);
+ 	if (!desc)
+ 		return -EINVAL;
+ 
++	ylp = desc == &kaanapali_desc && of_machine_is_compatible("honor,ylp-w00");
+ 	rpmhpds = desc->rpmhpds;
+ 	num_pds = desc->num_pds;
+ 
+@@ -1291,12 +1458,10 @@ static int rpmhpd_probe(struct platform_device *pdev)
+ 			continue;
+ 
+ 		res->dev = dev;
+-		if (desc == &kaanapali_desc && res == &cx &&
+-		    of_machine_is_compatible("honor,ylp-w00"))
++		if (ylp && res == &cx)
+ 			pd->flags |= GENPD_FLAG_CHECK_RESUME;
+-		res->early_mx = desc == &kaanapali_desc &&
+-			(res == &mx || res == &mx_ao) &&
+-			of_machine_is_compatible("honor,ylp-w00");
++		res->early_mx = ylp && (res == &mx || res == &mx_ao);
++		res->wait_on_drop = ylp && (res == &cx || res == &cx_ao);
+ 		res->addr = cmd_db_read_addr(res->res_name);
+ 		if (!res->addr) {
+ 			dev_err(dev, "Could not find RPMh address for resource %s\n",
+diff --git a/drivers/soc/qcom/rpmh-internal.h b/drivers/soc/qcom/rpmh-internal.h
+index 8e67391bd2aeda4b47138852eafbaf18d0b4356d..70c9d75fbe5cd9a1ee297fa21ab13e21018f5def 100644
+--- a/drivers/soc/qcom/rpmh-internal.h
++++ b/drivers/soc/qcom/rpmh-internal.h
+@@ -137,6 +137,8 @@ struct rpmh_rsc_claim {
+  * @dev:                RSC device.
+  * @ver:                HW version of the RSC controller.
+  * @regs:               Pointer to the register offset table for this version.
++ * @use_cmd_wait:       Program per-command waits separately from response requests.
++ * @ylp_observe:        Collect YLP DRV2 software requests.
+  */
+ struct rsc_drv {
+ 	const char *name;
+@@ -156,8 +158,17 @@ struct rsc_drv {
+ 	struct device *dev;
+ 	struct rsc_ver ver;
+ 	u32 *regs;
++	bool use_cmd_wait;
++#ifdef CONFIG_YLP_SOC_SLEEP
++	bool ylp_observe;
++#endif
+ };
+ 
++#ifdef CONFIG_YLP_SOC_SLEEP
++void ylp_rpmh_done(const struct rpmh_rsc_claim *claim, const struct tcs_request *req);
++void ylp_rpmh_start(struct rsc_drv *drv);
++#endif
++
+ int rpmh_cache_request(struct rpmh_ctrlr *ctrlr, const struct tcs_request *msg);
+ int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg, bool cache);
+ int rpmh_rsc_write_ctrl_data(struct rsc_drv *drv,
+diff --git a/drivers/soc/qcom/rpmh-rsc.c b/drivers/soc/qcom/rpmh-rsc.c
+index 72ad7733e559d36c09ac0f98aa2943df7e030ab1..6f241072ca073f32c5a8a01d862be5301d8df84e 100644
+--- a/drivers/soc/qcom/rpmh-rsc.c
++++ b/drivers/soc/qcom/rpmh-rsc.c
+@@ -244,6 +244,19 @@ static int write_tcs_reg_sync(const struct rsc_drv *drv, int reg, int tcs_id,
+ 	return -ETIMEDOUT;
+ }
+ 
++/* Retire the enabled commands before removing their ordering constraints. */
++static int tcs_clear_commands(struct rsc_drv *drv, int tcs_id)
++{
++	int ret;
++
++	ret = write_tcs_reg_sync(drv, drv->regs[RSC_DRV_CMD_ENABLE], tcs_id, 0);
++	if (ret || !drv->use_cmd_wait)
++		return ret;
++
++	return write_tcs_reg_sync(drv, drv->regs[RSC_DRV_CMD_WAIT_FOR_CMPL],
++				  tcs_id, 0);
++}
++
+ /**
+  * tcs_invalidate() - Invalidate all TCSes of the given type (sleep or wake).
+  * @drv:  The RSC controller.
+@@ -256,7 +269,7 @@ static int write_tcs_reg_sync(const struct rsc_drv *drv, int reg, int tcs_id,
+  * function is called, since otherwise the device may immediately become
+  * used again even before this function exits.
+  *
+- * Return: 0 on success or -ETIMEDOUT if a command enable failed to clear.
++ * Return: 0 on success or -ETIMEDOUT if a command set failed to clear.
+  */
+ static int tcs_invalidate(struct rsc_drv *drv, int type)
+ {
+@@ -269,7 +282,7 @@ static int tcs_invalidate(struct rsc_drv *drv, int type)
+ 
+ 	/* Keep the group reserved until all old enables are cleared. */
+ 	for (m = tcs->offset; m < tcs->offset + tcs->num_tcs; m++) {
+-		ret = write_tcs_reg_sync(drv, drv->regs[RSC_DRV_CMD_ENABLE], m, 0);
++		ret = tcs_clear_commands(drv, m);
+ 		if (ret)
+ 			return ret;
+ 	}
+@@ -286,7 +299,7 @@ static int tcs_invalidate(struct rsc_drv *drv, int type)
+  * function is called, since otherwise the device may immediately become
+  * used again even before this function exits.
+  *
+- * Return: 0 on success or -ETIMEDOUT if a command enable failed to clear.
++ * Return: 0 on success or -ETIMEDOUT if a command set failed to clear.
+  */
+ int rpmh_rsc_invalidate(struct rsc_drv *drv)
+ {
+@@ -472,7 +485,7 @@ static irqreturn_t tcs_tx_done(int irq, void *p)
+ 		/* Do not hold the request lock across register polling. */
+ 		ret = __tcs_set_trigger(drv, i, false);
+ 		if (!ret)
+-			ret = write_tcs_reg_sync(drv, drv->regs[RSC_DRV_CMD_ENABLE], i, 0);
++			ret = tcs_clear_commands(drv, i);
+ 		writel_relaxed(BIT(i), drv->tcs_base + drv->regs[RSC_DRV_IRQ_CLEAR]);
+ 
+ 		spin_lock(&drv->lock);
+@@ -484,6 +497,10 @@ static irqreturn_t tcs_tx_done(int irq, void *p)
+ 		/* An uncleared AMC is unsafe for reuse or system collapse. */
+ 		if (!ret)
+ 			clear_bit(i, drv->tcs_in_use);
++#ifdef CONFIG_YLP_SOC_SLEEP
++		if (drv->ylp_observe)
++			ylp_rpmh_done(&drv->claims[idx], ret ? NULL : req);
++#endif
+ 		if (req)
+ 			rpmh_tx_done(req, ret);
+ 		spin_unlock(&drv->lock);
+@@ -509,6 +526,8 @@ static int __tcs_buffer_write(struct rsc_drv *drv, int tcs_id, int cmd_id,
+ 	u32 msgid;
+ 	u32 cmd_msgid;
+ 	u32 cmd_enable = 0;
++	u32 cmd_wait = 0;
++	u32 enabled;
+ 	struct tcs_cmd *cmd;
+ 	int i, j;
+ 
+@@ -532,7 +551,10 @@ static int __tcs_buffer_write(struct rsc_drv *drv, int tcs_id, int cmd_id,
+ 		 * Additionally, if the cmd->wait is set, make the command
+ 		 * response reqd even if the overall request was fire-n-forget.
+ 		 */
+-		msgid |= cmd->wait ? CMD_MSGID_RESP_REQ : 0;
++		if (cmd->wait) {
++			msgid |= CMD_MSGID_RESP_REQ;
++			cmd_wait |= BIT(j);
++		}
+ 
+ 		write_tcs_cmd(drv, drv->regs[RSC_DRV_CMD_MSGID], tcs_id, j, msgid);
+ 		write_tcs_cmd(drv, drv->regs[RSC_DRV_CMD_ADDR], tcs_id, j, cmd->addr);
+@@ -541,7 +563,26 @@ static int __tcs_buffer_write(struct rsc_drv *drv, int tcs_id, int cmd_id,
+ 		trace_rpmh_send_msg(drv, tcs_id, msg->state, j, msgid, cmd);
+ 	}
+ 
+-	cmd_enable |= read_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], tcs_id);
++	enabled = read_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], tcs_id);
++	if (drv->use_cmd_wait) {
++		u32 reg = drv->regs[RSC_DRV_CMD_WAIT_FOR_CMPL];
++		u32 old = read_tcs_reg(drv, reg, tcs_id);
++		int ret;
++
++		/*
++		 * Only explicit command waits order BCM groups. A request
++		 * for a response to a scalar vote adds no such dependency.
++		 * Preserve waits for earlier payloads sharing this TCS.
++		 */
++		cmd_wait |= old & enabled & ~cmd_enable;
++		if (cmd_wait != old) {
++			ret = write_tcs_reg_sync(drv, reg, tcs_id, cmd_wait);
++			if (ret)
++				return ret;
++		}
++	}
++
++	cmd_enable |= enabled;
+ 	return write_tcs_reg_sync(drv, drv->regs[RSC_DRV_CMD_ENABLE], tcs_id, cmd_enable);
+ }
+ 
+@@ -714,7 +755,7 @@ int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg, bool
+ 		 * repurposed TCS to avoid triggering them. tcs->slots will be
+ 		 * cleaned from rpmh_flush() by invoking rpmh_rsc_invalidate()
+ 		 */
+-		ret = write_tcs_reg_sync(drv, drv->regs[RSC_DRV_CMD_ENABLE], tcs_id, 0);
++		ret = tcs_clear_commands(drv, tcs_id);
+ 		if (ret)
+ 			goto failed;
+ 		spin_lock(&drv->client.cache_lock);
+@@ -1171,6 +1212,11 @@ static int rpmh_rsc_probe(struct platform_device *pdev)
+ 	else
+ 		drv->regs = rpmh_rsc_reg_offset_ver_2_7;
+ 
++	/* YLP-W00 uses the DRV2 wait bitmap for interconnect group ends. */
++	drv->use_cmd_wait = drv->id == 2 && drv->ver.major == 4 &&
++			    drv->ver.minor == 3 &&
++			    of_machine_is_compatible("honor,ylp-w00");
++
+ 	ret = rpmh_probe_tcs_config(pdev, drv);
+ 	if (ret)
+ 		return ret;
+@@ -1185,6 +1231,10 @@ static int rpmh_rsc_probe(struct platform_device *pdev)
+ 	INIT_LIST_HEAD(&drv->client.batch_cache);
+ 
+ 	drv->dev = &pdev->dev;
++#ifdef CONFIG_YLP_SOC_SLEEP
++	if (drv->id == 2 && of_machine_is_compatible("honor,ylp-w00"))
++		ylp_rpmh_start(drv);
++#endif
+ 
+ 	irq = platform_get_irq(pdev, drv->id);
+ 	if (irq < 0)
+diff --git a/drivers/soc/qcom/rpmh.c b/drivers/soc/qcom/rpmh.c
+index b1dc88f392ba8d7947fe4a1b94b39aee7b2bf5ee..e549540fd197e1f1c0a8a085a31f4fe2cd4195be 100644
+--- a/drivers/soc/qcom/rpmh.c
++++ b/drivers/soc/qcom/rpmh.c
+@@ -17,8 +17,11 @@
+ #include <linux/spinlock.h>
+ #include <linux/types.h>
+ #include <linux/wait.h>
++#include <linux/ylp_sleep.h>
+ 
++#include <soc/qcom/cmd-db.h>
+ #include <soc/qcom/rpmh.h>
++#include <dt-bindings/soc/qcom,rpmh-rsc.h>
+ 
+ #include "rpmh-internal.h"
+ 
+@@ -265,6 +268,21 @@ int rpmh_write_async(const struct device *dev, enum rpmh_state state,
+ 	struct rpmh_request *rpm_msg;
+ 	int ret;
+ 
++	/*
++	 * SLEEP and WAKE only update the cache and complete inline. Once
++	 * ACTIVE has published WAKE, do not depend on another allocation
++	 * to finish the pair or restore the previous values on rollback.
++	 */
++	if (state != RPMH_ACTIVE_ONLY_STATE) {
++		DEFINE_RPMH_MSG_ONSTACK(dev, state, NULL, cached);
++
++		ret = __fill_rpmh_msg(&cached, state, cmd, n, false);
++		if (ret)
++			return ret;
++
++		return __rpmh_write(dev, state, &cached);
++	}
++
+ 	rpm_msg = kzalloc_obj(*rpm_msg, GFP_ATOMIC);
+ 	if (!rpm_msg)
+ 		return -ENOMEM;
+@@ -447,6 +465,197 @@ static int is_req_valid(struct cache_req *req)
+ 		req->sleep_val != req->wake_val);
+ }
+ 
++#ifdef CONFIG_YLP_SOC_SLEEP
++/*
++ * Filters for completed Linux requests only. Resolve the IDs at probe,
++ * never send a command. The UFS reference uses the VRM enable offset.
++ */
++static const char * const ylp_names[] = {
++	"cx.lvl", "mx.lvl", "xo.lvl", "C8A_E0",
++	"MC0", "MC4", "SH0", "SH5", "SN0", "SN2", "CN0", "ACV", "SH1",
++};
++
++struct ylp_vote {
++	u32 addr, active, sleep, wake;
++	bool known;
++	u8 scalar;
++	u8 ns, nw;
++};
++
++static struct ylp_vote ylp_live[ARRAY_SIZE(ylp_names)];
++static struct ylp_vote ylp_saved[ARRAY_SIZE(ylp_names)];
++static unsigned int ylp_flushes;
++static int ylp_cpu;
++static bool ylp_reload;
++
++void ylp_rpmh_start(struct rsc_drv *drv)
++{
++	int i;
++
++	memset(ylp_live, 0, sizeof(ylp_live));
++	for (i = 0; i < ARRAY_SIZE(ylp_names); i++) {
++		u32 addr = cmd_db_read_addr(ylp_names[i]);
++
++		if (addr && !strcmp(ylp_names[i], "C8A_E0"))
++			addr += 4;
++		ylp_live[i].addr = addr;
++	}
++	drv->ylp_observe = true;
++}
++
++static struct ylp_vote *ylp_find_vote(struct ylp_vote *votes, u32 addr)
++{
++	int i;
++
++	for (i = 0; addr && i < ARRAY_SIZE(ylp_names); i++)
++		if (votes[i].addr == addr)
++			return &votes[i];
++
++	return NULL;
++}
++
++/* Under drv->lock, before completion releases the request. */
++void ylp_rpmh_done(const struct rpmh_rsc_claim *claim, const struct tcs_request *req)
++{
++	int i;
++
++	if (req && req->is_read)
++		return;
++
++	for (i = 0; i < claim->num_cmds; i++) {
++		struct ylp_vote *v = ylp_find_vote(ylp_live, claim->addr[i]);
++
++		if (!v)
++			continue;
++		/* A detached or failed request invalidates the old observation. */
++		v->known = req && i < req->num_cmds && req->cmds[i].addr == v->addr;
++		v->active = v->known ? req->cmds[i].data : 0;
++	}
++}
++
++static void ylp_batch(const struct tcs_request *msg)
++{
++	int i;
++
++	for (i = 0; i < msg->num_cmds; i++) {
++		struct ylp_vote *v = ylp_find_vote(ylp_saved, msg->cmds[i].addr);
++
++		if (!v)
++			continue;
++		if (msg->state == RPMH_SLEEP_STATE) {
++			v->sleep = msg->cmds[i].data;
++			v->ns++;
++		} else if (msg->state == RPMH_WAKE_ONLY_STATE) {
++			v->wake = msg->cmds[i].data;
++			v->nw++;
++		}
++	}
++}
++
++/* PRE_OFF owns both locks. Keep the first success, count extra flushes. */
++static void ylp_capture(struct rpmh_ctrlr *ctrlr, bool reload)
++{
++	struct batch_cache_req *batch;
++	struct cache_req *p;
++	int i;
++
++	if (!ctrlr_to_drv(ctrlr)->ylp_observe || READ_ONCE(ylp_phase) != YLP_LOOP)
++		return;
++	if (++ylp_flushes != 1)
++		return;
++
++	ylp_cpu = raw_smp_processor_id();
++	ylp_reload = reload;
++	memcpy(ylp_saved, ylp_live, sizeof(ylp_live));
++	list_for_each_entry(batch, &ctrlr->batch_cache, list)
++		for (i = 0; i < batch->count; i++)
++			ylp_batch(&batch->rpm_msgs[i].msg);
++
++	list_for_each_entry(p, &ctrlr->cache, list) {
++		struct ylp_vote *v = ylp_find_vote(ylp_saved, p->addr);
++
++		if (!v)
++			continue;
++		v->scalar = 1;
++		v->sleep = p->sleep_val;
++		v->wake = p->wake_val;
++	}
++}
++
++/* Called only after leaving the idle loop and draining outstanding CPUs. */
++void ylp_rpmh_report(u64 cycle)
++{
++	int i;
++
++	pr_info("YLP DRV2 cycle=%llu flushes=%u cpu=%d reload=%d\n",
++		cycle, ylp_flushes, ylp_flushes ? ylp_cpu : -1, ylp_flushes && ylp_reload);
++	if (!ylp_flushes)
++		return;
++
++	for (i = 0; i < ARRAY_SIZE(ylp_saved); i++) {
++		const struct ylp_vote *v = &ylp_saved[i];
++
++		pr_info("YLP VOTE cycle=%llu name=%s id=%x known=%d active=%08x scalar=%u ns=%u nw=%u sleep=%08x wake=%08x\n",
++			cycle, ylp_names[i], v->addr, v->known, v->active, v->scalar, v->ns,
++			v->nw, v->sleep, v->wake);
++	}
++	ylp_flushes = 0;
++}
++#endif
++
++#if defined(CONFIG_YLP_SOC_SLEEP) && defined(CONFIG_QCOM_RPMHPD)
++/* Only the two scalar ARC addresses. A detached timeout can still own a TCS. */
++static int ylp_peek_rail(struct rsc_drv *drv, struct ylp_rail *rail)
++{
++	const struct tcs_group *tcs = &drv->tcs[ACTIVE_TCS];
++	const struct ylp_vote *v = ylp_find_vote(ylp_live, rail->addr);
++	const struct cache_req *p = __find_req(&drv->client, rail->addr);
++	int i, j;
++
++	if (!v || !p || p->sleep_val == UINT_MAX || p->wake_val == UINT_MAX)
++		return -ENODATA;
++	rail->known = v->known;
++	rail->active = v->active;
++	rail->sleep = p->sleep_val;
++	rail->wake = p->wake_val;
++	if (!tcs->num_tcs)
++		tcs = &drv->tcs[WAKE_TCS];
++	for (i = 0; i < tcs->num_tcs; i++) {
++		const struct rpmh_rsc_claim *c = &drv->claims[i];
++
++		if (!test_bit(tcs->offset + i, drv->tcs_in_use))
++			continue;
++		for (j = 0; j < c->num_cmds; j++)
++			if (c->addr[j] == rail->addr)
++				rail->pending = true;
++	}
++	return 0;
++}
++
++/* Same order as publication. Never wait for a completion or refresh hardware. */
++int ylp_rpmh_peek(struct device *dev, struct ylp_rail *cx, struct ylp_rail *mx, bool *dirty)
++{
++	struct rpmh_ctrlr *ctrlr = get_rpmh_ctrlr(dev);
++	struct rsc_drv *drv = ctrlr_to_drv(ctrlr);
++	unsigned long flags;
++	int ret = -EBUSY;
++
++	if (!drv->ylp_observe)
++		return -ENODEV;
++	if (!spin_trylock_irqsave(&drv->lock, flags))
++		return -EBUSY;
++	if (spin_trylock(&ctrlr->cache_lock)) {
++		*dirty = ctrlr->dirty;
++		ret = ylp_peek_rail(drv, cx);
++		if (!ret)
++			ret = ylp_peek_rail(drv, mx);
++		spin_unlock(&ctrlr->cache_lock);
++	}
++	spin_unlock_irqrestore(&drv->lock, flags);
++	return ret;
++}
++#endif
++
+ static int send_single(struct rpmh_ctrlr *ctrlr, enum rpmh_state state,
+ 		       u32 addr, u32 data)
+ {
+@@ -492,6 +701,9 @@ int rpmh_flush(struct rpmh_ctrlr *ctrlr)
+ 
+ 	if (!ctrlr->dirty) {
+ 		pr_debug("Skipping flush, TCS has latest data.\n");
++#ifdef CONFIG_YLP_SOC_SLEEP
++		ylp_capture(ctrlr, false);
++#endif
+ 		goto write_next_wakeup;
+ 	}
+ 
+@@ -522,6 +734,9 @@ int rpmh_flush(struct rpmh_ctrlr *ctrlr)
+ 	}
+ 
+ 	ctrlr->dirty = false;
++#ifdef CONFIG_YLP_SOC_SLEEP
++	ylp_capture(ctrlr, true);
++#endif
+ 
+ write_next_wakeup:
+ 	rpmh_rsc_write_next_wakeup(ctrlr_to_drv(ctrlr));

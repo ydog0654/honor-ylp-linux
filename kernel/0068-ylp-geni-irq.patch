@@ -1,0 +1,15 @@
+diff --git a/drivers/i2c/busses/i2c-qcom-geni.c b/drivers/i2c/busses/i2c-qcom-geni.c
+index c39e749126b35b77947f94c27221ada0eb7d2c0e..753a6c2eaf41210c5755161e77301fa121d3d024 100644
+--- a/drivers/i2c/busses/i2c-qcom-geni.c
++++ b/drivers/i2c/busses/i2c-qcom-geni.c
+@@ -1064,6 +1064,10 @@ static int geni_i2c_runtime_suspend(struct device *dev)
+ 	int ret = 0;
+ 	struct geni_i2c_dev *gi2c = dev_get_drvdata(dev);
+ 
++	/* A failed power-off rollback already parked the adapter and IRQ. */
++	if (gi2c->se.rollback_failed)
++		return -EIO;
++
+ 	disable_irq(gi2c->irq);
+ 
+ 	if (gi2c->dev_data->power_off) {

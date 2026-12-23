@@ -76,6 +76,12 @@
 	regulators-2 {
 		compatible = "qcom,pmh0110-rpmh-regulators";
 		qcom,pmic-id = "F_E0";
+		ylp_s7f: smps7 {
+			regulator-name = "pmh0110_f_s7";
+			regulator-min-microvolt = <1224000>;
+			regulator-max-microvolt = <1430000>;
+		};
+
 		l4f: ldo4 {
 			regulator-name = "pmh0110_f_l4";
 			regulator-min-microvolt = <880000>;
@@ -87,6 +93,12 @@
 		qcom,pmic-id = "G_E0";
 		qcom,always-wait-for-ack;
 		status = "okay";
+
+		ylp_l1g: ldo1 {
+			regulator-name = "pmh0110_g_l1";
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1200000>;
+		};
 
 		l4g: ldo4 {
 			regulator-name = "pmh0110_g_l4";
@@ -145,6 +157,8 @@
 &ufs_mem_hc {
 	/delete-property/ qcom,ice;
 	reset-gpios = <&tlmm 217 GPIO_ACTIVE_LOW>;
+	vddp-ref-clk-supply = <&ylp_l1g>;
+	vccq-parent-supply = <&ylp_s7f>;
 	vcc-supply = <&l17b>;
 	vcc-max-microamp = <1200000>;
 	vccq-supply = <&l4d>;

@@ -1,0 +1,81 @@
+diff --git a/drivers/gpu/drm/msm/dsi/dsi_host.c b/drivers/gpu/drm/msm/dsi/dsi_host.c
+index 9bfc893db17e99e3f4caa325d6512966fb5734bf..56f7f07852b115f4671c9c6c76562487cd8596f1 100644
+--- a/drivers/gpu/drm/msm/dsi/dsi_host.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_host.c
+@@ -159,6 +159,7 @@ struct msm_dsi_host {
+ 	atomic_t ylp_attempted;
+ 	bool ylp_resume;
+ 	bool ylp_post_pending;
++	ktime_t ylp_bl_ready;
+ 	atomic_t ylp_status, ylp_fifo, ylp_clk, ylp_ack, ylp_timeout, ylp_phy;
+ #endif
+ 	atomic_t err_work_state;
+@@ -3101,6 +3102,8 @@ static int ylp_panel_sequence(struct ylp_pps *r)
+ 	if (rc)
+ 		return rc;
+ 
++	/* 170_570 starts its 60 ms backlight interval after ON, before PPS. */
++	r->h[0]->ylp_bl_ready = ktime_add_ms(ktime_get(), 60);
+ 	return ylp_pps_send(r);
+ }
+ 
+@@ -3207,6 +3210,19 @@ int ylp_dsi_publish(struct msm_dsi *primary, struct drm_bridge *bridge)
+ 
+ 	if (READ_ONCE(ylp_post_complete))
+ 		return 0;
++
++	/*
++	 * Normal and late CTL completion both publish under the commit
++	 * lock. Count PPS, POST and the flush towards the panel interval.
++	 * An inherited stream never sent ON and has no deadline.
++	 */
++	if (h->ylp_bl_ready && ylp_w00_posted(bridge)) {
++		s64 left = ktime_us_delta(h->ylp_bl_ready, ktime_get());
++
++		if (left > 0)
++			usleep_range(left, left + 100);
++		h->ylp_bl_ready = 0;
++	}
+ 	ret = ylp_w00_video_ready(bridge);
+ 	if (ret)
+ 		return ret;
+@@ -3300,6 +3316,8 @@ static int ylp_panel_xfer(struct msm_dsi *primary, struct msm_dsi *secondary,
+ 	}
+ 	mutex_lock(&r.h[0]->cmd_mutex);
+ 	mutex_lock_nested(&r.h[1]->cmd_mutex, SINGLE_DEPTH_NESTING);
++	if (!post)
++		r.h[0]->ylp_bl_ready = 0;
+ 	for (i = 0; i < 2; i++) {
+ 		rc = ylp_pps_host(&r, i);
+ 		if (rc)
+@@ -3396,6 +3414,8 @@ static int ylp_panel_xfer(struct msm_dsi *primary, struct msm_dsi *secondary,
+ 	}
+ 	if (post && !rc && !restore)
+ 		rc = ylp_w00_mark_posted(primary->next_bridge);
++	if (rc || restore)
++		r.h[0]->ylp_bl_ready = 0;
+ 	return rc ?: restore;
+ }
+ 
+diff --git a/drivers/gpu/drm/msm/msm_kms.c b/drivers/gpu/drm/msm/msm_kms.c
+index 51fb2bd90c13c892dca0709fc589e08f87596f31..9c07dba0a77e3dcea508908cb7f31c4e771c0c5d 100644
+--- a/drivers/gpu/drm/msm/msm_kms.c
++++ b/drivers/gpu/drm/msm/msm_kms.c
+@@ -492,8 +492,16 @@ static int msm_kms_pm_commit(struct device *dev, struct msm_drm_private *priv, b
+ 		return ylp_w00_pm_end(bridge, suspend, rc);
+ 	rc = ylp_w00_pm_end(bridge, suspend, 0);
+ 	/* Failed prepare gets no .complete. Consume our saved state now. */
+-	if (rc && suspend)
++	if (rc && suspend) {
+ 		msm_kms_pm_complete(dev);
++		/*
++		 * A late panel error is not a request to retry device
++		 * preparation. The atomic swap and local restore both ran.
++		 * Do not let dpm_prepare() start another panel cycle.
++		 */
++		if (rc == -EAGAIN)
++			rc = -EBUSY;
++	}
+ #endif
+ 	return rc;
+ }

@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: BSD-3-Clause
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/phy/phy-qcom-qmp.h>
+
+&{/pmic-glink} {
+	#address-cells = <1>;
+	#size-cells = <0>;
+	orientation-gpios = <&tlmm 60 GPIO_ACTIVE_HIGH>;
+
+	connector@0 {
+		compatible = "usb-c-connector";
+		reg = <0>;
+		data-role = "device";
+		power-role = "sink";
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+
+				ylp_connector_hs: endpoint {
+					remote-endpoint = <&ylp_udc_hs>;
+				};
+			};
+
+			port@1 {
+				reg = <1>;
+
+				ylp_connector_ss: endpoint {
+					remote-endpoint = <&usb_dp_qmpphy_out>;
+				};
+			};
+		};
+	};
+};
+
+&usb {
+	/delete-property/ qcom,select-utmi-as-pipe-clk;
+
+	maximum-speed = "super-speed-plus";
+	phys = <&usb_hsphy>, <&usb_dp_qmpphy QMP_USB43DP_USB3_PHY>;
+	phy-names = "usb2-phy", "usb3-phy";
+	usb-role-switch;
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+
+			ylp_udc_hs: endpoint {
+				remote-endpoint = <&ylp_connector_hs>;
+			};
+		};
+
+		port@1 {
+			reg = <1>;
+
+			ylp_udc_ss: endpoint {
+				remote-endpoint = <&usb_dp_qmpphy_usb_ss_in>;
+			};
+		};
+	};
+};
+
+&usb_dp_qmpphy {
+	vdda-phy-supply = <&l4f>;
+	vdda-pll-supply = <&l1d>;
+
+	status = "okay";
+};
+
+&usb_dp_qmpphy_out {
+	remote-endpoint = <&ylp_connector_ss>;
+};
+
+&usb_dp_qmpphy_usb_ss_in {
+	remote-endpoint = <&ylp_udc_ss>;
+};

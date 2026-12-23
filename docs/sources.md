@@ -8,9 +8,9 @@ patch series, build and verification record.
 | Input | Revision |
 | --- | --- |
 | Linux v7.4 | `87b69755cfd30f028f8f8822a7f1ea88036f7d88` |
-| Linux port main | `be599af2a8a6da1b919b5d4e2f8ad15eacb9d608` |
-| Integration main at export | `f6ee8cd70988d037572de05c49754f74bc7bf21c` |
-| Previous public snapshot | [ff2cf9b](https://github.com/ydog0654/honor-ylp-linux/tree/ff2cf9b53bdd81a0fbcb44a2554a27fa582de790) |
+| Linux port main | `35646d12bf6fcb30c25b1014433e37a4e532610b` |
+| Integration main at export | `a1849a38b2e3257ca39ca0dcfe09198f5fd797b9` |
+| Previous public snapshot | [911e9d3](https://github.com/ydog0654/honor-ylp-linux/tree/911e9d3f1aacd0346c3b9f434fb3d64266c3364e) |
 
 The two port hashes identify source snapshots in separate repositories.
 Only the [upstream commit](../kernel/upstream) is needed to build this
@@ -64,7 +64,7 @@ returned from one connected cycle on [each integrated build](hardware.md).
 
 The [integrated display run](hardware.md#dual-dsi-display) covered both
 refresh rates and the return to 120 Hz through patch 0037. Patches 0038–0049
-have offline coverage only. Apply the following patches in order.
+have offline coverage for their timing cases. Apply the following patches in order.
 
 | Patch | Behavior |
 | --- | --- |
@@ -89,6 +89,47 @@ have offline coverage only. Apply the following patches in order.
 | [0048](../kernel/0048-ylp-atomic-handoff.patch) | Recheck late failures before state exchange and defer cursor work during the handoff. |
 | [0049](../kernel/0049-ylp-video-overlap.patch) | Keep one pending master completion when a second shared flush overtakes a delayed IRQ. |
 
+## Native power management
+
+Patches 0050–0064 group the merged changes through `ff07dfded` by
+subsystem, including the DWC3 merge resolution. Patches 0065–0072 retain
+the eight subsequent Linux commits individually. All board sources are
+copied separately. [Device tree combinations](integration.md#native-usb-rtc-and-ufs)
+and [integrated results](hardware.md#battery-only-resume) describe the
+dependencies and the tests for each mode.
+
+| Patch | Change |
+| --- | --- |
+| [0050](../kernel/0050-ylp-pm-dependencies.patch) | Restore supplier votes on PM failures and defer an idle USB leaf to runtime PM. |
+| [0051](../kernel/0051-ylp-sleep-observation.patch) | Record per-CPU returns, clock activity and sleep counters across s2idle. |
+| [0052](../kernel/0052-ylp-rpmh-control.patch) | Track DRV2 requests, preserve BCM wait semantics and check CX transitions. |
+| [0053](../kernel/0053-ylp-llcc-capacity.patch) | Apply the YLP last-level cache capacity policy. |
+| [0054](../kernel/0054-ylp-clock-lifetime.patch) | Unwind shared RCG, branch and GDSC failures and retain UFS AXI memory. |
+| [0055](../kernel/0055-ylp-pdc-gpio.patch) | Track PDC trigger settings and query the parent for routed GPIOs. |
+| [0056](../kernel/0056-ylp-pcie-retrain.patch) | Keep PCIe training and runtime votes paired across suspend and recovery. |
+| [0057](../kernel/0057-ylp-remote-sleep.patch) | Coordinate sensor stream quiescence and remote messaging rollback. |
+| [0058](../kernel/0058-ylp-panel-resume.patch) | Handle failed panel handoff and time backlight enable from successful display ON. |
+| [0059](../kernel/0059-ylp-ufs-supplies.patch) | Describe and handle the QREF, reference pad and VCCQ input dependencies. |
+| [0060](../kernel/0060-ylp-ufs-mcq.patch) | Use the two-window UFS tree for MCQ and pair queue interrupts with controller PM. |
+| [0061](../kernel/0061-ylp-glink-ucsi.patch) | Expose UCSI over PMIC GLINK and manage connector, orientation and PPM lifetimes. |
+| [0062](../kernel/0062-ylp-usb-phy.patch) | Restore M31 host mode and handle combo PHY orientation and PIPE errors. |
+| [0063](../kernel/0063-ylp-gadget-session.patch) | Propagate pullup failures to sleepable gadget session providers. |
+| [0064](../kernel/0064-ylp-dwc3-roles.patch) | Coordinate native device and dual-role sessions, runtime parking, clocks, bandwidth and remote wake. |
+| [0065](../kernel/0065-ylp-s2idle-wake.patch) | Honor a wake event at the locked s2idle entry check. |
+| [0066](../kernel/0066-ylp-stream-unwind.patch) | Unwind previously prepared stream clients if a later client rejects suspend. |
+| [0067](../kernel/0067-ylp-geni-rollback.patch) | Report GENI resource rollback failures. |
+| [0068](../kernel/0068-ylp-geni-irq.patch) | Avoid a second IRQ disable on a blocked I²C adapter. |
+| [0069](../kernel/0069-ylp-dsi-ahb.patch) | Pair DSI PHY AHB clock preparation with system sleep. See [credits](../kernel/CREDITS). |
+| [0070](../kernel/0070-ylp-usb-retention.patch) | Retain the USB30_PRIM and USB3_PHY domains under parent control while allowing work clocks to stop. |
+| [0071](../kernel/0071-ylp-qup-floor.patch) | Keep a small ACTIVE and WAKE vote on five QUP core BCMs. No QUP SLEEP floor. |
+| [0072](../kernel/0072-ylp-s2idle-shared-memory.patch) | During s2idle, change existing zero withdrawals on SN0, SH0 and MC0 to X=1, Y=0. Preserve nonzero requests and restore the ordinary idle policy on the next flush. |
+
+Patch 0072 is a YLP-specific experimental policy on the AP's DRV2. It
+does not raise the CPU idle limit or change SoCCP messaging. The USB and
+QUP changes can be reviewed separately. Battery-only recovery succeeded
+once with all three policies present. No run isolated each of the three
+memory paths or measured their individual power cost.
+
 ## Earlier layers
 
 - **0001–0002** introduce the Linux port, device bindings and SoC DTS changes.
@@ -107,13 +148,26 @@ preserves details of earlier tests and their original limits.
 
 ## Public verification
 
-A clean replay with `git apply --whitespace=error` matched all
-[448 SHA-256 entries](../kernel/files.sha256). Both the normal and
-`YLP_TRACE=1` ARM64 configurations passed `check`, including the base
-and dual-radio DT checks. The complete `drivers/gpu/drm/msm/` directory
-built in both configurations. All six host test scripts passed.
+A clean replay of 71 patches and 21 board files against the upstream pin
+matched [470 SHA-256 entries](../kernel/files.sha256). A separate Git
+index replay matched the entire Linux port tree except its local
+contributor instructions. The preview keeps its own release suffix
+and embeds no firmware.
 
-The [previous build record](https://github.com/ydog0654/honor-ylp-linux/blob/ff2cf9b53bdd81a0fbcb44a2554a27fa582de790/docs/sources.md#public-verification)
-contains the earlier full kernel and module build, image hashes and NixOS
-evaluation. This update did not repeat that full build, boot a VM or deploy
-the public tree to a tablet.
+All three ARM64 `check` builds passed. The normal and tracing builds
+differed only in `YLP_SLEEP_TRACE`. The USB2 dual-role build also compiled
+the host, role-switch and xHCI platform paths. The checks covered the
+base and radio supply graph, the RTC overlay, both USB2 roles, the
+dual-PHY peripheral and the MCQ windows. The legacy USB watcher compiled
+as an external object.
+
+The eight host test scripts passed. The minimal NixOS root filesystem
+evaluated. The optional desktop evaluation preserved `SleepOperation=suspend`,
+`SuspendState=freeze` and the vendor writer on systemd 262.2. The GNOME Shell
+51.1 replay reproduced the null EDID field error before the overlay and
+passed the patched cases.
+
+The [earlier full build record](https://github.com/ydog0654/honor-ylp-linux/blob/ff2cf9b53bdd81a0fbcb44a2554a27fa582de790/docs/sources.md#public-verification)
+covers a previous kernel and module link. This update ran incremental
+builds. It did not link a new public Image, boot a VM or deploy the
+public preview to a tablet.

@@ -1,0 +1,112 @@
+diff --git a/drivers/soc/qcom/smp2p-sleepstate.c b/drivers/soc/qcom/smp2p-sleepstate.c
+index 8d1e1510e4d082a5914da90109569595a73dcfee..d2e58a8f8111c33b6bf0a65a8802b1e92c2a77e4 100644
+--- a/drivers/soc/qcom/smp2p-sleepstate.c
++++ b/drivers/soc/qcom/smp2p-sleepstate.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /* AP sleep notifications over the dedicated ADSP SMP2P entries. */
+ 
++#include <linux/atomic.h>
+ #include <linux/interrupt.h>
+ #include <linux/ktime.h>
+ #include <linux/of.h>
+@@ -14,14 +15,19 @@ BLOCKING_NOTIFIER_HEAD(ylp_stream_chain);
+ EXPORT_SYMBOL_GPL(ylp_stream_chain);
+ #endif
+ 
++enum see_wake_state {
++	SEE_DISARMED,
++	SEE_ARMED,
++	SEE_REPORTED,
++};
++
+ struct smp2p_sleepstate {
+ 	struct notifier_block nb;
+ 	struct qcom_smem_state *state;
+ 	struct device *dev;
+ 	u32 mask;
+-	bool suspending;
++	atomic_t wake_state;
+ 	u64 last_edge;
+-	bool seen_edge;
+ };
+ 
+ static int sleepstate_set(struct smp2p_sleepstate *s, bool awake)
+@@ -67,17 +73,18 @@ static int sleepstate_notify(struct notifier_block *nb, unsigned long event,
+ 		ret = streams(event);
+ 		if (notifier_to_errno(ret))
+ 			return ret;
+-		WRITE_ONCE(s->suspending, true);
++		/* Do not carry awake stream traffic into this wake window. */
++		atomic_set(&s->wake_state, SEE_ARMED);
+ 		ret = sleepstate_set(s, false);
+ 		if (ret) {
+ 			/* The failing notifier does not get a rollback call. */
+-			WRITE_ONCE(s->suspending, false);
++			atomic_set(&s->wake_state, SEE_DISARMED);
+ 			wake_streams(s);
+ 			return notifier_from_errno(ret);
+ 		}
+ 		break;
+ 	case PM_POST_SUSPEND:
+-		WRITE_ONCE(s->suspending, false);
++		atomic_set(&s->wake_state, SEE_DISARMED);
+ 		/* Also runs on abort. Never block the other resume callbacks. */
+ 		wake_streams(s);
+ 		break;
+@@ -91,18 +98,24 @@ static int sleepstate_notify(struct notifier_block *nb, unsigned long event,
+ static irqreturn_t sleepstate_irq(int irq, void *data)
+ {
+ 	struct smp2p_sleepstate *s = data;
+-	u64 now = ktime_get_boot_fast_ns();
++	int state;
+ 	bool quiet;
++	u64 now;
++
++	if (atomic_read(&s->wake_state) == SEE_DISARMED)
++		return IRQ_HANDLED;
+ 
+ 	/*
+-	 * Only this oneshot thread updates the edge history. SEE toggles the
+-	 * line continuously while streaming. Preserve the first isolated
+-	 * edge, including a first IRQ early in boot or after a long sleep.
++	 * Only this oneshot thread updates the edge history. The first edge
++	 * after quiescing the streams may be less than two seconds after the
++	 * last awake edge. Throttle only subsequent events in this window.
++	 * A concurrent disarm must not be overwritten by the IRQ thread.
+ 	 */
+-	quiet = !s->seen_edge || now - s->last_edge >= 2 * NSEC_PER_SEC;
+-	s->seen_edge = true;
++	state = atomic_cmpxchg(&s->wake_state, SEE_ARMED, SEE_REPORTED);
++	now = ktime_get_boot_fast_ns();
++	quiet = now - s->last_edge >= 2 * NSEC_PER_SEC;
+ 	s->last_edge = now;
+-	if (quiet && READ_ONCE(s->suspending))
++	if (state == SEE_ARMED || (state == SEE_REPORTED && quiet))
+ 		pm_wakeup_event(s->dev, 200);
+ 	return IRQ_HANDLED;
+ }
+diff --git a/net/qrtr/mhi.c b/net/qrtr/mhi.c
+index a456507043897ffce264b28f8fd53c58e0def7d7..d338ef26b64fe56838c4e3d2ddd9f5d0f7727619 100644
+--- a/net/qrtr/mhi.c
++++ b/net/qrtr/mhi.c
+@@ -7,6 +7,7 @@
+ #include <linux/module.h>
+ #include <linux/skbuff.h>
+ #include <linux/workqueue.h>
++#include <linux/ylp_sleep.h>
+ 
+ #include "qrtr.h"
+ 
+@@ -256,8 +257,10 @@ static int __maybe_unused qcom_mhi_qrtr_pm_suspend_late(struct device *dev)
+ 	if (ret) {
+ 		/* The PM core skips resume_early for a failed suspend_late. */
+ 		err = qcom_mhi_qrtr_start(qdev, false);
+-		if (err)
++		if (err) {
+ 			dev_err(dev, "Failed to restore IPCR: %d\n", err);
++			ylp_resume_error(err);
++		}
+ 	}
+ 
+ 	return ret;

@@ -1,0 +1,991 @@
+diff --git a/drivers/usb/dwc3/core.c b/drivers/usb/dwc3/core.c
+index 81becb0cb0bf8536215b5093598f1f7991448713..ae215262d94a0e2c3d990ed9fc18e5141fa5f99f 100644
+--- a/drivers/usb/dwc3/core.c
++++ b/drivers/usb/dwc3/core.c
+@@ -163,10 +163,52 @@ void dwc3_set_prtcap(struct dwc3 *dwc, u32 mode, bool ignore_susphy)
+ }
+ EXPORT_SYMBOL_GPL(dwc3_set_prtcap);
+ 
++/* This port has one USB2 PHY and the Type-C PPM owns VBUS. */
++static int dwc3_start_session_role(struct dwc3 *dwc, bool connect)
++{
++	unsigned long flags;
++	int ret, host_error = 0;
++
++	if (dwc->current_dr_role == DWC3_GCTL_PRTCAP_HOST) {
++		ret = phy_set_mode(dwc->usb2_generic_phy[0], PHY_MODE_USB_HOST);
++		if (!ret)
++			ret = dwc3_host_init(dwc);
++		if (!ret)
++			return 0;
++
++		/* Restore an offline UDC without connecting to a sink. */
++		host_error = ret;
++		dev_err(dwc->dev, "host setup failed: %d, restoring UDC\n", ret);
++		dwc3_pre_set_role(dwc, USB_ROLE_DEVICE);
++		spin_lock_irqsave(&dwc->lock, flags);
++		dwc3_set_prtcap(dwc, DWC3_GCTL_PRTCAP_DEVICE, false);
++		spin_unlock_irqrestore(&dwc->lock, flags);
++	}
++
++	ret = dwc3_core_soft_reset(dwc);
++	if (ret)
++		return ret;
++	ret = phy_set_mode(dwc->usb2_generic_phy[0], PHY_MODE_USB_DEVICE);
++	if (ret)
++		return ret;
++	ret = dwc3_event_buffers_setup(dwc);
++	if (ret)
++		return ret;
++	ret = dwc3_gadget_init(dwc);
++	if (ret) {
++		dwc3_event_buffers_cleanup(dwc);
++		return ret;
++	}
++
++	ret = dwc->set_gadget_session(dwc, connect);
++	return ret ?: host_error;
++}
++
+ static void __dwc3_set_mode(struct work_struct *work)
+ {
+ 	struct dwc3 *dwc = work_to_dwc(work);
+ 	unsigned long flags;
++	bool connect;
+ 	int ret;
+ 	u32 reg;
+ 	u32 desired_dr_role;
+@@ -177,7 +219,33 @@ static void __dwc3_set_mode(struct work_struct *work)
+ 	desired_dr_role = dwc->desired_dr_role;
+ 	spin_unlock_irqrestore(&dwc->lock, flags);
+ 
+-	pm_runtime_get_sync(dwc->dev);
++	if (dwc->set_gadget_session && !desired_dr_role && dwc->gadget &&
++	    dwc->gadget_parked)
++		goto unlock;
++
++	ret = pm_runtime_get_sync(dwc->dev);
++	if (ret < 0 && dwc->set_gadget_session) {
++		pm_runtime_put_noidle(dwc->dev);
++		dev_err(dwc->dev, "role resume failed: %d\n", ret);
++		goto unlock;
++	}
++
++	connect = desired_dr_role == DWC3_GCTL_PRTCAP_DEVICE;
++	if (dwc->set_gadget_session) {
++		/* A detached connector keeps the peripheral, without a session. */
++		if (!desired_dr_role)
++			desired_dr_role = DWC3_GCTL_PRTCAP_DEVICE;
++		if (desired_dr_role == DWC3_GCTL_PRTCAP_DEVICE &&
++		    dwc->current_dr_role == desired_dr_role && dwc->gadget) {
++			ret = dwc->set_gadget_session(dwc, connect);
++			goto session_done;
++		}
++		if (!connect) {
++			ret = dwc->set_gadget_session(dwc, false);
++			if (ret)
++				goto session_done;
++		}
++	}
+ 
+ 	if (dwc->current_dr_role == DWC3_GCTL_PRTCAP_OTG)
+ 		dwc3_otg_update(dwc, 0);
+@@ -185,7 +253,9 @@ static void __dwc3_set_mode(struct work_struct *work)
+ 	if (!desired_dr_role)
+ 		goto out;
+ 
+-	if (desired_dr_role == dwc->current_dr_role)
++	if (desired_dr_role == dwc->current_dr_role &&
++	    !(dwc->set_gadget_session && desired_dr_role == DWC3_GCTL_PRTCAP_DEVICE &&
++	      !dwc->gadget))
+ 		goto out;
+ 
+ 	if (desired_dr_role == DWC3_GCTL_PRTCAP_OTG && dwc->edev)
+@@ -234,12 +304,27 @@ static void __dwc3_set_mode(struct work_struct *work)
+ 		dwc3_writel(dwc, DWC3_GCTL, reg);
+ 	}
+ 
+-	spin_lock_irqsave(&dwc->lock, flags);
++	if (dwc->set_gadget_session) {
++		if (dwc->events_armed)
++			dwc3_event_buffers_cleanup(dwc);
++		if (dwc->events_armed) {
++			ret = -EBUSY;
++			goto session_done;
++		}
++		dwc3_pre_set_role(dwc, desired_dr_role == DWC3_GCTL_PRTCAP_HOST ?
++				  USB_ROLE_HOST : USB_ROLE_DEVICE);
++	}
+ 
++	spin_lock_irqsave(&dwc->lock, flags);
+ 	dwc3_set_prtcap(dwc, desired_dr_role, false);
+ 
+ 	spin_unlock_irqrestore(&dwc->lock, flags);
+ 
++	if (dwc->set_gadget_session) {
++		ret = dwc3_start_session_role(dwc, connect);
++		goto session_done;
++	}
++
+ 	switch (desired_dr_role) {
+ 	case DWC3_GCTL_PRTCAP_HOST:
+ 		ret = dwc3_host_init(dwc);
+@@ -282,9 +367,14 @@ static void __dwc3_set_mode(struct work_struct *work)
+ 	default:
+ 		break;
+ 	}
++	goto out;
+ 
++session_done:
++	if (ret)
++		dev_err(dwc->dev, "USB session transition failed: %d\n", ret);
+ out:
+ 	pm_runtime_put_autosuspend(dwc->dev);
++unlock:
+ 	mutex_unlock(&dwc->mutex);
+ }
+ 
+@@ -583,6 +673,10 @@ int dwc3_event_buffers_setup(struct dwc3 *dwc)
+ 	struct dwc3_event_buffer	*evt;
+ 	u32				reg;
+ 
++	/* A cold host resume must leave the managed UDC offline. */
++	if (dwc->set_gadget_session && dwc->current_dr_role == DWC3_GCTL_PRTCAP_HOST)
++		return 0;
++
+ 	if (!dwc->ev_buf)
+ 		return 0;
+ 
+@@ -1727,8 +1821,11 @@ static int dwc3_core_init_mode(struct dwc3 *dwc)
+ 	case USB_DR_MODE_OTG:
+ 		INIT_WORK(&dwc->drd_work, __dwc3_set_mode);
+ 		ret = dwc3_drd_init(dwc);
+-		if (ret)
++		if (ret) {
++			if (dwc->set_gadget_session)
++				dwc3_drd_exit(dwc);
+ 			return dev_err_probe(dev, ret, "failed to initialize dual-role\n");
++		}
+ 		break;
+ 	default:
+ 		dev_err(dev, "Unsupported mode of operation %d\n", dwc->dr_mode);
+@@ -2562,7 +2659,9 @@ int dwc3_core_remove(struct dwc3 *dwc)
+ 	int ret;
+ 
+ 	ret = pm_runtime_get_sync(dwc->dev);
+-	if (dwc->block_runtime_gadget_irq) {
++	if (dwc->set_gadget_session && !dwc->gadget && ret < 0)
++		goto err_put;
++	if (dwc->block_runtime_gadget_irq && (!dwc->set_gadget_session || dwc->gadget)) {
+ 		if (ret < 0 || dwc->phy_exit_error) {
+ 			/* Drain PM requests without issuing another resume. */
+ 			__pm_runtime_disable(dwc->dev, false);
+@@ -2696,6 +2795,8 @@ static int dwc3_suspend_common(struct dwc3 *dwc, pm_message_t msg)
+ 
+ 	switch (dwc->current_dr_role) {
+ 	case DWC3_GCTL_PRTCAP_DEVICE:
++		if (dwc->set_gadget_session && !dwc->gadget)
++			return -ENODEV;
+ 		if (pm_runtime_suspended(dwc->dev)) {
+ 			if (!PMSG_IS_AUTO(msg)) {
+ 				WRITE_ONCE(dwc->gadget_irq_blocked, true);
+@@ -2723,7 +2824,10 @@ static int dwc3_suspend_common(struct dwc3 *dwc, pm_message_t msg)
+ 	case DWC3_GCTL_PRTCAP_HOST:
+ 		if (!PMSG_IS_AUTO(msg) &&
+ 		    (!device_may_wakeup(dwc->dev) || dwc->needs_full_reinit)) {
+-			return dwc3_core_exit(dwc);
++			ret = dwc3_core_exit(dwc);
++			if (!ret && dwc->set_gadget_session)
++				dwc->host_core_off = true;
++			return ret;
+ 		}
+ 
+ 		/* Let controller to suspend HSPHY before PHY driver suspends */
+@@ -2794,12 +2898,18 @@ static int dwc3_resume_common(struct dwc3 *dwc, pm_message_t msg, int *reconnect
+ 			dev_err(dwc->dev, "gadget reconnect failed: %d\n", ret);
+ 		break;
+ 	case DWC3_GCTL_PRTCAP_HOST:
+-		if (!PMSG_IS_AUTO(msg) &&
+-		    (!device_may_wakeup(dwc->dev) || dwc->needs_full_reinit)) {
++		/* A failed parent resume may next be retried by runtime PM. */
++		if (dwc->host_core_off ||
++		    (!dwc->set_gadget_session && !PMSG_IS_AUTO(msg) &&
++		     (!device_may_wakeup(dwc->dev) || dwc->needs_full_reinit))) {
+ 			ret = dwc3_core_init_for_resume(dwc);
+ 			if (ret)
+ 				return ret;
+ 			dwc3_set_prtcap(dwc, DWC3_GCTL_PRTCAP_HOST, true);
++			if (dwc->host_core_off) {
++				dwc->host_core_off = false;
++				dwc->host_reinitialized = true;
++			}
+ 			break;
+ 		}
+ 		/* Restore GUSB2PHYCFG bits that were modified in suspend */
+diff --git a/drivers/usb/dwc3/core.h b/drivers/usb/dwc3/core.h
+index 6b3afc76369bcb653f1c54d2af58289044cbf271..6d4428c195b40030bbae4f5945f0f9b3eae44638 100644
+--- a/drivers/usb/dwc3/core.h
++++ b/drivers/usb/dwc3/core.h
+@@ -1080,6 +1080,10 @@ struct dwc3_glue_ops {
+  *		- USBPHY_INTERFACE_MODE_UTMI
+  *		- USBPHY_INTERFACE_MODE_UTMIW
+  * @role_sw: usb_role_switch handle
++ * @set_gadget_session: optional sleepable session control for managed DRD ports
++ * @gadget_parked: no session, retain this state across UDC recreation
++ * @host_core_off: managed host needs full parent init, even on a PM retry
++ * @host_reinitialized: xHCI must reset on the next system resume
+  * @role_switch_default_mode: default operation mode of controller while
+  *			usb role is USB_ROLE_NONE.
+  * @usb_psy: pointer to power supply interface.
+@@ -1282,6 +1286,10 @@ struct dwc3 {
+ 	struct notifier_block	edev_nb;
+ 	enum usb_phy_interface	hsphy_mode;
+ 	struct usb_role_switch	*role_sw;
++	int			(*set_gadget_session)(struct dwc3 *dwc, bool active);
++	bool			gadget_parked;
++	bool			host_core_off;
++	bool			host_reinitialized;
+ 	enum usb_dr_mode	role_switch_default_mode;
+ 
+ 	struct power_supply	*usb_psy;
+diff --git a/drivers/usb/dwc3/drd.c b/drivers/usb/dwc3/drd.c
+index f3e37d383627a5c0ff05d5e9762a9426b440f66e..61e161f09c353fe55e5b2076161fce5f5aa38924 100644
+--- a/drivers/usb/dwc3/drd.c
++++ b/drivers/usb/dwc3/drd.c
+@@ -468,7 +468,13 @@ static int dwc3_usb_role_switch_set(struct usb_role_switch *sw,
+ 		break;
+ 	}
+ 
+-	dwc3_pre_set_role(dwc, role);
++	if (dwc->set_gadget_session) {
++		/* Keep NONE distinct from the default peripheral role. */
++		if (role == USB_ROLE_NONE)
++			mode = 0;
++	} else {
++		dwc3_pre_set_role(dwc, role);
++	}
+ 	dwc3_set_mode(dwc, mode);
+ 	return 0;
+ }
+@@ -498,6 +504,13 @@ static enum usb_role dwc3_usb_role_switch_get(struct usb_role_switch *sw)
+ 		break;
+ 	}
+ 	spin_unlock_irqrestore(&dwc->lock, flags);
++	if (dwc->set_gadget_session) {
++		if (role == USB_ROLE_DEVICE && (!READ_ONCE(dwc->gadget) ||
++						READ_ONCE(dwc->gadget_parked)))
++			return USB_ROLE_NONE;
++		if (role == USB_ROLE_HOST && !READ_ONCE(dwc->xhci))
++			return USB_ROLE_NONE;
++	}
+ 	return role;
+ }
+ 
+@@ -513,13 +526,14 @@ static int dwc3_setup_role_switch(struct dwc3 *dwc)
+ 		dwc->role_switch_default_mode = USB_DR_MODE_PERIPHERAL;
+ 		mode = DWC3_GCTL_PRTCAP_DEVICE;
+ 	}
+-	dwc3_set_mode(dwc, mode);
++	/* A managed port has no data partner until the connector says so. */
++	dwc3_set_mode(dwc, dwc->set_gadget_session ? 0 : mode);
+ 
+ 	dwc3_role_switch.fwnode = dev_fwnode(dwc->dev);
+ 	dwc3_role_switch.set = dwc3_usb_role_switch_set;
+ 	dwc3_role_switch.get = dwc3_usb_role_switch_get;
+ 	dwc3_role_switch.driver_data = dwc;
+-	dwc3_role_switch.allow_userspace_control = true;
++	dwc3_role_switch.allow_userspace_control = !dwc->set_gadget_session;
+ 	dwc->role_sw = usb_role_switch_register(dwc->dev, &dwc3_role_switch);
+ 	if (IS_ERR(dwc->role_sw))
+ 		return PTR_ERR(dwc->role_sw);
+diff --git a/drivers/usb/dwc3/dwc3-qcom.c b/drivers/usb/dwc3/dwc3-qcom.c
+index 3f16e13d1dba420395650cb6ff47a945f01587d7..7582789bd78a9fe2ecd4c51b4a73ed5514ad39c7 100644
+--- a/drivers/usb/dwc3/dwc3-qcom.c
++++ b/drivers/usb/dwc3/dwc3-qcom.c
+@@ -19,6 +19,7 @@
+ #include <linux/reset.h>
+ #include <linux/iopoll.h>
+ #include <linux/jiffies.h>
++#include <linux/suspend.h>
+ #include <linux/usb/hcd.h>
+ #include <linux/usb.h>
+ #include <linux/ylp_sleep.h>
+@@ -86,13 +87,16 @@ struct dwc3_qcom {
+ 	enum usb_dr_mode	mode;
+ 	bool			is_suspended;
+ 	bool			pm_suspended;
++	bool			keep_suspended;
+ 	bool			prepare_ref;
+ 	bool			ylp_gadget_l2;
+ 	bool			select_utmi_clk;
++	bool			has_eusb2_phy;
+ 	struct icc_path		*icc_path_ddr;
+ 	struct icc_path		*icc_path_apps;
+ 
+ 	enum usb_role		current_role;
++	enum usb_role		cable_role;
+ };
+ 
+ #define to_dwc3_qcom(d) container_of((d), struct dwc3_qcom, dwc)
+@@ -264,6 +268,10 @@ static enum usb_device_speed dwc3_qcom_read_usb2_speed(struct dwc3_qcom *qcom, i
+ 	hcd = platform_get_drvdata(dwc->xhci);
+ 
+ #ifdef CONFIG_USB
++	/* A registered xHCI device need not have a bound HCD yet. */
++	if (!hcd || !hcd->self.root_hub)
++		return USB_SPEED_UNKNOWN;
++
+ 	udev = usb_hub_find_child(hcd->self.root_hub, port_index + 1);
+ #else
+ 	udev = NULL;
+@@ -295,15 +303,32 @@ static void dwc3_qcom_disable_wakeup_irq(int irq)
+ 	disable_irq_nosync(irq);
+ }
+ 
+-static void dwc3_qcom_disable_port_interrupts(struct dwc3_qcom_port *port)
++/*
++ * A host eUSB2 repeater signals K by asserting eD+ for LS or eD- for
++ * FS/HS. A conventional PHY detects the opposite line falling. Use the
++ * same cached speed on resume. A missing IRQ (0) is not an empty port.
++ */
++static int dwc3_qcom_usb2_wake_irq(struct dwc3_qcom_port *port, bool eusb2)
+ {
++	switch (port->usb2_speed) {
++	case USB_SPEED_LOW:
++		return eusb2 ? port->dp_hs_phy_irq : port->dm_hs_phy_irq;
++	case USB_SPEED_FULL:
++	case USB_SPEED_HIGH:
++		return eusb2 ? port->dm_hs_phy_irq : port->dp_hs_phy_irq;
++	default:
++		return -1;
++	}
++}
++
++static void dwc3_qcom_disable_port_interrupts(struct dwc3_qcom_port *port, bool eusb2)
++{
++	int irq = dwc3_qcom_usb2_wake_irq(port, eusb2);
++
+ 	dwc3_qcom_disable_wakeup_irq(port->qusb2_phy_irq);
+ 
+-	if (port->usb2_speed == USB_SPEED_LOW) {
+-		dwc3_qcom_disable_wakeup_irq(port->dm_hs_phy_irq);
+-	} else if ((port->usb2_speed == USB_SPEED_HIGH) ||
+-			(port->usb2_speed == USB_SPEED_FULL)) {
+-		dwc3_qcom_disable_wakeup_irq(port->dp_hs_phy_irq);
++	if (irq >= 0) {
++		dwc3_qcom_disable_wakeup_irq(irq);
+ 	} else {
+ 		dwc3_qcom_disable_wakeup_irq(port->dp_hs_phy_irq);
+ 		dwc3_qcom_disable_wakeup_irq(port->dm_hs_phy_irq);
+@@ -312,27 +337,17 @@ static void dwc3_qcom_disable_port_interrupts(struct dwc3_qcom_port *port)
+ 	dwc3_qcom_disable_wakeup_irq(port->ss_phy_irq);
+ }
+ 
+-static void dwc3_qcom_enable_port_interrupts(struct dwc3_qcom_port *port)
++static void dwc3_qcom_enable_port_interrupts(struct dwc3_qcom_port *port, bool eusb2)
+ {
+-	dwc3_qcom_enable_wakeup_irq(port->qusb2_phy_irq, 0);
++	int irq = dwc3_qcom_usb2_wake_irq(port, eusb2);
+ 
+-	/*
+-	 * Configure DP/DM line interrupts based on the USB2 device attached to
+-	 * the root hub port. When HS/FS device is connected, configure the DP line
+-	 * as falling edge to detect both disconnect and remote wakeup scenarios. When
+-	 * LS device is connected, configure DM line as falling edge to detect both
+-	 * disconnect and remote wakeup. When no device is connected, configure both
+-	 * DP and DM lines as rising edge to detect HS/HS/LS device connect scenario.
+-	 */
++	dwc3_qcom_enable_wakeup_irq(port->qusb2_phy_irq, 0);
+ 
+-	if (port->usb2_speed == USB_SPEED_LOW) {
+-		dwc3_qcom_enable_wakeup_irq(port->dm_hs_phy_irq,
+-					    IRQ_TYPE_EDGE_FALLING);
+-	} else if ((port->usb2_speed == USB_SPEED_HIGH) ||
+-			(port->usb2_speed == USB_SPEED_FULL)) {
+-		dwc3_qcom_enable_wakeup_irq(port->dp_hs_phy_irq,
+-					    IRQ_TYPE_EDGE_FALLING);
++	if (irq >= 0) {
++		dwc3_qcom_enable_wakeup_irq(irq, eusb2 ? IRQ_TYPE_EDGE_RISING :
++							IRQ_TYPE_EDGE_FALLING);
+ 	} else {
++		/* Either line can rise when a new device attaches. */
+ 		dwc3_qcom_enable_wakeup_irq(port->dp_hs_phy_irq,
+ 					    IRQ_TYPE_EDGE_RISING);
+ 		dwc3_qcom_enable_wakeup_irq(port->dm_hs_phy_irq,
+@@ -347,7 +362,7 @@ static void dwc3_qcom_disable_interrupts(struct dwc3_qcom *qcom)
+ 	int i;
+ 
+ 	for (i = 0; i < qcom->num_ports; i++)
+-		dwc3_qcom_disable_port_interrupts(&qcom->ports[i]);
++		dwc3_qcom_disable_port_interrupts(&qcom->ports[i], qcom->has_eusb2_phy);
+ }
+ 
+ static void dwc3_qcom_enable_interrupts(struct dwc3_qcom *qcom)
+@@ -355,7 +370,7 @@ static void dwc3_qcom_enable_interrupts(struct dwc3_qcom *qcom)
+ 	int i;
+ 
+ 	for (i = 0; i < qcom->num_ports; i++)
+-		dwc3_qcom_enable_port_interrupts(&qcom->ports[i]);
++		dwc3_qcom_enable_port_interrupts(&qcom->ports[i], qcom->has_eusb2_phy);
+ }
+ 
+ static void dwc3_qcom_pre_gadget_phy_exit(struct dwc3 *dwc)
+@@ -385,10 +400,45 @@ static void dwc3_qcom_pre_gadget_phy_exit(struct dwc3 *dwc)
+ 		dev_warn_ratelimited(qcom->dev, "HS-PHY L2 entry timed out (events=%#x)\n", val);
+ }
+ 
++static int dwc3_qcom_master_vote(struct dwc3_qcom *qcom, bool on)
++{
++	int ret;
++
++	/* The dual-role controller uses the same 200 MHz master in both roles. */
++	if ((qcom->mode != USB_DR_MODE_PERIPHERAL && qcom->mode != USB_DR_MODE_OTG) ||
++	    !of_machine_is_compatible("honor,ylp-w00"))
++		return 0;
++
++	ret = ylp_usb_master_mx(on);
++	if (ret)
++		dev_err(qcom->dev, "USB master vote %d failed: %d\n", on, ret);
++	return ret;
++}
++
++static int dwc3_qcom_clocks_on(struct dwc3_qcom *qcom)
++{
++	int ret;
++
++	ret = dwc3_qcom_master_vote(qcom, true);
++	if (ret)
++		return ret;
++
++	ret = clk_bulk_prepare_enable(qcom->num_clocks, qcom->clks);
++	if (ret && dwc3_qcom_master_vote(qcom, false))
++		ylp_resume_error(ret);
++	return ret;
++}
++
++static int dwc3_qcom_clocks_off(struct dwc3_qcom *qcom)
++{
++	clk_bulk_disable_unprepare(qcom->num_clocks, qcom->clks);
++	return dwc3_qcom_master_vote(qcom, false);
++}
++
+ static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup)
+ {
+ 	u32 val;
+-	int i, ret;
++	int i, ret, vote;
+ 
+ 	if (qcom->is_suspended)
+ 		return 0;
+@@ -399,7 +449,7 @@ static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup)
+ 		if (!(val & PWR_EVNT_LPM_IN_L2_MASK))
+ 			dev_err(qcom->dev, "port-%d HS-PHY not in L2\n", i + 1);
+ 	}
+-	clk_bulk_disable_unprepare(qcom->num_clocks, qcom->clks);
++	vote = dwc3_qcom_clocks_off(qcom);
+ 
+ 	ret = dwc3_qcom_interconnect_disable(qcom);
+ 	if (ret)
+@@ -417,8 +467,8 @@ static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup)
+ 
+ 	qcom->is_suspended = true;
+ 
+-	/* Only the YLP peripheral callers unwind a failed bandwidth drop. */
+-	return qcom->ylp_gadget_l2 ? ret : 0;
++	/* The YLP peripheral callers unwind both resources together. */
++	return qcom->ylp_gadget_l2 ? (vote ?: ret) : 0;
+ }
+ 
+ static void dwc3_qcom_select_utmi_clk(struct dwc3_qcom *qcom)
+@@ -438,6 +488,41 @@ static void dwc3_qcom_select_utmi_clk(struct dwc3_qcom *qcom)
+ 			  PIPE_UTMI_CLK_DIS);
+ }
+ 
++static int dwc3_qcom_restore_resources(struct dwc3_qcom *qcom)
++{
++	int ret, apps, ddr;
++
++	if (!qcom->ylp_gadget_l2) {
++		ret = dwc3_qcom_clocks_on(qcom);
++		if (ret)
++			return ret;
++	}
++
++	ret = dwc3_qcom_interconnect_enable(qcom);
++	if (ret) {
++		dev_err(qcom->dev, "failed to enable interconnect: %d\n", ret);
++		if (!qcom->ylp_gadget_l2)
++			dwc3_qcom_clocks_off(qcom);
++		return ret;
++	}
++	if (!qcom->ylp_gadget_l2)
++		return 0;
++
++	/* Match the YLP peripheral resume order: bandwidth before the master. */
++	ret = dwc3_qcom_clocks_on(qcom);
++	if (ret) {
++		/* No live core to restore. Release both paths even if one fails. */
++		apps = icc_disable(qcom->icc_path_apps);
++		ddr = icc_disable(qcom->icc_path_ddr);
++		if (apps || ddr) {
++			dev_err(qcom->dev, "clock error %d, ICC undo apps=%d ddr=%d\n",
++				ret, apps, ddr);
++			ylp_resume_error(ret);
++		}
++	}
++	return ret;
++}
++
+ static int dwc3_qcom_resume(struct dwc3_qcom *qcom, bool wakeup)
+ {
+ 	int ret;
+@@ -452,16 +537,9 @@ static int dwc3_qcom_resume(struct dwc3_qcom *qcom, bool wakeup)
+ 	if (dwc3_qcom_is_host(qcom) && wakeup)
+ 		dwc3_qcom_disable_interrupts(qcom);
+ 
+-	ret = clk_bulk_prepare_enable(qcom->num_clocks, qcom->clks);
+-	if (ret < 0)
+-		goto restore_wake;
+-
+-	ret = dwc3_qcom_interconnect_enable(qcom);
+-	if (ret) {
+-		dev_err(qcom->dev, "failed to enable interconnect: %d\n", ret);
+-		clk_bulk_disable_unprepare(qcom->num_clocks, qcom->clks);
++	ret = dwc3_qcom_restore_resources(qcom);
++	if (ret)
+ 		goto restore_wake;
+-	}
+ 
+ 	if (qcom->pm_suspended)
+ 		dev_notice(qcom->dev, "YLP USB clocks and ICC ready\n");
+@@ -638,6 +716,115 @@ static int dwc3_qcom_setup_irq(struct dwc3_qcom *qcom, struct platform_device *p
+ 	return 0;
+ }
+ 
++/*
++ * A peripheral-only DWC3 doesn't register the DRD switch. Leave the UDC
++ * and its configfs binding in place. Remember the session at the UDC even
++ * if the PPM reports NONE before the gadget driver binds.
++ */
++static int dwc3_qcom_set_gadget_active(struct dwc3_qcom *qcom, bool active)
++{
++	struct usb_gadget *gadget = qcom->dwc.gadget;
++	struct device *dev = qcom->dev;
++	int ret;
++
++	if (active != qcom->dwc.gadget_parked)
++		return 0;
++
++	if (!active) {
++		/* A host can be the first role reported during probe. */
++		if (gadget) {
++			ret = usb_udc_vbus_handler_sync(gadget, false);
++			if (ret)
++				return ret;
++		}
++
++		WRITE_ONCE(qcom->dwc.gadget_parked, true);
++		pm_runtime_mark_last_busy(dev);
++		pm_runtime_allow(dev);
++		return 0;
++	}
++
++	/*
++	 * Hold the wrapper across the pullup and transfer to the normal
++	 * enumeration policy only after the UDC accepted the connect.
++	 */
++	ret = pm_runtime_resume_and_get(dev);
++	if (ret < 0)
++		return ret;
++
++	ret = usb_udc_vbus_handler_sync(gadget, true);
++	if (ret) {
++		pm_runtime_put(dev);
++		return ret;
++	}
++
++	pm_runtime_forbid(dev);
++	pm_runtime_put_noidle(dev);
++	WRITE_ONCE(qcom->dwc.gadget_parked, false);
++	return 0;
++}
++
++static int dwc3_qcom_set_session(struct dwc3 *dwc, bool active)
++{
++	return dwc3_qcom_set_gadget_active(to_dwc3_qcom(dwc), active);
++}
++
++static void dwc3_qcom_cable_work(struct work_struct *work)
++{
++	struct dwc3_qcom *qcom = to_dwc3_qcom(work_to_dwc(work));
++	enum usb_role role = READ_ONCE(qcom->cable_role);
++	int ret;
++
++	ret = dwc3_qcom_set_gadget_active(qcom, role == USB_ROLE_DEVICE);
++	if (ret)
++		dev_err(qcom->dev, "gadget role %s failed: %d\n",
++			usb_role_string(role), ret);
++	else
++		dev_info(qcom->dev, "gadget role %s applied\n", usb_role_string(role));
++}
++
++static int dwc3_qcom_cable_set(struct usb_role_switch *sw, enum usb_role role)
++{
++	struct dwc3_qcom *qcom = usb_role_switch_get_drvdata(sw);
++
++	/* A host attachment must also disconnect a previous peripheral. */
++	WRITE_ONCE(qcom->cable_role, role == USB_ROLE_DEVICE ? role : USB_ROLE_NONE);
++	queue_work(system_freezable_wq, &qcom->dwc.drd_work);
++	return role == USB_ROLE_HOST ? -EOPNOTSUPP : 0;
++}
++
++static enum usb_role dwc3_qcom_cable_get(struct usb_role_switch *sw)
++{
++	struct dwc3_qcom *qcom = usb_role_switch_get_drvdata(sw);
++
++	return READ_ONCE(qcom->dwc.gadget_parked) ? USB_ROLE_NONE : USB_ROLE_DEVICE;
++}
++
++static int dwc3_qcom_cable_init(struct dwc3_qcom *qcom)
++{
++	struct usb_role_switch_desc desc = {
++		.fwnode = dev_fwnode(qcom->dev),
++		.set = dwc3_qcom_cable_set,
++		.get = dwc3_qcom_cable_get,
++		.driver_data = qcom,
++	};
++	struct dwc3 *dwc = &qcom->dwc;
++
++	if (!IS_REACHABLE(CONFIG_USB_ROLE_SWITCH) || !IS_REACHABLE(CONFIG_USB_GADGET) ||
++	    !qcom->ylp_gadget_l2 || dwc->dr_mode != USB_DR_MODE_PERIPHERAL ||
++	    !device_property_read_bool(qcom->dev, "usb-role-switch"))
++		return 0;
++
++	INIT_WORK(&dwc->drd_work, dwc3_qcom_cable_work);
++	/* Drop the core's probe hold before publishing an offline gadget. */
++	if (dwc->gadget_parked) {
++		pm_runtime_mark_last_busy(qcom->dev);
++		pm_runtime_allow(qcom->dev);
++	}
++	dwc->role_sw = usb_role_switch_register(qcom->dev, &desc);
++	return PTR_ERR_OR_ZERO(dwc->role_sw);
++}
++
+ static void dwc3_qcom_set_role_notifier(struct dwc3 *dwc, enum usb_role next_role)
+ {
+ 	struct dwc3_qcom *qcom = to_dwc3_qcom(dwc);
+@@ -645,6 +832,13 @@ static void dwc3_qcom_set_role_notifier(struct dwc3 *dwc, enum usb_role next_rol
+ 	if (qcom->current_role == next_role)
+ 		return;
+ 
++	/* The managed role worker already holds the wrapper active. */
++	if (dwc->set_gadget_session) {
++		dwc3_qcom_vbus_override_enable(qcom, next_role == USB_ROLE_DEVICE);
++		qcom->current_role = next_role;
++		return;
++	}
++
+ 	if (pm_runtime_resume_and_get(qcom->dev)) {
+ 		dev_dbg(qcom->dev, "Failed to resume device\n");
+ 		return;
+@@ -695,7 +889,8 @@ static void dwc3_qcom_core_resume_failed(struct dwc3 *dwc)
+ 	struct dwc3_qcom *qcom = to_dwc3_qcom(dwc);
+ 	int ret;
+ 
+-	if (!qcom->ylp_gadget_l2 || dwc->phy_exit_error || READ_ONCE(dwc->reconnect_error))
++	if (!qcom->ylp_gadget_l2 || !dwc->gadget || dwc->phy_exit_error ||
++	    READ_ONCE(dwc->reconnect_error))
+ 		return;
+ 
+ 	/* Drain the IRQ before the PM core releases the domain and suppliers. */
+@@ -723,6 +918,7 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
+ 	struct resource		*r;
+ 	int			ret;
+ 	bool			wakeup_source;
++	bool			icc_ready = false;
+ 
+ 	qcom = devm_kzalloc_obj(&pdev->dev, *qcom);
+ 	if (!qcom)
+@@ -755,7 +951,8 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
+ 		return ret;
+ 	}
+ 
+-	ret = clk_bulk_prepare_enable(qcom->num_clocks, qcom->clks);
++	qcom->mode = usb_get_dr_mode(dev);
++	ret = dwc3_qcom_clocks_on(qcom);
+ 	if (ret < 0)
+ 		return ret;
+ 
+@@ -789,10 +986,24 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
+ 	if (qcom->select_utmi_clk)
+ 		dwc3_qcom_select_utmi_clk(qcom);
+ 
+-	qcom->mode = usb_get_dr_mode(dev);
+-	qcom->ylp_gadget_l2 = qcom->mode == USB_DR_MODE_PERIPHERAL &&
+-			       qcom->num_ports == 1 &&
+-			       of_machine_is_compatible("honor,ylp-w00");
++	if (qcom->num_ports == 1 && of_machine_is_compatible("honor,ylp-w00")) {
++		qcom->ylp_gadget_l2 = qcom->mode == USB_DR_MODE_PERIPHERAL;
++		/* Do not train on the default QMP lanes before the first CC sample. */
++		if (IS_REACHABLE(CONFIG_USB_ROLE_SWITCH) && qcom->ylp_gadget_l2 &&
++		    usb_get_maximum_speed(dev) >= USB_SPEED_SUPER &&
++		    device_property_read_bool(dev, "usb-role-switch"))
++			qcom->dwc.gadget_parked = true;
++
++		if (IS_ENABLED(CONFIG_USB_DWC3_DUAL_ROLE) &&
++		    qcom->mode == USB_DR_MODE_OTG &&
++		    usb_get_maximum_speed(dev) == USB_SPEED_HIGH &&
++		    device_property_read_bool(dev, "usb-role-switch")) {
++			qcom->ylp_gadget_l2 = true;
++			/* YLP's single DRD port uses an M31 eUSB2 PHY and repeater. */
++			qcom->has_eusb2_phy = true;
++			qcom->dwc.set_gadget_session = dwc3_qcom_set_session;
++		}
++	}
+ 
+ 	if (qcom->mode == USB_DR_MODE_HOST) {
+ 		qcom->current_role = USB_ROLE_HOST;
+@@ -816,30 +1027,48 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
+ 	probe_data.res = &res;
+ 	probe_data.ignore_clocks_and_resets = true;
+ 	probe_data.properties = DWC3_DEFAULT_PROPERTIES;
++	/* The DRD worker can release the probe hold as soon as it sees NONE. */
++	if (qcom->dwc.set_gadget_session) {
++		ret = dwc3_qcom_interconnect_init(qcom);
++		if (ret)
++			goto clk_disable;
++		icc_ready = true;
++	}
++
+ 	ret = dwc3_core_probe(&probe_data);
+ 	if (ret)  {
+ 		ret = dev_err_probe(dev, ret, "failed to register DWC3 Core\n");
+-		goto clk_disable;
++		goto exit_icc;
+ 	}
+ 
+-	ret = dwc3_qcom_interconnect_init(qcom);
+-	if (ret)
++	if (!icc_ready) {
++		ret = dwc3_qcom_interconnect_init(qcom);
++		if (ret)
++			goto remove_core;
++		icc_ready = true;
++	}
++
++	ret = dwc3_qcom_cable_init(qcom);
++	if (ret) {
++		dev_err_probe(dev, ret, "failed to register peripheral role switch\n");
+ 		goto remove_core;
++	}
+ 
+ 	wakeup_source = of_property_read_bool(dev->of_node, "wakeup-source");
+ 	device_init_wakeup(&pdev->dev, wakeup_source);
+ 
+-	qcom->is_suspended = false;
+-
+ 	return 0;
+ 
+ remove_core:
+ 	if (dwc3_core_remove(&qcom->dwc) && qcom->ylp_gadget_l2) {
+-		dev_err(dev, "incomplete core cleanup after ICC setup failure\n");
++		dev_err(dev, "incomplete core cleanup after wrapper setup failure\n");
+ 		return ret;
+ 	}
++exit_icc:
++	if (icc_ready)
++		dwc3_qcom_interconnect_exit(qcom);
+ clk_disable:
+-	clk_bulk_disable_unprepare(qcom->num_clocks, qcom->clks);
++	dwc3_qcom_clocks_off(qcom);
+ 
+ 	return ret;
+ }
+@@ -853,13 +1082,19 @@ static void dwc3_qcom_remove(struct platform_device *pdev)
+ 	if (!qcom->ylp_gadget_l2 && pm_runtime_resume_and_get(qcom->dev) < 0)
+ 		return;
+ 
++	if (IS_REACHABLE(CONFIG_USB_ROLE_SWITCH) && qcom->ylp_gadget_l2 && dwc->role_sw) {
++		usb_role_switch_unregister(dwc->role_sw);
++		disable_work_sync(&dwc->drd_work);
++		dwc->role_sw = NULL;
++	}
++
+ 	ret = dwc3_core_remove(dwc);
+ 	if (ret && qcom->ylp_gadget_l2) {
+ 		dev_err(qcom->dev, "incomplete gadget teardown: %d\n", ret);
+ 		return;
+ 	}
+ 	if (!qcom->is_suspended)
+-		clk_bulk_disable_unprepare(qcom->num_clocks, qcom->clks);
++		dwc3_qcom_clocks_off(qcom);
+ 	dwc3_qcom_interconnect_exit(qcom);
+ 
+ 	if (!qcom->ylp_gadget_l2)
+@@ -879,9 +1114,19 @@ static int dwc3_qcom_pm_suspend(struct device *dev)
+ 	if (qcom->pm_suspended)
+ 		return -EIO;
+ 
++	if (qcom->keep_suspended) {
++		qcom->pm_suspended = true;
++		return 0;
++	}
++
+ 	ret = dwc3_pm_suspend(&qcom->dwc);
+-	if (ret)
++	if (ret) {
++		/* No matching resume will finish an interrupted gadget stop. */
++		if (qcom->ylp_gadget_l2 &&
++		    (READ_ONCE(dwc->run_stop_pending) || READ_ONCE(dwc->gadget_irq_blocked)))
++			ylp_resume_error(ret);
+ 		return ret;
++	}
+ 
+ 	ret = dwc3_qcom_suspend(qcom, wakeup);
+ 	qcom->pm_suspended = true;
+@@ -891,7 +1136,7 @@ static int dwc3_qcom_pm_suspend(struct device *dev)
+ 
+ 		if (restore) {
+ 			ylp_resume_error(restore);
+-			dev_err(dev, "failed to restore USB after ICC suspend error: %d\n",
++			dev_err(dev, "failed to restore USB after resource release error: %d\n",
+ 				restore);
+ 			return -EIO;
+ 		}
+@@ -907,6 +1152,12 @@ static int dwc3_qcom_pm_resume(struct device *dev)
+ 	bool wakeup = device_may_wakeup(dev);
+ 	int ret;
+ 
++	/* No host PHY IRQ is armed for a disconnected peripheral. */
++	if (qcom->keep_suspended) {
++		qcom->pm_suspended = false;
++		return 0;
++	}
++
+ 	ret = dwc3_qcom_resume(qcom, wakeup);
+ 	if (ret) {
+ 		/*
+@@ -934,6 +1185,13 @@ static void dwc3_qcom_complete(struct device *dev)
+ 	struct dwc3 *dwc = dev_get_drvdata(dev);
+ 	struct dwc3_qcom *qcom = to_dwc3_qcom(dwc);
+ 
++	/* Also paired on abort before suspend. Cable return owns the next get. */
++	if (qcom->keep_suspended) {
++		qcom->keep_suspended = false;
++		pm_runtime_enable(dev);
++		dev_notice(dev, "YLP USB complete runtime PM released without restart\n");
++		return;
++	}
+ 	if (!qcom->is_suspended)
+ 		dwc3_pm_complete(dwc);
+ 	if (qcom->prepare_ref) {
+@@ -948,6 +1206,26 @@ static int dwc3_qcom_prepare(struct device *dev)
+ 	struct dwc3_qcom *qcom = to_dwc3_qcom(dwc);
+ 	int ret;
+ 
++#ifdef CONFIG_PM_SLEEP
++	if (qcom->ylp_gadget_l2 && pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
++	    pm_runtime_suspended(dev)) {
++		/* Drain a pending resume before trusting the wrapper and IRQ state. */
++		pm_runtime_disable(dev);
++		if (pm_runtime_status_suspended(dev) && !dev->power.runtime_error &&
++		    qcom->is_suspended && !qcom->pm_suspended &&
++		    dwc->gadget_paused && READ_ONCE(dwc->gadget_irq_blocked) &&
++		    !dwc->softconnect && !dwc->connected && !dwc->pullups_connected &&
++		    !dwc->run_stop_pending && !dwc->ep0_start_pending &&
++		    !dwc->events_armed && !dwc->pending_events &&
++		    !dwc->phy_exit_error && !READ_ONCE(dwc->reconnect_error)) {
++			qcom->keep_suspended = true;
++			dev_notice(dev, "YLP USB prepare kept runtime suspend\n");
++			return 0;
++		}
++		pm_runtime_enable(dev);
++	}
++#endif
++
+ 	/* Never issue a second disconnect against a clock-gated wrapper. */
+ 	if (of_machine_is_compatible("honor,ylp-w00")) {
+ 		/* A fresh resume already tried the gadget. Only retry on a later get. */
+@@ -959,6 +1237,8 @@ static int dwc3_qcom_prepare(struct device *dev)
+ 			return ret;
+ 		}
+ 		qcom->prepare_ref = true;
++		dev_notice(dev, "YLP USB prepare active softconnect=%d connected=%d\n",
++			   dwc->softconnect, dwc->connected);
+ 		return 0;
+ 	}
+ 	return dwc3_pm_prepare(dwc);
+@@ -989,7 +1269,7 @@ static int dwc3_qcom_runtime_suspend(struct device *dev)
+ 
+ 	/* Runtime PM leaves the device active on a suspend error. */
+ 	if (dwc3_qcom_runtime_resume(dev) || READ_ONCE(dwc->reconnect_error)) {
+-		dev_err(dev, "failed to restore USB after ICC runtime suspend error\n");
++		dev_err(dev, "failed to restore runtime USB after resource release error\n");
+ 		return -EIO;
+ 	}
+ 
+diff --git a/drivers/usb/dwc3/gadget.c b/drivers/usb/dwc3/gadget.c
+index ad7e5f151b05b7d0641ae0be478ea992d2422e2f..2f0f71421beaa1c340e6d30b20c5b2a64d801cfc 100644
+--- a/drivers/usb/dwc3/gadget.c
++++ b/drivers/usb/dwc3/gadget.c
+@@ -5138,6 +5138,7 @@ int dwc3_gadget_init(struct dwc3 *dwc)
+ 	dwc->gadget->name		= "dwc3-gadget";
+ 	dwc->gadget->lpm_capable	= !dwc->usb2_gadget_lpm_disable;
+ 	dwc->gadget->wakeup_capable	= true;
++	dwc->gadget->initially_disconnected = dwc->gadget_parked;
+ 
+ 	/*
+ 	 * FIXME We might be setting max_speed to <SUPER, however versions
+diff --git a/drivers/usb/dwc3/host.c b/drivers/usb/dwc3/host.c
+index cd1e5204ac3a9b6dec97e75b506af11a09fb7c0e..4a3358f09e1efdb35dc8bb3285cd328c017fa168 100644
+--- a/drivers/usb/dwc3/host.c
++++ b/drivers/usb/dwc3/host.c
+@@ -10,13 +10,12 @@
+ #include <linux/irq.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
+ #include <linux/usb.h>
+ #include <linux/usb/hcd.h>
+ #include <linux/bitfield.h>
+ 
+-#include "../host/xhci-port.h"
+-#include "../host/xhci-ext-caps.h"
+-#include "../host/xhci-caps.h"
++#include "../host/xhci.h"
+ #include "../host/xhci-plat.h"
+ #include "core.h"
+ 
+@@ -78,8 +77,24 @@ static void dwc3_xhci_plat_start(struct usb_hcd *hcd)
+ 	dwc3_enable_susphy(dwc, true);
+ }
+ 
++static int dwc3_xhci_resume_quirk(struct usb_hcd *hcd)
++{
++	struct dwc3 *dwc = dev_get_drvdata(hcd->self.controller->parent);
++
++	if (!dwc->set_gadget_session)
++		return 0;
++	if (dwc->host_core_off || pm_runtime_status_suspended(dwc->dev))
++		return -EIO;
++
++	/* Only a full DWC3 restart invalidates the saved controller state. */
++	hcd_to_xhci_priv(hcd)->power_lost = dwc->host_reinitialized;
++	dwc->host_reinitialized = false;
++	return 0;
++}
++
+ static const struct xhci_plat_priv dwc3_xhci_plat_quirk = {
+ 	.plat_start = dwc3_xhci_plat_start,
++	.resume_quirk = dwc3_xhci_resume_quirk,
+ };
+ 
+ static void dwc3_host_fill_xhci_irq_res(struct dwc3 *dwc,
+@@ -154,6 +169,7 @@ int dwc3_host_init(struct dwc3 *dwc)
+ 	xhci->dev.parent	= dwc->dev;
+ 
+ 	dwc->xhci = xhci;
++	dwc->host_reinitialized = false;
+ 
+ 	ret = platform_device_add_resources(xhci, dwc->xhci_resources,
+ 						DWC3_XHCI_RESOURCES_NUM);

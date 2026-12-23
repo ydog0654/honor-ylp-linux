@@ -1,0 +1,576 @@
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+index 8547b9a0448bac75e4f92571ce10508832152fbd..1731e67a20271ae6b3d632257366197776d77d26 100644
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -222,12 +222,13 @@ config BATTERY_QCOM_YLP_RO
+ 	depends on ARM64 && ARCH_QCOM && QCOM_PMIC_GLINK=y
+ 	depends on BATTERY_QCOM_BATTMGR=n
+ 	help
+-	  Dedicated YLP-W00 bring-up configuration. Bind only the SoCCP
+-	  battery service, run the stock AP OEM GLINK handshake (0x4e,
++	  Dedicated YLP-W00 bring-up configuration. Bind the SoCCP battery
++	  service, run the stock AP OEM GLINK handshake (0x4e,
+ 	  adsp_charge Buck/SC/HSC OEM_SET defaults, and 0x4f), gate local
+ 	  queries over s2idle without sending 0x0f, expose GETs and leave
+-	  port and charge policy to the running firmware. Do not enable on a
+-	  multi-board kernel.
++	  port and charge policy to the running firmware. A USB-C connector
++	  on PMIC GLINK can also use UCSI_PMIC_GLINK to follow hardware role
++	  changes. Do not enable on a multi-board kernel.
+ 
+ config BATTERY_OLPC
+ 	tristate "One Laptop Per Child battery"
+diff --git a/drivers/soc/qcom/pmic_glink.c b/drivers/soc/qcom/pmic_glink.c
+index 08f5e2d00690b89b6030fc0ebe75bb11cf0fba88..3892ea5bc9ff7287b474945f006f94327b598b57 100644
+--- a/drivers/soc/qcom/pmic_glink.c
++++ b/drivers/soc/qcom/pmic_glink.c
+@@ -9,6 +9,7 @@
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/property.h>
+ #include <linux/rpmsg.h>
+ #include <linux/rpmsg/qcom_glink.h>
+ #include <linux/slab.h>
+@@ -132,7 +133,8 @@ int pmic_glink_send(struct pmic_glink_client *client, void *data, size_t len)
+ 		return -ECONNRESET;
+ 	}
+ 
+-	if (IS_ENABLED(CONFIG_BATTERY_QCOM_YLP_RO))
++	if (IS_ENABLED(CONFIG_BATTERY_QCOM_YLP_RO) &&
++	    client->id != PMIC_GLINK_OWNER_USBC)
+ 		return rpmsg_send(pg->ept, data, len);
+ 
+ 	start = jiffies;
+@@ -360,6 +362,28 @@ static const struct pmic_glink_data ylp_battery_data = {
+ 	.client_mask = BIT(PMIC_GLINK_CLIENT_BATT),
+ };
+ 
++static const struct pmic_glink_data ylp_ucsi_data = {
++	.client_mask = BIT(PMIC_GLINK_CLIENT_BATT) |
++		       BIT(PMIC_GLINK_CLIENT_UCSI),
++};
++
++static bool pmic_glink_ylp_has_ucsi(struct device *dev)
++{
++	u32 port;
++
++	if (!IS_ENABLED(CONFIG_UCSI_PMIC_GLINK))
++		return false;
++
++	device_for_each_child_node_scoped(dev, child) {
++		if (fwnode_device_is_available(child) &&
++		    fwnode_device_is_compatible(child, "usb-c-connector") &&
++		    !fwnode_property_read_u32(child, "reg", &port) && !port)
++			return true;
++	}
++
++	return false;
++}
++
+ static int pmic_glink_probe(struct platform_device *pdev)
+ {
+ 	struct pdr_service *service;
+@@ -386,7 +410,8 @@ static int pmic_glink_probe(struct platform_device *pdev)
+ 		if (!of_machine_is_compatible("honor,ylp-w00") ||
+ 		    !of_device_is_compatible(pdev->dev.of_node, "qcom,kaanapali-pmic-glink"))
+ 			return -ENODEV;
+-		pg->data = &ylp_battery_data;
++		pg->data = pmic_glink_ylp_has_ucsi(&pdev->dev) ?
++			   &ylp_ucsi_data : &ylp_battery_data;
+ 	} else {
+ 		pg->pdr = pdr_handle_alloc(pmic_glink_pdr_callback, pg);
+ 		if (IS_ERR(pg->pdr))
+diff --git a/drivers/usb/typec/ucsi/ucsi.c b/drivers/usb/typec/ucsi/ucsi.c
+index c605501aac5a97ec85e83272a3270efe9fcfa50a..70eda946def6556546d64ef608c3442c7ba6fdae 100644
+--- a/drivers/usb/typec/ucsi/ucsi.c
++++ b/drivers/usb/typec/ucsi/ucsi.c
+@@ -1205,7 +1205,7 @@ static int ucsi_check_connector_capability(struct ucsi_connector *con)
+ 
+ static void ucsi_orientation(struct ucsi_connector *con)
+ {
+-	if (con->ucsi->version < UCSI_VERSION_2_0)
++	if (con->orientation_from_gpio || con->ucsi->version < UCSI_VERSION_2_0)
+ 		return;
+ 
+ 	if (!UCSI_CONSTAT(con, CONNECTED)) {
+@@ -1326,6 +1326,23 @@ static void ucsi_unregister_partner(struct ucsi_connector *con)
+ 	con->partner = NULL;
+ }
+ 
++static int ucsi_set_usb_role(struct ucsi_connector *con, enum usb_role role)
++{
++	int ret;
++
++	if ((con->ucsi->quirks & UCSI_REQUIRE_USB_DATA) &&
++	    (con->orientation_failed || !UCSI_CONSTAT(con, CONNECTED) ||
++	     !UCSI_CONSTAT(con, PARTNER_FLAG_USB) ||
++	     (role == USB_ROLE_HOST && !UCSI_CONSTAT(con, PWR_DIR))))
++		role = USB_ROLE_NONE;
++
++	ret = usb_role_switch_set_role(con->usb_role_sw, role);
++	if (!ret && con->usb_role_sw && (con->ucsi->quirks & UCSI_REQUIRE_USB_DATA))
++		con->role_requested = role != USB_ROLE_NONE;
++
++	return ret;
++}
++
+ static void ucsi_partner_change(struct ucsi_connector *con)
+ {
+ 	enum usb_role u_role = USB_ROLE_NONE;
+@@ -1374,7 +1391,7 @@ static void ucsi_partner_change(struct ucsi_connector *con)
+ 		UCSI_CONSTAT(con, PARTNER_FLAG_USB4_GEN4)))))
+ 		u_role = USB_ROLE_NONE;
+ 
+-	ret = usb_role_switch_set_role(con->usb_role_sw, u_role);
++	ret = ucsi_set_usb_role(con, u_role);
+ 	if (ret)
+ 		dev_err(con->ucsi->dev, "con:%d: failed to set usb role:%d\n",
+ 			con->num, u_role);
+@@ -1383,6 +1400,7 @@ static void ucsi_partner_change(struct ucsi_connector *con)
+ static int ucsi_check_connection(struct ucsi_connector *con)
+ {
+ 	u8 prev_state = UCSI_CONSTAT(con, CONNECTED);
++	bool retry_orientation = con->orientation_failed;
+ 	int ret;
+ 
+ 	ret = ucsi_get_connector_status(con, false);
+@@ -1391,9 +1409,16 @@ static int ucsi_check_connection(struct ucsi_connector *con)
+ 		return ret;
+ 	}
+ 
++	if (con->orientation_from_gpio && con->ucsi->ops->connector_status &&
++	    (retry_orientation || prev_state != UCSI_CONSTAT(con, CONNECTED)))
++		con->ucsi->ops->connector_status(con);
++
+ 	if (UCSI_CONSTAT(con, CONNECTED)) {
+-		if (prev_state)
++		if (prev_state) {
++			if (retry_orientation && !con->orientation_failed)
++				ucsi_partner_change(con);
+ 			return 0;
++		}
+ 		ucsi_register_partner(con);
+ 		ucsi_pwr_opmode_change(con);
+ 		ucsi_partner_change(con);
+@@ -1481,6 +1506,11 @@ static void ucsi_handle_connector_change(struct work_struct *work)
+ 	if ((change & UCSI_CONSTAT_POWER_DIR_CHANGE) && role != prev_role) {
+ 		typec_set_pwr_role(con->port, role);
+ 
++		/* The PPM may confirm source power after the data partner. */
++		if ((ucsi->quirks & UCSI_REQUIRE_USB_DATA) &&
++		    !(change & (UCSI_CONSTAT_CONNECT_CHANGE | UCSI_CONSTAT_PARTNER_CHANGE)))
++			ucsi_partner_change(con);
++
+ 		/* Some power_supply properties vary depending on the power direction when
+ 		 * connected
+ 		 */
+@@ -1562,6 +1592,8 @@ void ucsi_connector_change(struct ucsi *ucsi, u8 num)
+ {
+ 	struct ucsi_connector *con;
+ 
++	guard(spinlock_irqsave)(&ucsi->connector_lock);
++
+ 	if (!(ucsi->ntfy & UCSI_ENABLE_NTFY_CONNECTOR_CHANGE)) {
+ 		dev_dbg(ucsi->dev, "Early connector change event\n");
+ 		return;
+@@ -1576,7 +1608,13 @@ void ucsi_connector_change(struct ucsi *ucsi, u8 num)
+ 
+ 	con = &ucsi->connector[num - 1];
+ 
+-	if (!test_and_set_bit(EVENT_PENDING, &ucsi->flags))
++	if (test_and_set_bit(EVENT_PENDING, &ucsi->flags))
++		return;
++
++	/* Defer the switch operation, never a PPM command completion. */
++	if (ucsi->quirks & UCSI_FREEZE_PORT_WORK)
++		queue_work(system_freezable_wq, &con->work);
++	else
+ 		schedule_work(&con->work);
+ }
+ EXPORT_SYMBOL_GPL(ucsi_connector_change);
+@@ -1834,7 +1872,11 @@ static int ucsi_register_port(struct ucsi *ucsi, struct ucsi_connector *con)
+ 	if (!name)
+ 		return -ENOMEM;
+ 
+-	con->wq = create_singlethread_workqueue(name);
++	/* The delayed connection recheck may also update cable orientation. */
++	if (ucsi->quirks & UCSI_FREEZE_PORT_WORK)
++		con->wq = alloc_ordered_workqueue("%s", WQ_FREEZABLE | WQ_MEM_RECLAIM, name);
++	else
++		con->wq = create_singlethread_workqueue(name);
+ 	kfree(name);
+ 	if (!con->wq)
+ 		return -ENOMEM;
+@@ -1848,9 +1890,11 @@ static int ucsi_register_port(struct ucsi *ucsi, struct ucsi_connector *con)
+ 
+ 	cap->fwnode = ucsi_find_fwnode(con);
+ 	con->usb_role_sw = fwnode_usb_role_switch_get(cap->fwnode);
+-	if (IS_ERR(con->usb_role_sw))
+-		return dev_err_probe(ucsi->dev, PTR_ERR(con->usb_role_sw),
+-			"con%d: failed to get usb role switch\n", con->num);
++	if (IS_ERR(con->usb_role_sw)) {
++		ret = dev_err_probe(ucsi->dev, PTR_ERR(con->usb_role_sw),
++				    "con%d: failed to get usb role switch\n", con->num);
++		goto put_fwnode;
++	}
+ 
+ 	/* Delay other interactions with the con until registration is complete */
+ 	mutex_lock(&con->lock);
+@@ -1860,7 +1904,7 @@ static int ucsi_register_port(struct ucsi *ucsi, struct ucsi_connector *con)
+ 	command |= UCSI_CONNECTOR_NUMBER(con->num);
+ 	ret = ucsi_send_command(ucsi, command, &con->cap, sizeof(con->cap));
+ 	if (ret < 0)
+-		goto out_unlock;
++		goto out;
+ 
+ 	if (UCSI_CONCAP(con, OPMODE_DRP))
+ 		cap->data = TYPEC_PORT_DRD;
+@@ -1968,7 +2012,7 @@ static int ucsi_register_port(struct ucsi *ucsi, struct ucsi_connector *con)
+ 	if (!(UCSI_CONSTAT(con, PARTNER_FLAG_USB)))
+ 		u_role = USB_ROLE_NONE;
+ 
+-	ret = usb_role_switch_set_role(con->usb_role_sw, u_role);
++	ret = ucsi_set_usb_role(con, u_role);
+ 	if (ret) {
+ 		dev_err(ucsi->dev, "con:%d: failed to set usb role:%d\n",
+ 			con->num, u_role);
+@@ -1985,32 +2029,29 @@ static int ucsi_register_port(struct ucsi *ucsi, struct ucsi_connector *con)
+ 	trace_ucsi_register_port(con->num, con);
+ 
+ out:
+-	fwnode_handle_put(cap->fwnode);
+-out_unlock:
+ 	mutex_unlock(&con->lock);
+-
+-	if (ret && con->wq) {
+-		destroy_workqueue(con->wq);
+-		con->wq = NULL;
+-	}
+-
++put_fwnode:
++	fwnode_handle_put(cap->fwnode);
+ 	return ret;
+ }
+ 
+ static void ucsi_unregister_port(struct ucsi_connector *con)
+ {
+-	struct ucsi_work *uwork;
++	struct ucsi_work *uwork, *next;
+ 
+ 	if (con->wq) {
+ 		mutex_lock(&con->lock);
+ 		ucsi_unregister_partner(con);
+-		/*
+-		 * queue delayed items immediately so they can execute
+-		 * and free themselves before the wq is destroyed
+-		 */
+-		list_for_each_entry(uwork, &con->partner_tasks, node) {
+-			if (cancel_delayed_work(&uwork->work))
++		/* A frozen queue cannot run a newly queued cleanup callback. */
++		list_for_each_entry_safe(uwork, next, &con->partner_tasks, node) {
++			if (!cancel_delayed_work(&uwork->work))
++				continue;
++			if (con->ucsi->quirks & UCSI_FREEZE_PORT_WORK) {
++				list_del(&uwork->node);
++				kfree(uwork);
++			} else {
+ 				queue_delayed_work(con->wq, &uwork->work, 0);
++			}
+ 		}
+ 		mutex_unlock(&con->lock);
+ 
+@@ -2029,8 +2070,35 @@ static void ucsi_unregister_port(struct ucsi_connector *con)
+ 	con->port_source_caps = NULL;
+ 	usb_power_delivery_unregister(con->pd);
+ 	con->pd = NULL;
++	/* A managed port must not outlive the PPM's source/data indication. */
++	if (con->role_requested && usb_role_switch_set_role(con->usb_role_sw, USB_ROLE_NONE))
++		dev_warn(con->ucsi->dev, "con%d: failed to clear USB role\n", con->num);
+ 	typec_unregister_port(con->port);
+ 	con->port = NULL;
++	usb_role_switch_put(con->usb_role_sw);
++	con->usb_role_sw = NULL;
++}
++
++static void ucsi_unregister_ports(struct ucsi *ucsi, struct ucsi_connector *connector)
++{
++	struct ucsi_connector *con;
++	int i;
++
++	/* No late notification may requeue work after cancel_work_sync(). */
++	scoped_guard(spinlock_irqsave, &ucsi->connector_lock)
++		ucsi->ntfy = 0;
++
++	/* A deferred role switch already owns a queue but has no Type-C port. */
++	for (con = connector; con->wq; con++) {
++		cancel_work_sync(&con->work);
++		ucsi_unregister_port(con);
++	}
++	for (i = 0; i < ucsi->cap.num_connectors; i++)
++		lockdep_unregister_key(&connector[i].lock_key);
++
++	clear_bit(EVENT_PENDING, &ucsi->flags);
++	ucsi->connector = NULL;
++	kfree(connector);
+ }
+ 
+ static u64 ucsi_get_supported_notifications(struct ucsi *ucsi)
+@@ -2079,7 +2147,7 @@ static u64 ucsi_get_supported_notifications(struct ucsi *ucsi)
+  */
+ static int ucsi_init(struct ucsi *ucsi)
+ {
+-	struct ucsi_connector *con, *connector;
++	struct ucsi_connector *connector;
+ 	u64 command, ntfy;
+ 	u32 cci;
+ 	int ret;
+@@ -2150,26 +2218,21 @@ static int ucsi_init(struct ucsi *ucsi)
+ 	if (ret < 0)
+ 		goto err_unregister;
+ 
+-	ucsi->ntfy = ntfy;
++	scoped_guard(spinlock_irqsave, &ucsi->connector_lock)
++		ucsi->ntfy = ntfy;
+ 
+ 	mutex_lock(&ucsi->ppm_lock);
+ 	ret = ucsi->ops->read_cci(ucsi, &cci);
+ 	mutex_unlock(&ucsi->ppm_lock);
+ 	if (ret)
+-		return ret;
++		goto err_unregister;
+ 	if (UCSI_CCI_CONNECTOR(cci))
+ 		ucsi_connector_change(ucsi, UCSI_CCI_CONNECTOR(cci));
+ 
+ 	return 0;
+ 
+ err_unregister:
+-	ucsi->connector = NULL;
+-	for (con = connector; con->port; con++)
+-		ucsi_unregister_port(con);
+-	for (i = 0; i < ucsi->cap.num_connectors; i++)
+-		lockdep_unregister_key(&connector[i].lock_key);
+-
+-	kfree(connector);
++	ucsi_unregister_ports(ucsi, connector);
+ err_reset:
+ 	memset(&ucsi->cap, 0, sizeof(ucsi->cap));
+ 	ucsi_reset_ppm(ucsi);
+@@ -2245,6 +2308,16 @@ int ucsi_resume(struct ucsi *ucsi)
+ }
+ EXPORT_SYMBOL_GPL(ucsi_resume);
+ 
++static void ucsi_queue_init(struct ucsi *ucsi, unsigned long delay)
++{
++	struct workqueue_struct *wq = system_dfl_long_wq;
++
++	/* Initial connector discovery also drives the orientation switch. */
++	if (ucsi->quirks & UCSI_FREEZE_PORT_WORK)
++		wq = system_freezable_wq;
++	queue_delayed_work(wq, &ucsi->work, delay);
++}
++
+ static void ucsi_init_work(struct work_struct *work)
+ {
+ 	struct ucsi *ucsi = container_of(work, struct ucsi, work.work);
+@@ -2279,8 +2352,7 @@ static void ucsi_init_work(struct work_struct *work)
+ 		if (ucsi->work_count++ < limit) {
+ 			dev_dbg(ucsi->dev, "PPM init failed (%pe), retrying\n",
+ 				ERR_PTR(ret));
+-			queue_delayed_work(system_dfl_long_wq, &ucsi->work,
+-					   UCSI_ROLE_SWITCH_INTERVAL);
++			ucsi_queue_init(ucsi, UCSI_ROLE_SWITCH_INTERVAL);
+ 			return;
+ 		}
+ 		dev_err(ucsi->dev, "PPM init failed, stop trying\n");
+@@ -2366,6 +2438,7 @@ struct ucsi *ucsi_create(struct device *dev, const struct ucsi_operations *ops)
+ 	INIT_DELAYED_WORK(&ucsi->resume_work, ucsi_resume_work);
+ 	INIT_DELAYED_WORK(&ucsi->work, ucsi_init_work);
+ 	mutex_init(&ucsi->ppm_lock);
++	spin_lock_init(&ucsi->connector_lock);
+ 	init_completion(&ucsi->complete);
+ 	ucsi->dev = dev;
+ 	ucsi->ops = ops;
+@@ -2409,7 +2482,8 @@ int ucsi_register(struct ucsi *ucsi)
+ 		UCSI_BCD_GET_MINOR(ucsi->version),
+ 		UCSI_BCD_GET_SUBMINOR(ucsi->version));
+ 
+-	queue_delayed_work(system_dfl_long_wq, &ucsi->work, 0);
++	ucsi->work_count = 0;
++	ucsi_queue_init(ucsi, 0);
+ 
+ 	ucsi_debugfs_register(ucsi);
+ 	return 0;
+@@ -2425,7 +2499,6 @@ EXPORT_SYMBOL_GPL(ucsi_register);
+ void ucsi_unregister(struct ucsi *ucsi)
+ {
+ 	u64 cmd = UCSI_SET_NOTIFICATION_ENABLE;
+-	int i;
+ 
+ 	/* Make sure that we are not in the middle of driver initialization */
+ 	cancel_delayed_work_sync(&ucsi->work);
+@@ -2436,16 +2509,8 @@ void ucsi_unregister(struct ucsi *ucsi)
+ 	/* Disable notifications */
+ 	ucsi->ops->async_control(ucsi, cmd);
+ 
+-	if (!ucsi->connector)
+-		return;
+-
+-	for (i = 0; i < ucsi->cap.num_connectors; i++) {
+-		cancel_work_sync(&ucsi->connector[i].work);
+-		ucsi_unregister_port(&ucsi->connector[i]);
+-		lockdep_unregister_key(&ucsi->connector[i].lock_key);
+-	}
+-
+-	kfree(ucsi->connector);
++	if (ucsi->connector)
++		ucsi_unregister_ports(ucsi, ucsi->connector);
+ }
+ EXPORT_SYMBOL_GPL(ucsi_unregister);
+ 
+diff --git a/drivers/usb/typec/ucsi/ucsi.h b/drivers/usb/typec/ucsi/ucsi.h
+index 140d34e90c7c4cdd23c9d3518850d7d42c3ac625..d81ca5e25464d1ec3343301f98b6babcef3fcc48 100644
+--- a/drivers/usb/typec/ucsi/ucsi.h
++++ b/drivers/usb/typec/ucsi/ucsi.h
+@@ -8,6 +8,7 @@
+ #include <linux/completion.h>
+ #include <linux/device.h>
+ #include <linux/power_supply.h>
++#include <linux/spinlock.h>
+ #include <linux/types.h>
+ #include <linux/usb/typec.h>
+ #include <linux/usb/pd.h>
+@@ -496,6 +497,9 @@ struct ucsi {
+ 	/* PPM Communication lock */
+ 	struct mutex ppm_lock;
+ 
++	/* Serialize connector event dispatch with port teardown. */
++	spinlock_t connector_lock;
++
+ 	/* The latest "Notification Enable" bits (SET_NOTIFICATION_ENABLE) */
+ 	u64 ntfy;
+ 
+@@ -512,6 +516,10 @@ struct ucsi {
+ 
+ /* USB4 connection can imply that USB communcation is supported */
+ #define UCSI_USB4_IMPLIES_USB	BIT(2)
++/* Require a data connection and PPM source confirmation for host mode. */
++#define UCSI_REQUIRE_USB_DATA	BIT(3)
++/* Connector updates can synchronously switch a suspendable PHY. */
++#define UCSI_FREEZE_PORT_WORK	BIT(4)
+ };
+ 
+ #define UCSI_MAX_DATA_LENGTH(u) (((u)->version < UCSI_VERSION_2_0) ? 0x10 : 0xff)
+@@ -572,6 +580,9 @@ struct ucsi_connector {
+ 	struct usb_power_delivery_capabilities *partner_sink_caps;
+ 
+ 	struct usb_role_switch *usb_role_sw;
++	bool role_requested;
++	bool orientation_from_gpio;
++	bool orientation_failed;
+ 
+ 	/* USB PD identity */
+ 	struct usb_pd_identity partner_identity;
+diff --git a/drivers/usb/typec/ucsi/ucsi_glink.c b/drivers/usb/typec/ucsi/ucsi_glink.c
+index 1c64b3a3ca4f697a648bd292876cb91594cd59a3..7e9751fc2d84e32e96981b8488d634d3c3e1c5f5 100644
+--- a/drivers/usb/typec/ucsi/ucsi_glink.c
++++ b/drivers/usb/typec/ucsi/ucsi_glink.c
+@@ -197,19 +197,36 @@ static void pmic_glink_ucsi_update_connector(struct ucsi_connector *con)
+ {
+ 	struct pmic_glink_ucsi *ucsi = ucsi_get_drvdata(con->ucsi);
+ 
++	/* The YLP port follows the PPM. Do not offer local role swaps. */
++	if (IS_ENABLED(CONFIG_BATTERY_QCOM_YLP_RO)) {
++		con->typec_cap.ops = NULL;
++		con->typec_cap.no_mode_control = true;
++	}
++
+ 	if (con->num > PMIC_GLINK_MAX_PORTS ||
+ 	    !ucsi->port_orientation[con->num - 1])
+ 		return;
+ 
+ 	con->typec_cap.orientation_aware = true;
++	/* YLP uses the wired CC2 indication even with a UCSI 2.x PPM. */
++	con->orientation_from_gpio = IS_ENABLED(CONFIG_BATTERY_QCOM_YLP_RO);
+ }
+ 
+ static void pmic_glink_ucsi_connector_status(struct ucsi_connector *con)
+ {
+ 	struct pmic_glink_ucsi *ucsi = ucsi_get_drvdata(con->ucsi);
+-	int orientation;
++	int ret;
++
++	/* Qualify the YLP connector before handing the UDC over to it. */
++	if (IS_ENABLED(CONFIG_BATTERY_QCOM_YLP_RO) && !con->usb_role_sw)
++		dev_info(ucsi->dev,
++			 "PPM version=%04x connector=%u connected=%lu usb=%lu partner=%lu source=%lu\n",
++			 con->ucsi->version, con->num, UCSI_CONSTAT(con, CONNECTED),
++			 UCSI_CONSTAT(con, PARTNER_FLAG_USB), UCSI_CONSTAT(con, PARTNER_TYPE),
++			 UCSI_CONSTAT(con, PWR_DIR));
+ 
+ 	if (!UCSI_CONSTAT(con, CONNECTED)) {
++		con->orientation_failed = false;
+ 		typec_set_orientation(con->port, TYPEC_ORIENTATION_NONE);
+ 		return;
+ 	}
+@@ -218,12 +235,14 @@ static void pmic_glink_ucsi_connector_status(struct ucsi_connector *con)
+ 	    !ucsi->port_orientation[con->num - 1])
+ 		return;
+ 
+-	orientation = gpiod_get_value(ucsi->port_orientation[con->num - 1]);
+-	if (orientation >= 0) {
+-		typec_set_orientation(con->port,
+-				      orientation ?
+-				      TYPEC_ORIENTATION_REVERSE :
+-				      TYPEC_ORIENTATION_NORMAL);
++	ret = gpiod_get_value(ucsi->port_orientation[con->num - 1]);
++	if (ret >= 0)
++		ret = typec_set_orientation(con->port, ret ? TYPEC_ORIENTATION_REVERSE :
++							     TYPEC_ORIENTATION_NORMAL);
++	if (con->orientation_from_gpio) {
++		con->orientation_failed = ret < 0;
++		if (con->orientation_failed)
++			dev_err(ucsi->dev, "con%d: orientation failed: %d\n", con->num, ret);
+ 	}
+ }
+ 
+@@ -315,13 +334,19 @@ static void pmic_glink_ucsi_register(struct work_struct *work)
+ 	struct pmic_glink_ucsi *ucsi = container_of(work, struct pmic_glink_ucsi, register_work);
+ 	unsigned long flags;
+ 	bool pd_running;
++	int ret;
+ 
+ 	spin_lock_irqsave(&ucsi->state_lock, flags);
+ 	pd_running = ucsi->pd_running;
+ 	spin_unlock_irqrestore(&ucsi->state_lock, flags);
+ 
+ 	if (!ucsi->ucsi_registered && pd_running) {
+-		ucsi_register(ucsi->ucsi);
++		ret = ucsi_register(ucsi->ucsi);
++		if (ret) {
++			dev_err(ucsi->dev, "UCSI registration failed: %d\n", ret);
++			return;
++		}
++
+ 		ucsi->ucsi_registered = true;
+ 	} else if (ucsi->ucsi_registered && !pd_running) {
+ 		ucsi_unregister(ucsi->ucsi);
+@@ -425,6 +450,9 @@ static int pmic_glink_ucsi_probe(struct auxiliary_device *adev,
+ 	if (match)
+ 		ucsi->ucsi->quirks = *(unsigned long *)match->data;
+ 
++	if (IS_ENABLED(CONFIG_BATTERY_QCOM_YLP_RO))
++		ucsi->ucsi->quirks |= UCSI_REQUIRE_USB_DATA;
++
+ 	ucsi_set_drvdata(ucsi->ucsi, ucsi);
+ 
+ 	device_for_each_child_node_scoped(dev, fwnode) {
+@@ -453,6 +481,8 @@ static int pmic_glink_ucsi_probe(struct auxiliary_device *adev,
+ 					     "unable to acquire orientation gpio\n");
+ 
+ 		ucsi->port_orientation[port] = desc;
++		if (IS_ENABLED(CONFIG_BATTERY_QCOM_YLP_RO))
++			ucsi->ucsi->quirks |= UCSI_FREEZE_PORT_WORK;
+ 	}
+ 
+ 	ucsi->client = devm_pmic_glink_client_alloc(dev, PMIC_GLINK_OWNER_USBC,

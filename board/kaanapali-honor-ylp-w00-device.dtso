@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/dts-v1/;
+/plugin/;
+
+/* The M31 high-speed path is the only data path enabled on this board. */
+&{/pmic-glink/connector@0} {
+	port {
+		ylp_connector_hs: endpoint {
+			remote-endpoint = <&ylp_udc_hs>;
+		};
+	};
+};
+
+&{/soc@0/usb@a600000} {
+	usb-role-switch;
+
+	port {
+		ylp_udc_hs: endpoint {
+			remote-endpoint = <&ylp_connector_hs>;
+		};
+	};
+};

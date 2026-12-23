@@ -1,0 +1,194 @@
+diff --git a/Documentation/devicetree/bindings/phy/qcom,sc8280xp-qmp-ufs-phy.yaml b/Documentation/devicetree/bindings/phy/qcom,sc8280xp-qmp-ufs-phy.yaml
+index e2995cf517c46514545661bfa930d1124621199d..14042eabe1d0920922cdbbc08fe48d3f7fde66d8 100644
+--- a/Documentation/devicetree/bindings/phy/qcom,sc8280xp-qmp-ufs-phy.yaml
++++ b/Documentation/devicetree/bindings/phy/qcom,sc8280xp-qmp-ufs-phy.yaml
+@@ -94,6 +94,9 @@ properties:
+   vdda-refgen-supply:
+     description: Analog supply for the PHY reference generator.
+ 
++  vdda-qref-supply:
++    description: Analog supply for the QREF reference clock path.
++
+   "#clock-cells":
+     const: 1
+ 
+diff --git a/Documentation/devicetree/bindings/ufs/qcom,sm8650-ufshc.yaml b/Documentation/devicetree/bindings/ufs/qcom,sm8650-ufshc.yaml
+index f132b1a9ebc28165ebf3f3b74c7b110f5bddeca5..c7fc748660958ae9885b4d078ab49ee726ab0608 100644
+--- a/Documentation/devicetree/bindings/ufs/qcom,sm8650-ufshc.yaml
++++ b/Documentation/devicetree/bindings/ufs/qcom,sm8650-ufshc.yaml
+@@ -41,6 +41,12 @@ properties:
+       - const: qcom,ufshc
+       - const: jedec,ufs-2.0
+ 
++  vddp-ref-clk-supply:
++    description: Supply for the UFS device reference clock pad.
++
++  vccq-parent-supply:
++    description: Shared rail requested by the host while the UFS device is active.
++
+   reg:
+     minItems: 1
+     maxItems: 2
+diff --git a/drivers/phy/qualcomm/phy-qcom-qmp-ufs.c b/drivers/phy/qualcomm/phy-qcom-qmp-ufs.c
+index f6848e67702f6c2b48f216e980841f8fb48743b4..89be0631877abcae8749e6ea377b85919e08fffc 100644
+--- a/drivers/phy/qualcomm/phy-qcom-qmp-ufs.c
++++ b/drivers/phy/qualcomm/phy-qcom-qmp-ufs.c
+@@ -2045,7 +2045,7 @@ static int qmp_ufs_power_on(struct phy *phy)
+ 	void __iomem *pcs = qmp->pcs;
+ 	int ret;
+ 
+-	if (qmp->refgen.supply)
++	if (qmp->refgen.supply || qmp->refgen.qref)
+ 		ret = qcom_phy_refgen_enable(qmp->dev, &qmp->refgen, qmp->vregs,
+ 					     cfg->num_vregs);
+ 	else
+@@ -2063,7 +2063,7 @@ static int qmp_ufs_power_on(struct phy *phy)
+ 	return 0;
+ 
+ err_disable_regulators:
+-	if (qmp->refgen.supply) {
++	if (qmp->refgen.supply || qmp->refgen.qref) {
+ 		int err = qcom_phy_refgen_disable(&qmp->refgen, qmp->vregs);
+ 
+ 		if (err)
+@@ -2132,7 +2132,7 @@ static int qmp_ufs_ylp_off(struct qmp_ufs *qmp)
+ 		goto pcs_error;
+ 
+ 	clk_bulk_disable_unprepare(qmp->num_clks, qmp->clks);
+-	if (qmp->refgen.supply) {
++	if (qmp->refgen.supply || qmp->refgen.qref) {
+ 		qmp->off_error = qcom_phy_refgen_disable(&qmp->refgen, qmp->vregs);
+ 		return qmp->off_error;
+ 	}
+@@ -2167,7 +2167,7 @@ static int qmp_ufs_power_off(struct phy *phy)
+ 
+ 	clk_bulk_disable_unprepare(qmp->num_clks, qmp->clks);
+ 
+-	if (qmp->refgen.supply)
++	if (qmp->refgen.supply || qmp->refgen.qref)
+ 		return qcom_phy_refgen_disable(&qmp->refgen, qmp->vregs);
+ 
+ 	regulator_bulk_disable(cfg->num_vregs, qmp->vregs);
+@@ -2403,6 +2403,13 @@ static int qmp_ufs_probe(struct platform_device *pdev)
+ 					     "failed to get reference generator supply\n");
+ 	}
+ 
++	if (of_property_present(dev->of_node, "vdda-qref-supply")) {
++		qmp->refgen.qref = devm_regulator_get_optional(dev, "vdda-qref");
++		if (IS_ERR(qmp->refgen.qref))
++			return dev_err_probe(dev, PTR_ERR(qmp->refgen.qref),
++					     "failed to get QREF supply\n");
++	}
++
+ 	/* Check for legacy binding with child node. */
+ 	np = of_get_next_available_child(dev->of_node, NULL);
+ 	if (np) {
+diff --git a/drivers/phy/qualcomm/phy-qcom-refgen.h b/drivers/phy/qualcomm/phy-qcom-refgen.h
+index 4133fc9807b37b8a238b758203e5d07aa39fa90e..d34d155ff008a4ce44a9fabffdbdeb64248c4060 100644
+--- a/drivers/phy/qualcomm/phy-qcom-refgen.h
++++ b/drivers/phy/qualcomm/phy-qcom-refgen.h
+@@ -6,32 +6,49 @@
+ #include <linux/regulator/consumer.h>
+ 
+ /*
+- * On PHYs with a separate REFGEN supply the order is REFGEN, core, PLL.
+- * The PHY core serializes the callbacks. Track the enabled prefix so an
+- * interrupted unwind cannot consume another user's reference on retry.
++ * The PHY core serializes the callbacks. Keep the enabled REFGEN, core,
++ * PLL prefix and a separate reference for QREF. On Canoe, QREF is the
++ * first reference supply enabled and the first one released.
+  */
+ struct qcom_phy_refgen {
+ 	struct regulator *supply;
++	struct regulator *qref;
+ 	unsigned int held;
++	bool qref_held;
+ };
+ 
+ static inline int qcom_phy_refgen_disable(struct qcom_phy_refgen *ref,
+ 					  struct regulator_bulk_data *vregs)
+ {
+-	while (ref->held) {
+-		unsigned int i = ref->held - 1;
+-		struct regulator *r = i ? vregs[i - 1].consumer : ref->supply;
+-		bool released;
+-		int ret;
++	unsigned int base = !!ref->supply;
++	bool released;
++	int ret;
+ 
+-		ret = regulator_disable_checked(r, &released);
++	while (ref->held > base) {
++		unsigned int i = ref->held - base - 1;
++
++		ret = regulator_disable_checked(vregs[i].consumer, &released);
+ 		if (released)
+ 			ref->held--;
+ 		if (ret)
+ 			return ret;
+ 	}
+ 
+-	return 0;
++	if (ref->qref_held) {
++		ret = regulator_disable_checked(ref->qref, &released);
++		if (released)
++			ref->qref_held = false;
++		if (ret)
++			return ret;
++	}
++
++	if (!ref->held)
++		return 0;
++
++	ret = regulator_disable_checked(ref->supply, &released);
++	if (released)
++		ref->held--;
++	return ret;
+ }
+ 
+ static inline int qcom_phy_refgen_enable(struct device *dev, struct qcom_phy_refgen *ref,
+@@ -44,23 +61,34 @@ static inline int qcom_phy_refgen_enable(struct device *dev, struct qcom_phy_ref
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = regulator_enable(ref->supply);
+-	if (ret)
+-		return ret;
++	if (ref->qref) {
++		ret = regulator_enable(ref->qref);
++		if (ret)
++			return ret;
++		ref->qref_held = true;
++	}
++
++	if (ref->supply) {
++		ret = regulator_enable(ref->supply);
++		if (ret)
++			goto unwind;
++		ref->held = 1;
++	}
+ 
+-	ref->held = 1;
+ 	for (unsigned int i = 0; i < count; i++) {
+ 		ret = regulator_enable(vregs[i].consumer);
+-		if (ret) {
+-			err = qcom_phy_refgen_disable(ref, vregs);
+-			if (err)
+-				dev_err(dev, "PHY supply rollback failed: %d\n", err);
+-			return ret;
+-		}
++		if (ret)
++			goto unwind;
+ 		ref->held++;
+ 	}
+ 
+ 	return 0;
++
++unwind:
++	err = qcom_phy_refgen_disable(ref, vregs);
++	if (err)
++		dev_err(dev, "PHY supply rollback failed: %d\n", err);
++	return ret;
+ }
+ 
+ #endif

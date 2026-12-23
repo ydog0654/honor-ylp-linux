@@ -20,6 +20,7 @@ calibration data, early userspace, protected speaker payload or boot image.
 | L3I | `vdd-refgen-supply` | `vdda-refgen-supply` | `vdda-phy-supply` |
 | L1D | `vdda12-supply` | `vdda-pll-supply` | `vdda-pll-supply` |
 | L4F | `vdd-supply` | — | — |
+| L3D | — | `vdda-qref-supply` | — |
 
 [The shared L3I regulator](../board/honor-ylp-w00-refgen.dtsi) is declared
 once. USB and UFS can vote for the reference supply even when PCIe0 is off.
@@ -35,6 +36,27 @@ protection checks. The public example does not arm speakers. On capture
 shutdown the kernel keeps DMA mappings while the DSP may still own them.
 After confirmed shutdown it can release the retained resources.
 
+## Native USB, RTC and UFS
+
+[Board sources](../board/) use the prefix `kaanapali-honor-ylp-w00`.
+The default board remains a USB2 peripheral with a single UFS register
+window. The preview kernel enables the optional RTC and UCSI drivers.
+The board graph selects which clients actually bind.
+
+| Variant | Source selection |
+| --- | --- |
+| RTC | Apply `-rtc.dtso` to the desired tree. The PMK8850 alarm has no writable wall-clock offset. |
+| UCSI provider | Apply `-ucsi.dtso`. The connector exposes Type-C state. The legacy watcher still owns the data session. |
+| USB2 device | Apply `-device.dtso` after UCSI to add the data graph and transfer ownership to the kernel. |
+| USB2 dual role | Add `-otg.dtso` after both USB2 overlays. Use the [separate dual-role build](build.md#2-run-the-short-checks). Host operation still requires suitable power and data roles. |
+| Dual PHY | Start with `-ss.dts`. It includes its own connector, M31, orientation GPIO and QMP path. Omit the USB2 connector overlays. |
+| UFS MCQ | Use `-mcq.dts` or include `honor-ylp-w00-mcq.dtsi` with the chosen board before compilation. It adds the second register window and the ITS device ID. |
+
+[The wiring check](../tools/check-dtb.sh) builds these combinations in a
+temporary directory. It also composes the dual-PHY and MCQ sources with
+the RTC overlay. The complete integrated tablet tree includes additional
+display, radio and audio dependencies.
+
 ## NixOS boundaries
 
 [The stage 2 example](../nixos/default.nix) has no implicit dependency on
@@ -48,7 +70,7 @@ Their intended callers provide the matching device nodes and services.
 | [Refresh](../nixos/readiness/ylp-refresh.py) | A separate optional task can offer 165 Hz to the compositor on a ready 120 Hz panel. An absent or busy mode gate does not change the touch result. |
 | [Sensors](../nixos/readiness/sensor-ready.py) | The integrator supplies event, module setup and readiness callbacks. Check the running ADSP, RPMSG channel identity and a matching compute bank bind before proceeding. |
 | [Capture](../nixos/readiness/mic-ready.sh) | Trigger on the capture PCM device, including coldplug. Wait for the corresponding ALSA status file. Missing capture hardware fails the check. Speaker preflight is a separate step. |
-| [USB](../nixos/readiness/usb-ready.sh) | Run after NCM reconciliation. Use telemetry and UDC state to decide whether to publish a one-time handoff marker. A configured host does not require extra cable property queries. |
+| [USB](../nixos/readiness/usb-ready.sh) | Run after NCM reconciliation. With `usb-role-switch` leave the session to Linux. Otherwise check telemetry and UDC state before publishing the one-time handoff marker. A configured host does not require extra cable property queries. |
 
 After a successful service stop and removal of the QSH module, the
 integrator can call `reuse_ready(root, secure)` before reattaching to
@@ -117,3 +139,33 @@ retain the original charge sync table and historical CPU measurements.
 automatically. Its modes are `status` for system state, `log` and `follow`
 for kernel messages, and `fdt` for the binary device tree. Keep raw output
 private. Separate the diagnostic build from timing measurements.
+
+## Optional desktop sources
+
+The [GNOME Shell overlay](../nixos/desktop/brightness.nix) handles missing
+EDID strings on the built-in DSI panel. It applies only to Shell 51.1.
+The [sleep policy](../nixos/desktop/sleep.nix) and [guard](../nixos/desktop/sleep.py)
+are paired sources for the integrated GNOME system. They require a locked
+Wayland seat, the board panel, the PCM40 owner and the kernel result
+interface. The preview lacks the protected speaker stack and leaves this
+policy disabled. The guard refuses entry when these prerequisites are absent.
+
+GNOME and logind request suspend. The prepare step checks the panel, PCM
+ownership and `wakeup_count`. The vendor `systemd-sleep suspend` command
+issues a single `freeze` request. The kernel coordinates PCM40 with remote
+sleep and unwinds earlier clients on a veto. The finish step checks the
+same invocation, kernel cycle and PCM40 counter. No frozen user process
+has to acknowledge the transition.
+
+The [PCM40 sleep client](../kernel/pcm40/sleep.h) and its
+[registration patch](../kernel/pcm40/sleep.patch) belong to a separate
+ALSA module. They show how the integrated board acquires the start gate,
+quiesces playback, joins pending work and handles a cancelled transition.
+The client requires the matching card implementation, which is outside
+this repository. The two files are independent of the Linux patch series
+and cannot arm the speakers. The patch was checked without fuzz against
+the matching source, with no speaker data included.
+
+The [optional USB watcher](../nixos/usb/) supports systems using the old
+peripheral graph. It stands down on a native data graph, even if an older
+service attempts to arm it. The public stage 2 example does not load it.

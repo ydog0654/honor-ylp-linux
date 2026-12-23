@@ -1,0 +1,129 @@
+diff --git a/drivers/soc/qcom/rpmh.c b/drivers/soc/qcom/rpmh.c
+index e549540fd197e1f1c0a8a085a31f4fe2cd4195be..cdce3935feb54deb8a9621a316dd5997780b2873 100644
+--- a/drivers/soc/qcom/rpmh.c
++++ b/drivers/soc/qcom/rpmh.c
+@@ -467,8 +467,8 @@ static int is_req_valid(struct cache_req *req)
+ 
+ #ifdef CONFIG_YLP_SOC_SLEEP
+ /*
+- * Filters for completed Linux requests only. Resolve the IDs at probe,
+- * never send a command. The UFS reference uses the VRM enable offset.
++ * Resolve the YLP DRV2 IDs at probe. The UFS reference uses the VRM
++ * enable offset.
+  */
+ static const char * const ylp_names[] = {
+ 	"cx.lvl", "mx.lvl", "xo.lvl", "C8A_E0",
+@@ -478,6 +478,7 @@ static const char * const ylp_names[] = {
+ struct ylp_vote {
+ 	u32 addr, active, sleep, wake;
+ 	bool known;
++	bool shared_memory;
+ 	u8 scalar;
+ 	u8 ns, nw;
+ };
+@@ -487,6 +488,7 @@ static struct ylp_vote ylp_saved[ARRAY_SIZE(ylp_names)];
+ static unsigned int ylp_flushes;
+ static int ylp_cpu;
+ static bool ylp_reload;
++static bool ylp_floor_loaded;
+ 
+ void ylp_rpmh_start(struct rsc_drv *drv)
+ {
+@@ -499,6 +501,9 @@ void ylp_rpmh_start(struct rsc_drv *drv)
+ 		if (addr && !strcmp(ylp_names[i], "C8A_E0"))
+ 			addr += 4;
+ 		ylp_live[i].addr = addr;
++		ylp_live[i].shared_memory = !strcmp(ylp_names[i], "SN0") ||
++					    !strcmp(ylp_names[i], "SH0") ||
++					    !strcmp(ylp_names[i], "MC0");
+ 	}
+ 	drv->ylp_observe = true;
+ }
+@@ -552,6 +557,40 @@ static void ylp_batch(const struct tcs_request *msg)
+ 	}
+ }
+ 
++/*
++ * Diagnostic for the shared tail of the two SoCCP battery paths. During
++ * s2idle only, replace an existing zero withdrawal with X=1, Y=0. Keep
++ * the VCD commit and wait bits. The caller restores the cache under the
++ * same lock after capturing the actual words passed to the RSC.
++ */
++static int ylp_sleep_floor(struct rpmh_ctrlr *ctrlr, struct tcs_cmd **held)
++{
++	struct batch_cache_req *batch;
++	int i, j, count = 0;
++
++	list_for_each_entry(batch, &ctrlr->batch_cache, list) {
++		for (i = 0; i < batch->count; i++) {
++			struct tcs_request *msg = &batch->rpm_msgs[i].msg;
++
++			if (msg->state != RPMH_SLEEP_STATE)
++				continue;
++			for (j = 0; j < msg->num_cmds; j++) {
++				struct tcs_cmd *cmd = &msg->cmds[j];
++				struct ylp_vote *v = ylp_find_vote(ylp_live, cmd->addr);
++
++				if (!v || !v->shared_memory ||
++				    (cmd->data & ~BCM_TCS_CMD_COMMIT_MASK))
++					continue;
++				held[count++] = cmd;
++				cmd->data |= BCM_TCS_CMD(0, 1, 1, 0);
++				if (count == 3)
++					return count;
++			}
++		}
++	}
++	return count;
++}
++
+ /* PRE_OFF owns both locks. Keep the first success, count extra flushes. */
+ static void ylp_capture(struct rpmh_ctrlr *ctrlr, bool reload)
+ {
+@@ -681,6 +720,10 @@ static int send_single(struct rpmh_ctrlr *ctrlr, enum rpmh_state state,
+  */
+ int rpmh_flush(struct rpmh_ctrlr *ctrlr)
+ {
++#ifdef CONFIG_YLP_SOC_SLEEP
++	struct tcs_cmd *held[3];
++	int count = 0;
++#endif
+ 	struct cache_req *p;
+ 	int ret = 0;
+ 
+@@ -699,6 +742,16 @@ int rpmh_flush(struct rpmh_ctrlr *ctrlr)
+ 		goto exit;
+ 	}
+ 
++#ifdef CONFIG_YLP_SOC_SLEEP
++	if (ctrlr_to_drv(ctrlr)->ylp_observe) {
++		if (READ_ONCE(ylp_phase) == YLP_LOOP)
++			count = ylp_sleep_floor(ctrlr, held);
++		/* Also reload on the first ordinary idle after s2idle. */
++		if (ylp_floor_loaded != !!count)
++			ctrlr->dirty = true;
++	}
++#endif
++
+ 	if (!ctrlr->dirty) {
+ 		pr_debug("Skipping flush, TCS has latest data.\n");
+ #ifdef CONFIG_YLP_SOC_SLEEP
+@@ -735,12 +788,18 @@ int rpmh_flush(struct rpmh_ctrlr *ctrlr)
+ 
+ 	ctrlr->dirty = false;
+ #ifdef CONFIG_YLP_SOC_SLEEP
++	if (ctrlr_to_drv(ctrlr)->ylp_observe)
++		ylp_floor_loaded = !!count;
+ 	ylp_capture(ctrlr, true);
+ #endif
+ 
+ write_next_wakeup:
+ 	rpmh_rsc_write_next_wakeup(ctrlr_to_drv(ctrlr));
+ exit:
++#ifdef CONFIG_YLP_SOC_SLEEP
++	while (count)
++		held[--count]->data &= BCM_TCS_CMD_COMMIT_MASK;
++#endif
+ 	spin_unlock(&ctrlr->cache_lock);
+ 	return ret;
+ }

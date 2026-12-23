@@ -1,0 +1,80 @@
+diff --git a/drivers/clk/qcom/gcc-kaanapali.c b/drivers/clk/qcom/gcc-kaanapali.c
+index 485d6f39ecbf30c689d94b6a9a170211b40bca29..2785b408573056c29c29db6d65f25b31ad051a83 100644
+--- a/drivers/clk/qcom/gcc-kaanapali.c
++++ b/drivers/clk/qcom/gcc-kaanapali.c
+@@ -3182,29 +3182,25 @@ static struct gdsc gcc_ufs_phy_gdsc = {
+ 	.flags = POLL_CFG_GDSCR | RETAIN_FF_ENABLE,
+ };
+ 
+-static struct gdsc gcc_usb30_prim_gdsc = {
+-	.gdscr = 0x39004,
+-	.en_rest_wait_val = 0x2,
+-	.en_few_wait_val = 0x2,
+-	.clk_dis_wait_val = 0xf,
+-	.pd = {
+-		.name = "gcc_usb30_prim_gdsc",
+-	},
+-	.pwrsts = PWRSTS_OFF_ON,
+-	.flags = POLL_CFG_GDSCR | RETAIN_FF_ENABLE,
+-};
++#define KAANAPALI_USB_GDSC(_name, _reg, _wait, _states) { \
++	.gdscr = (_reg), \
++	.en_rest_wait_val = 0x2, \
++	.en_few_wait_val = 0x2, \
++	.clk_dis_wait_val = (_wait), \
++	.pd = { .name = #_name }, \
++	.pwrsts = (_states), \
++	.flags = POLL_CFG_GDSCR | RETAIN_FF_ENABLE, \
++}
+ 
+-static struct gdsc gcc_usb3_phy_gdsc = {
+-	.gdscr = 0x50018,
+-	.en_rest_wait_val = 0x2,
+-	.en_few_wait_val = 0x2,
+-	.clk_dis_wait_val = 0x2,
+-	.pd = {
+-		.name = "gcc_usb3_phy_gdsc",
+-	},
+-	.pwrsts = PWRSTS_OFF_ON,
+-	.flags = POLL_CFG_GDSCR | RETAIN_FF_ENABLE,
+-};
++static struct gdsc gcc_usb30_prim_gdsc =
++	KAANAPALI_USB_GDSC(gcc_usb30_prim_gdsc, 0x39004, 0xf, PWRSTS_OFF_ON);
++static struct gdsc gcc_usb3_phy_gdsc =
++	KAANAPALI_USB_GDSC(gcc_usb3_phy_gdsc, 0x50018, 0x2, PWRSTS_OFF_ON);
++
++static struct gdsc ylp_gcc_usb30_prim_gdsc =
++	KAANAPALI_USB_GDSC(gcc_usb30_prim_gdsc, 0x39004, 0xf, PWRSTS_RET_ON);
++static struct gdsc ylp_gcc_usb3_phy_gdsc =
++	KAANAPALI_USB_GDSC(gcc_usb3_phy_gdsc, 0x50018, 0x2, PWRSTS_RET_ON);
+ 
+ static struct clk_regmap *gcc_kaanapali_clocks[] = {
+ 	[GCC_AGGRE_NOC_PCIE_AXI_CLK] = &gcc_aggre_noc_pcie_axi_clk.clkr,
+@@ -3549,6 +3545,10 @@ static int gcc_kaanapali_probe(struct platform_device *pdev)
+ 		gcc_ufs_phy_gdsc.keep_on_s2idle = true;
+ 		gcc_ufs_mem_phy_gdsc.keep_on_s2idle = true;
+ 
++		/* USB may already be runtime suspended before s2idle. */
++		gcc_kaanapali_gdscs[GCC_USB30_PRIM_GDSC] = &ylp_gcc_usb30_prim_gdsc;
++		gcc_kaanapali_gdscs[GCC_USB3_PHY_GDSC] = &ylp_gcc_usb3_phy_gdsc;
++
+ 		gcc_pcie_0_gdsc.rollback_vote = true;
+ 		gcc_pcie_0_phy_gdsc.rollback_vote = true;
+ 
+@@ -3558,11 +3558,11 @@ static int gcc_kaanapali_probe(struct platform_device *pdev)
+ 
+ 		/* These consumers also fence access after noirq errors. */
+ 		gcc_pcie_0_phy_gdsc.pd.flags |= GENPD_FLAG_CHECK_RESUME;
+-		/* SW_COLLAPSE only. Release the master's OPP after confirmed OFF. */
+-		gcc_usb30_prim_gdsc.pd.flags |= GENPD_FLAG_CHECK_RESUME |
+-					       GENPD_FLAG_S2IDLE_PSTATE |
+-					       GENPD_FLAG_DEFER_RESUME |
+-					       GENPD_FLAG_ROLLBACK_OFF;
++		/* Drop the master's OPP after the USB clocks stop. */
++		ylp_gcc_usb30_prim_gdsc.pd.flags |= GENPD_FLAG_CHECK_RESUME |
++						   GENPD_FLAG_S2IDLE_PSTATE |
++						   GENPD_FLAG_DEFER_RESUME |
++						   GENPD_FLAG_ROLLBACK_OFF;
+ 	}
+ 
+ 	return qcom_cc_probe(pdev, &gcc_kaanapali_desc);

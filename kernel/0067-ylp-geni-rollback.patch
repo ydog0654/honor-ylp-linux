@@ -1,0 +1,32 @@
+diff --git a/drivers/soc/qcom/qcom-geni-se.c b/drivers/soc/qcom/qcom-geni-se.c
+index bcf20b69711bc4417c50bb070e4730129c37b0cd..b2c12e423a2ef0262e37de0a716bfeaf0f6fbf47 100644
+--- a/drivers/soc/qcom/qcom-geni-se.c
++++ b/drivers/soc/qcom/qcom-geni-se.c
+@@ -29,6 +29,7 @@ EXPORT_TRACEPOINT_SYMBOL_GPL(geni_se_regs);
+ #include <linux/pm_opp.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/soc/qcom/geni-se.h>
++#include <linux/ylp_sleep.h>
+ 
+ /**
+  * DOC: Overview
+@@ -1107,6 +1108,8 @@ int geni_se_resources_deactivate(struct geni_se *se)
+ 		return ret;
+ blocked:
+ 	se->rollback_failed = true;
++	/* DPM will not call resume for the device that vetoed suspend. */
++	ylp_resume_error(back);
+ 	dev_err(se->dev, "deactivate %d, rollback %d, access blocked\n", ret, back);
+ 	return ret;
+ }
+@@ -1150,7 +1153,9 @@ int geni_se_resources_activate(struct geni_se *se)
+ 	return 0;
+ 
+ out_icc_disable:
+-	geni_icc_disable(se);
++	/* Report a failed unwind without replacing the first resume error. */
++	if (geni_icc_disable(se))
++		ylp_resume_error(ret);
+ 	return ret;
+ }
+ EXPORT_SYMBOL_GPL(geni_se_resources_activate);

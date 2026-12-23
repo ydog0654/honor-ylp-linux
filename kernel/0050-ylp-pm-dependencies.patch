@@ -1,0 +1,262 @@
+diff --git a/drivers/base/core.c b/drivers/base/core.c
+index cbe05197d4a0bc1ce24fcc05667fc4dd7570833e..12f94f7f5d6a57d38240bac588124bcd8e60fbce 100644
+--- a/drivers/base/core.c
++++ b/drivers/base/core.c
+@@ -1170,7 +1170,13 @@ int device_links_check_suppliers(struct device *dev)
+ 		}
+ 		WRITE_ONCE(link->status, DL_STATE_CONSUMER_PROBE);
+ 	}
+-	dev->links.status = DL_DEV_PROBING;
++	/*
++	 * A hard deferral returns from really_probe() without probing. A
++	 * supplier added later must not see a consumer probe in progress.
++	 * Best-effort probing (-EAGAIN) still runs the driver.
++	 */
++	if (ret != -EPROBE_DEFER)
++		dev->links.status = DL_DEV_PROBING;
+ 
+ 	device_links_write_unlock();
+ 
+diff --git a/drivers/pmdomain/core.c b/drivers/pmdomain/core.c
+index ac1076333895cea4b777317a7f63b63d3975552d..b00ffd6164c21a7bc2ee45d3ae1eab498b1a0155 100644
+--- a/drivers/pmdomain/core.c
++++ b/drivers/pmdomain/core.c
+@@ -577,6 +577,12 @@ static int genpd_set_performance_state(struct device *dev, unsigned int state)
+ 	return ret;
+ }
+ 
++static bool genpd_keep_rpm_pstate(struct generic_pm_domain *genpd)
++{
++	return (genpd->flags & GENPD_FLAG_KEEP_RPM_PSTATE) &&
++	       genpd_status_on_unlocked(genpd);
++}
++
+ static int genpd_drop_performance_state(struct device *dev)
+ {
+ 	unsigned int prev_state = dev_gpd_data(dev)->performance_state;
+@@ -911,6 +917,7 @@ static int _genpd_power_on(struct generic_pm_domain *genpd, bool timed)
+ 	if (!genpd->power_on)
+ 		goto out;
+ 
++	ylp_noirq_gate(genpd);
+ 	timed = timed && genpd->gd && !genpd->states[state_idx].fwnode;
+ 	if (!timed) {
+ 		ret = genpd->power_on(genpd);
+@@ -1426,7 +1433,10 @@ static int genpd_runtime_suspend(struct device *dev)
+ 
+ 	genpd_lock(genpd);
+ 	genpd_power_off(genpd, true, 0);
+-	gpd_data->rpm_pstate = genpd_drop_performance_state(dev);
++	if (genpd_keep_rpm_pstate(genpd))
++		gpd_data->rpm_pstate = 0;
++	else
++		gpd_data->rpm_pstate = genpd_drop_performance_state(dev);
+ 	genpd_unlock(genpd);
+ 
+ 	return 0;
+@@ -1446,6 +1456,7 @@ static int genpd_runtime_resume(struct device *dev)
+ 	struct generic_pm_domain_data *gpd_data = dev_gpd_data(dev);
+ 	struct gpd_timing_data *td = gpd_data->td;
+ 	bool timed = td && pm_runtime_enabled(dev);
++	unsigned int prev_state;
+ 	ktime_t time_start = 0;
+ 	s64 elapsed_ns;
+ 	int ret;
+@@ -1464,13 +1475,13 @@ static int genpd_runtime_resume(struct device *dev)
+ 		goto out;
+ 
+ 	genpd_lock(genpd);
++	prev_state = gpd_data->performance_state;
+ 	ret = genpd_restore_performance_state(dev, gpd_data->rpm_pstate);
+ 	if (!ret)
+ 		ret = genpd_power_on(genpd, dev, 0);
+-	genpd_unlock(genpd);
+-
+ 	if (ret)
+-		return ret;
++		goto err_vote;
++	genpd_unlock(genpd);
+ 
+  out:
+ 	/* Measure resume latency. */
+@@ -1502,12 +1513,28 @@ static int genpd_runtime_resume(struct device *dev)
+ err_stop:
+ 	genpd_stop_dev(genpd, dev);
+ err_poweroff:
+-	if (!pm_runtime_is_irq_safe(dev) || genpd_is_irq_safe(genpd)) {
+-		genpd_lock(genpd);
+-		genpd_power_off(genpd, true, 0);
+-		gpd_data->rpm_pstate = genpd_drop_performance_state(dev);
+-		genpd_unlock(genpd);
++	if (pm_runtime_is_irq_safe(dev) && !genpd_is_irq_safe(genpd))
++		return ret;
++
++	genpd_lock(genpd);
++	genpd_power_off(genpd, true, 0);
++	/* The driver may have changed its request before failing. */
++	gpd_data->rpm_pstate = gpd_data->performance_state;
++	if (!genpd_keep_rpm_pstate(genpd))
++		prev_state = 0;
++err_vote:
++	if (gpd_data->performance_state != prev_state) {
++		int err;
++
++		/* Undo this vote, keeping rpm_pstate for the next resume. */
++		err = genpd_set_performance_state(dev, prev_state);
++		if (err) {
++			dev_err(dev, "failed to restore suspended performance state: %d\n",
++				err);
++			ylp_resume_error(err);
++		}
+ 	}
++	genpd_unlock(genpd);
+ 
+ 	return ret;
+ }
+@@ -1698,7 +1725,10 @@ static int genpd_prepare(struct device *dev)
+ 	if (ret < 0) {
+ 		genpd_lock(genpd);
+ 
++		/* A failed prepare gets no complete to retry deferred power-off. */
+ 		genpd->prepared_count--;
++		if (!genpd->prepared_count)
++			genpd_queue_power_off_work(genpd);
+ 
+ 		genpd_unlock(genpd);
+ 	}
+@@ -1707,6 +1737,16 @@ static int genpd_prepare(struct device *dev)
+ 	return ret >= 0 ? 0 : ret;
+ }
+ 
++/* Runtime-suspended devices already have their own saved request. */
++static bool genpd_s2idle_pstate(struct generic_pm_domain *genpd, struct device *dev)
++{
++	return (genpd->flags & GENPD_FLAG_S2IDLE_PSTATE) &&
++	       (genpd->flags & GENPD_FLAG_CHECK_RESUME) &&
++	       pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
++	       genpd->device_count == 1 && !genpd_status_on_unlocked(genpd) &&
++	       !pm_runtime_status_suspended(dev);
++}
++
+ /**
+  * genpd_finish_suspend - Completion of suspend or hibernation of device in an
+  *   I/O pm domain.
+@@ -1749,10 +1789,26 @@ static int genpd_finish_suspend(struct device *dev,
+ 	genpd->suspended_count++;
+ 	genpd_sync_power_off(genpd, true, 0);
+ 	if (genpd->restore_error) {
+-		/* A failed noirq callback has no matching resume_noirq. */
+-		genpd->suspended_count--;
+ 		ret = genpd->restore_error;
++	} else if (genpd_s2idle_pstate(genpd, dev)) {
++		struct generic_pm_domain_data *gpd_data = dev_gpd_data(dev);
++
++		/* Keep the request for a runtime retry if noirq resume fails. */
++		gpd_data->rpm_pstate = gpd_data->performance_state;
++		ret = genpd_set_performance_state(dev, 0);
++		if (ret) {
++			/* genpd retained the request. Undo the completed power-off. */
++			int err = genpd_power_on(genpd, dev, 0);
++
++			if (err) {
++				dev_err(dev, "failed to restore power after vote error: %d\n", err);
++				ylp_resume_error(err);
++			}
++		}
+ 	}
++	/* A failed noirq callback has no matching resume_noirq. */
++	if (ret)
++		genpd->suspended_count--;
+ 	genpd_unlock(genpd);
+ 
+ 	return ret;
+@@ -1792,6 +1848,31 @@ static bool genpd_check_resume(struct generic_pm_domain *genpd)
+ 	return false;
+ }
+ 
++static int genpd_checked_power_on(struct generic_pm_domain *genpd, struct device *dev)
++{
++	int ret;
++
++	if (!genpd_s2idle_pstate(genpd, dev))
++		return genpd_power_on(genpd, dev, 0);
++
++	ylp_noirq_mark(YLP_USB_PRE, dev, 0);
++	ret = genpd_restore_performance_state(dev, dev_gpd_data(dev)->rpm_pstate);
++	ylp_noirq_mark(YLP_USB_POST, dev, ret);
++	if (ret)
++		return ret;
++
++	ret = genpd_power_on(genpd, dev, 0);
++	if (ret) {
++		int err = genpd_set_performance_state(dev, 0);
++
++		if (err) {
++			dev_err(dev, "failed to undo s2idle performance request: %d\n", err);
++			ylp_resume_error(err);
++		}
++	}
++	return ret;
++}
++
+ /**
+  * genpd_finish_resume - Completion of resume of device in an I/O PM domain.
+  * @dev: Device to resume.
+@@ -1816,9 +1897,19 @@ static int genpd_finish_resume(struct device *dev,
+ 		return resume_noirq(dev);
+ 
+ 	genpd_lock(genpd);
++	/* Don't power an idle leaf ahead of its runtime performance vote. */
++	if ((genpd->flags & GENPD_FLAG_DEFER_RESUME) &&
++	    pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
++	    genpd->device_count == 1 && !genpd->restore_error &&
++	    !genpd_status_on_unlocked(genpd) && pm_runtime_status_suspended(dev)) {
++		genpd->suspended_count--;
++		genpd_unlock(genpd);
++		return 0;
++	}
++
+ 	/* Reuse the checked parent reference unwind for opted-in I/O domains. */
+ 	if (genpd_check_resume(genpd)) {
+-		ret = genpd_power_on(genpd, dev, 0);
++		ret = genpd_checked_power_on(genpd, dev);
+ 		if (ret)
+ 			pr_err("YLP block name=%s dev=%s path=noirq rc=%d\n",
+ 			       genpd->name, dev_name(dev), ret);
+diff --git a/include/linux/pm_domain.h b/include/linux/pm_domain.h
+index 9c777b503af616ae688a5edeb395b9f56c0acc74..948d687b4d63354bd57d0010eec0de70dfce41de 100644
+--- a/include/linux/pm_domain.h
++++ b/include/linux/pm_domain.h
+@@ -129,6 +129,22 @@ struct dev_pm_domain_list {
+  *                            Consumers must handle a failed domain even in
+  *                            later resume phases and interrupt handlers.
+  *
++ * GENPD_FLAG_DEFER_RESUME:   A single runtime-suspended consumer needs no
++ *                            noirq restore on s2idle exit. Leave its leaf
++ *                            off until runtime PM restores its performance
++ *                            request and powers the domain back up.
++ *
++ * GENPD_FLAG_KEEP_RPM_PSTATE: Preserve a single consumer's performance
++ *                             request if its domain stays on during runtime
++ *                             suspend. The driver must release the request
++ *                             when it stops the link for system sleep.
++ *
++ * GENPD_FLAG_S2IDLE_PSTATE: Drop the active consumer's performance request
++ *                          while its leaf is off in s2idle. Only for a
++ *                          checked single-user leaf with no stop/start or
++ *                          device noirq callbacks. The driver must fence
++ *                          access after failed resume and allow runtime retry.
++ *
+  * GENPD_FLAG_POWER_UNKNOWN:	Use this flag to inform	genpd that its initial
+  *				status for the PM domain is set to powered off,
+  *				which may not correctly reflect the state of the
+@@ -151,6 +167,9 @@ struct dev_pm_domain_list {
+ #define GENPD_FLAG_POWER_UNKNOWN (1U << 11)
+ #define GENPD_FLAG_CHECK_RESUME  (1U << 12)
+ #define GENPD_FLAG_ROLLBACK_OFF  (1U << 13)
++#define GENPD_FLAG_DEFER_RESUME  (1U << 14)
++#define GENPD_FLAG_KEEP_RPM_PSTATE BIT(15)
++#define GENPD_FLAG_S2IDLE_PSTATE BIT(16)
+ 
+ enum gpd_status {
+ 	GENPD_STATE_ON = 0,	/* PM domain is on */

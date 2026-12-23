@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/interrupt-controller/irq.h>
+
+/* PMK8850 on SPMI0. Enable alarms without a writable wall-clock offset. */
+&{/soc@0/arbiter@c400000/spmi@c426000/pmic@0} {
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	rtc@6100 {
+		compatible = "qcom,pmk8350-rtc";
+		reg = <0x6100>, <0x6200>;
+		reg-names = "rtc", "alarm";
+		interrupts = <0 0x62 1 IRQ_TYPE_EDGE_RISING>;
+	};
+};

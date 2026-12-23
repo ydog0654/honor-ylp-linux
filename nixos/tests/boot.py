@@ -69,6 +69,15 @@ def usb(root, state, present, kind, expected):
 with tempfile.TemporaryDirectory() as tmp:
     base = Path(tmp)
     audio(base / 'audio')
+    native = base / 'native'
+    flag = native/'sys/bus/platform/devices/a600000.usb/of_node/usb-role-switch'
+    flag.parent.mkdir(parents=True)
+    flag.touch()
+    (native/marker.parent).mkdir(parents=True)
+    run(native, 'usb-ready.sh')
+    assert (native/'run/ylp/pc-seen').is_dir() and not (native/marker).exists()
+    run(native, 'usb-ready.sh')
+    assert not (native/marker).exists()
     for i, case in enumerate((
         ('configured', '', '', True), ('not attached', '0', 'Unknown', True),
         ('not attached', '1', 'DCP', True), ('not attached', '1', 'C', True),
@@ -77,4 +86,4 @@ with tempfile.TemporaryDirectory() as tmp:
         ('not attached', '', 'C', False),
     )):
         usb(base / str(i), *case)
-print('PASS capture coldplug, disappearance, late registration and nine USB cases')
+print('PASS capture coldplug, disappearance, late registration and ten USB cases')

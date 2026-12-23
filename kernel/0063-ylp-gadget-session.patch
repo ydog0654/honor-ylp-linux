@@ -1,0 +1,80 @@
+diff --git a/drivers/usb/gadget/udc/core.c b/drivers/usb/gadget/udc/core.c
+index 03b14272dab0e765c5ece71ae6e31ad7bd36e7a8..cc920b7fb5258dde78fa8d24758145437637e229 100644
+--- a/drivers/usb/gadget/udc/core.c
++++ b/drivers/usb/gadget/udc/core.c
+@@ -1199,6 +1199,38 @@ void usb_udc_vbus_handler(struct usb_gadget *gadget, bool status)
+ }
+ EXPORT_SYMBOL_GPL(usb_udc_vbus_handler);
+ 
++/**
++ * usb_udc_vbus_handler_sync - Apply a session change before dropping power
++ * @gadget: registered gadget owned by the caller
++ * @status: whether a data session is available
++ *
++ * Use from a sleepable, serialized VBUS producer instead of mixing with
++ * usb_udc_vbus_handler(). The UDC remembers the session across driver
++ * binds. Leave the previous session in force if the pullup failed.
++ *
++ * Return: zero on success or a negative errno.
++ */
++int usb_udc_vbus_handler_sync(struct usb_gadget *gadget, bool status)
++{
++	struct usb_udc *udc = gadget->udc;
++	bool previous;
++	int ret;
++
++	if (!udc)
++		return -ENODEV;
++
++	mutex_lock(&udc->connect_lock);
++	previous = udc->vbus;
++	udc->vbus = status;
++	ret = usb_udc_connect_control_locked(udc);
++	if (ret)
++		udc->vbus = previous;
++	mutex_unlock(&udc->connect_lock);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(usb_udc_vbus_handler_sync);
++
+ /**
+  * usb_gadget_udc_reset - notifies the udc core that bus reset occurs
+  * @gadget: The gadget which bus reset occurs
+@@ -1465,7 +1497,7 @@ int usb_add_gadget(struct usb_gadget *gadget)
+ 		goto err_unlist_udc;
+ 
+ 	usb_gadget_set_state(gadget, USB_STATE_NOTATTACHED);
+-	udc->vbus = true;
++	udc->vbus = !gadget->initially_disconnected;
+ 
+ 	ret = ida_alloc(&gadget_id_numbers, GFP_KERNEL);
+ 	if (ret < 0)
+diff --git a/include/linux/usb/gadget.h b/include/linux/usb/gadget.h
+index 8285b19a25e02cce4d21aef9b46fb5aeb2b0999a..03384d61f0e610b268e1326355e66f53544e58f2 100644
+--- a/include/linux/usb/gadget.h
++++ b/include/linux/usb/gadget.h
+@@ -414,6 +414,7 @@ struct usb_gadget_ops {
+  * @deactivated: True if gadget is deactivated - in deactivated state it cannot
+  *	be connected.
+  * @connected: True if gadget is connected.
++ * @initially_disconnected: Register without a VBUS session until the role provider connects.
+  * @lpm_capable: If the gadget max_speed is FULL or HIGH, this flag
+  *	indicates that it supports LPM as per the LPM ECN & errata.
+  * @wakeup_capable: True if gadget is capable of sending remote wakeup.
+@@ -480,6 +481,7 @@ struct usb_gadget {
+ 	unsigned			is_selfpowered:1;
+ 	unsigned			deactivated:1;
+ 	unsigned			connected:1;
++	unsigned			initially_disconnected:1;
+ 	unsigned			lpm_capable:1;
+ 	unsigned			wakeup_capable:1;
+ 	unsigned			wakeup_armed:1;
+@@ -980,6 +982,7 @@ extern int usb_gadget_ep_match_desc(struct usb_gadget *gadget,
+ 
+ /* utility to update vbus status for udc core, it may be scheduled */
+ extern void usb_udc_vbus_handler(struct usb_gadget *gadget, bool status);
++int usb_udc_vbus_handler_sync(struct usb_gadget *gadget, bool status);
+ 
+ /*-------------------------------------------------------------------------*/
+ 

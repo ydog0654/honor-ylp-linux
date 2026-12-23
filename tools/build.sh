@@ -19,12 +19,26 @@ case "${YLP_TRACE:-0}" in
   1) trace=y; "$src/scripts/config" --file "$out/.config" -e YLP_SLEEP_TRACE ;;
   *) echo "YLP_TRACE must be 0 or 1" >&2; exit 2 ;;
 esac
+usb=(USB_DWC3_GADGET PHY_QCOM_QMP_COMBO)
+extra=()
+case "${YLP_USB:-peripheral}" in
+  peripheral) ;;
+  otg)
+    "$src/scripts/config" --file "$out/.config" -d USB_DWC3_GADGET -e USB_DWC3_DUAL_ROLE \
+        -e USB_XHCI_HCD -e USB_XHCI_PLATFORM -d USB_XHCI_PCI -e USB_HID -e HID_GENERIC
+    usb=(USB_DWC3_DUAL_ROLE USB_XHCI_HCD USB_XHCI_PLATFORM USB_HID HID_GENERIC)
+    extra=(drivers/usb/dwc3/drd.o drivers/usb/dwc3/host.o drivers/usb/host/xhci-plat.o)
+    ;;
+  *) echo "Expected YLP_USB=peripheral or otg" >&2; exit 2 ;;
+esac
 make "${args[@]}" olddefconfig
 test "$("$src/scripts/config" --file "$out/.config" -s YLP_SLEEP_TRACE)" = "$trace"
 for required in ENERGY_MODEL NO_HZ_IDLE CPU_IDLE_GOV_TEO QCOM_ICC_BWMON \
     PCIEASPM_POWER_SUPERSAVE DRM_MSM_YLP_DAILYUSE ZONE_DMA32 QCOM_SPMI_ADC5_GEN3 \
     QCOM_SPMI_TEMP_ALARM YLP_UFS_S2IDLE_H8 QCOM_RPMHPD PHY_QCOM_M31_EUSB \
-    PHY_QCOM_QMP_UFS VIDEO_QCOM_IRIS SND_SOC_QDSP6_APM; do
+    PHY_QCOM_QMP_UFS VIDEO_QCOM_IRIS SND_SOC_QDSP6_APM \
+    YLP_SOC_SLEEP RTC_DRV_PM8XXX USB_ROLE_SWITCH \
+    TYPEC_UCSI UCSI_PMIC_GLINK "${usb[@]}"; do
     grep -qx "CONFIG_$required=y" "$out/.config" || {
         echo "Expected CONFIG_$required=y" >&2
         exit 1
@@ -34,6 +48,32 @@ grep -qx 'CONFIG_EXTRA_FIRMWARE=""' "$out/.config"
 if grep -Eq '^CONFIG_(DEBUG_FS|DYNAMIC_DEBUG|YLP_STAGE_DISPLAY|DRM_MSM_GPU_STATE)=y' "$out/.config"; then exit 1; fi
 dtb=qcom/kaanapali-honor-ylp-w00.dtb
 objects=(
+    drivers/base/core.o
+    drivers/clk/clk.o
+    drivers/clk/qcom/clk-branch.o
+    drivers/clk/qcom/clk-rcg2.o
+    drivers/clk/qcom/gdsc.o
+    drivers/gpu/drm/msm/dsi/dsi_host.o
+    drivers/gpu/drm/msm/dsi/phy/dsi_phy.o
+    drivers/gpu/drm/msm/msm_kms.o
+    drivers/i2c/busses/i2c-qcom-geni.o
+    drivers/interconnect/qcom/kaanapali.o
+    drivers/irqchip/qcom-pdc.o
+    drivers/phy/qualcomm/phy-qcom-qmp-combo.o
+    drivers/pinctrl/qcom/pinctrl-msm.o
+    drivers/pmdomain/core.o
+    drivers/soc/qcom/llcc-qcom.o
+    drivers/soc/qcom/qcom-geni-se.o
+    drivers/soc/qcom/rpmh.o
+    drivers/soc/qcom/smp2p-sleepstate.o
+    drivers/ufs/core/ufs-mcq.o
+    drivers/usb/dwc3/core.o
+    drivers/usb/dwc3/dwc3-qcom.o
+    drivers/usb/gadget/udc/core.o
+    drivers/usb/typec/ucsi/ucsi.o
+    drivers/usb/typec/ucsi/ucsi_glink.o
+    net/qrtr/mhi.o
+    drivers/rtc/rtc-pm8xxx.o
     drivers/cpufreq/scmi-cpufreq.o
     drivers/cpuidle/ylp-sleep.o
     drivers/cpuidle/cpuidle-psci.o
@@ -78,7 +118,7 @@ objects=(
     drivers/input/keyboard/ylp-pogo-relay/serial.o
     drivers/input/keyboard/ylp-pogo-relay/relay.o
 )
-make "${args[@]}" "$dtb" "${objects[@]}"
+make "${args[@]}" "$dtb" "${objects[@]}" "${extra[@]}"
 "$root/tools/check-dtb.sh" "$src" "$out/arch/arm64/boot/dts/$dtb"
 if [[ $3 == full ]]; then
     make "${args[@]}" Image modules

@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/dts-v1/;
+/plugin/;
+
+/* Publish the connector first. Only a separate data graph assigns a role. */
+&{/pmic-glink} {
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	connector@0 {
+		compatible = "usb-c-connector";
+		reg = <0>;
+		data-role = "device";
+		power-role = "sink";
+	};
+};

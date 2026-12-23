@@ -1,0 +1,181 @@
+diff --git a/drivers/irqchip/qcom-pdc.c b/drivers/irqchip/qcom-pdc.c
+index 05460998937626664be3968f506d0e185e2e6c14..d2aa16b38560686ddefc25ff8b1c18b25a197f3d 100644
+--- a/drivers/irqchip/qcom-pdc.c
++++ b/drivers/irqchip/qcom-pdc.c
+@@ -108,13 +108,15 @@ struct pdc_irq_cfg {
+  *
+  * @base:           PDC base register for DRV2 / HLOS
+  * @prev_base:      PDC DRV1 base, applicable only for x1e RTL bug.
++ * @spi_cfg:        Optional edge/level bitmap indexed by parent SPI
++ * @spi_cfg_words:  Number of 32-bit registers in the bitmap
+  * @version:        PDC version
+  * @num_spis:       Total number of direct SPI interrupts
+  * @region:         PDC interrupt continuous range
+  * @region_cnt:     Total PDC ranges
+  * @mode:           PDC_PASS_THROUGH_MODE or PDC_SECONDARY_MODE
+  * @x1e_quirk:      x1e H/W Bug handling
+- * @lock:           lock for IRQ_ENABLE_BANK protection
++ * @lock:           lock for shared enable and SPI configuration registers
+  * @regs:           PDC regs (IRQ_ENABLE_BANK and IRQ_CFG)
+  * @cfg_fields:     Fields of IRQ_CFG reg
+  * @enable_intr:    pointer to enable function based on PDC version
+@@ -124,6 +126,8 @@ struct pdc_irq_cfg {
+ struct pdc_desc {
+ 	void __iomem			*base;
+ 	void __iomem			*prev_base;
++	void __iomem			*spi_cfg;
++	resource_size_t			spi_cfg_words;
+ 	u32				version;
+ 	u32				num_spis;
+ 
+@@ -361,6 +365,22 @@ enum pdc_irq_config_bits {
+ 	PDC_EDGE_DUAL		= 0b111,
+ };
+ 
++/* Unlike GICD_ICFGR, a set bit here selects level triggering. */
++static bool pdc_set_spi_type(irq_hw_number_t spi, unsigned int type)
++{
++	void __iomem *reg = pdc->spi_cfg + (spi / 32) * sizeof(u32);
++	u32 mask = BIT(spi % 32);
++	u32 old, val;
++
++	guard(raw_spinlock_irqsave)(&pdc->lock);
++	old = readl(reg);
++	val = type & IRQ_TYPE_LEVEL_MASK ? old | mask : old & ~mask;
++	if (old != val)
++		writel(val, reg);
++
++	return old & mask;
++}
++
+ /**
+  * qcom_pdc_gic_set_type: Configure PDC for the interrupt
+  *
+@@ -376,6 +396,8 @@ static int qcom_pdc_gic_set_type(struct irq_data *d, unsigned int type)
+ {
+ 	enum pdc_irq_config_bits old_pdc_type;
+ 	enum pdc_irq_config_bits pdc_type;
++	irq_hw_number_t spi = 0;
++	bool was_level = false;
+ 	int ret;
+ 
+ 	switch (type) {
+@@ -402,6 +424,13 @@ static int qcom_pdc_gic_set_type(struct irq_data *d, unsigned int type)
+ 		return -EINVAL;
+ 	}
+ 
++	if (pdc->spi_cfg) {
++		/* The bitmap starts at SPI 0, which is GIC INTID 32. */
++		spi = irqd_to_hwirq(d->parent_data) - 32;
++		if (spi / 32 >= pdc->spi_cfg_words)
++			return -EINVAL;
++	}
++
+ 	/* Leave the PDC untouched if the parent rejects the new type. */
+ 	ret = irq_chip_set_type_parent(d, type);
+ 	if (ret)
+@@ -411,6 +440,9 @@ static int qcom_pdc_gic_set_type(struct irq_data *d, unsigned int type)
+ 	pdc_type |= (old_pdc_type & ~pdc->cfg_fields->irq_type);
+ 	pdc_reg_write(pdc->regs->irq_cfg_reg, d->hwirq, pdc_type);
+ 
++	if (pdc->spi_cfg)
++		was_level = pdc_set_spi_type(spi, type);
++
+ 	/*
+ 	 * When we change types the PDC can give a phantom interrupt.
+ 	 * Clear it.  Specifically the phantom shows up when reconfiguring
+@@ -423,6 +455,14 @@ static int qcom_pdc_gic_set_type(struct irq_data *d, unsigned int type)
+ 	if (old_pdc_type != pdc_type)
+ 		irq_chip_set_parent_state(d, IRQCHIP_STATE_PENDING, false);
+ 
++	/* YLP test only. Report the first sampled bit after dropping the PDC lock. */
++	if (spi == 746 && d->hwirq == 1)
++		pr_info_once("YLP PDC first spi=746 old=%d want=%d\n",
++			     was_level, type == IRQ_TYPE_LEVEL_HIGH);
++	else if (spi == 254 && d->hwirq == 145)
++		pr_info_once("YLP PDC first spi=254 old=%d want=%d\n",
++			     was_level, type == IRQ_TYPE_LEVEL_HIGH);
++
+ 	return 0;
+ }
+ 
+@@ -653,6 +693,30 @@ static int pdc_setup_pin_mapping(struct device *dev)
+ 	return 0;
+ }
+ 
++static int pdc_map_spi_cfg(struct platform_device *pdev)
++{
++	struct device_node *np = pdev->dev.of_node;
++	struct resource *res;
++
++	if (!of_machine_is_compatible("honor,ylp-w00") ||
++	    !of_device_is_compatible(np, "qcom,kaanapali-pdc") ||
++	    of_property_present(np, "qcom,scm-spi-cfg"))
++		return 0;
++
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 1);
++	if (!res)
++		return 0;
++
++	if (resource_size(res) < sizeof(u32) ||
++	    !IS_ALIGNED(res->start, sizeof(u32)) ||
++	    !IS_ALIGNED(resource_size(res), sizeof(u32)))
++		return -EINVAL;
++
++	pdc->spi_cfg_words = resource_size(res) / sizeof(u32);
++	pdc->spi_cfg = devm_ioremap_resource(&pdev->dev, res);
++	return PTR_ERR_OR_ZERO(pdc->spi_cfg);
++}
++
+ static int qcom_pdc_probe(struct platform_device *pdev, struct device_node *parent)
+ {
+ 	struct irq_domain *parent_domain, *pdc_domain;
+@@ -681,6 +745,10 @@ static int qcom_pdc_probe(struct platform_device *pdev, struct device_node *pare
+ 		return -ENXIO;
+ 	}
+ 
++	ret = pdc_map_spi_cfg(pdev);
++	if (ret)
++		return ret;
++
+ 	pdc->version = pdc_reg_read(PDC_VERSION_REG, 0);
+ 
+ 	if (pdc->version >= PDC_VERSION_3_2) {
+diff --git a/drivers/pinctrl/qcom/pinctrl-msm.c b/drivers/pinctrl/qcom/pinctrl-msm.c
+index ca11fb970032440a3a3f95f9d1956795315c48f0..7ecf8e2ea2e854d0747ca56c7f3ef280a8d2e433 100644
+--- a/drivers/pinctrl/qcom/pinctrl-msm.c
++++ b/drivers/pinctrl/qcom/pinctrl-msm.c
+@@ -1205,6 +1205,7 @@ static int msm_gpio_irq_set_type(struct irq_data *d, unsigned int type)
+ 	u32 intr_target_mask = GENMASK(2, 0);
+ 	unsigned long flags;
+ 	u32 val, oldval;
++	int parent_ret = 0;
+ 
+ 	if (msm_gpio_needs_dual_edge_parent_workaround(d, type)) {
+ 		set_bit(d->hwirq, pctrl->dual_edge_irqs);
+@@ -1214,9 +1215,12 @@ static int msm_gpio_irq_set_type(struct irq_data *d, unsigned int type)
+ 	}
+ 
+ 	if (d->parent_data)
+-		irq_chip_set_type_parent(d, type);
++		parent_ret = irq_chip_set_type_parent(d, type);
+ 
+ 	if (test_bit(d->hwirq, pctrl->skip_wake_irqs)) {
++		if (parent_ret < 0)
++			return parent_ret;
++
+ 		clear_bit(d->hwirq, pctrl->dual_edge_irqs);
+ 		if (type & IRQ_TYPE_LEVEL_MASK)
+ 			irq_set_handler_locked(d, handle_fasteoi_irq);
+@@ -1482,6 +1486,11 @@ static int msm_gpio_irq_get_irqchip_state(struct irq_data *d,
+ 	struct msm_pinctrl *pctrl = gpiochip_get_data(gc);
+ 	const struct msm_pingroup *g = &pctrl->soc->groups[d->hwirq];
+ 
++	/* synchronize_irq() needs the active state of the PDC's parent SPI. */
++	if (which == IRQCHIP_STATE_ACTIVE && d->parent_data &&
++	    test_bit(d->hwirq, pctrl->skip_wake_irqs))
++		return irq_chip_get_parent_state(d, which, val);
++
+ 	if (which != IRQCHIP_STATE_PENDING)
+ 		return -EINVAL;
+ 

@@ -2,6 +2,37 @@
 
 [Overview](../README.md) · [Build scope](build.md) · [Integration](integration.md) · [Patch guide](sources.md)
 
+## Battery-only resume
+
+On 2026-12-24 a YLP-W00 VB running the **integrated** Linux 7.4 port
+`35646d12b` and NixOS returned from one unplugged RTC test. This run used
+the full tablet device tree, firmware, speaker support and GNOME desktop.
+The public preview has offline verification only.
+
+| Stage | Evidence from the same boot |
+| --- | --- |
+| Before suspend | A 90-second alarm was armed before unplug. No Type-C partner remained. The USB controller spent at least 4.304 s runtime suspended and both PCM streams were closed. The owner then suspended once from GNOME. |
+| Entry | The standard systemd 262.2 service requested `freeze`. Linux recorded one s2idle entry and exit, one idle loop and one successful DRV2 flush on CPU5. |
+| Requests | The AP recorded SLEEP words `0x20004000` for MC0 and SH0 and `0x60004000` for SN0. Each had X=1, Y=0. The last word also carried the commit bit. These are AP commands. Remote votes and final firmware aggregation were unavailable. |
+| Return | CPU5 returned successfully from PSCI `0x0200c354` (SS3). CPU0 returned first from state `0x4`, about 310 µs earlier. APSS recorded one closed interval of 64.599822 s. Linux counted about 64.605 s asleep. The alarm interval included the time spent unplugging and using the menu. |
+| Wake | The screen lit before reconnection. The RTC alarm IRQ and RTC wakeup count each advanced by one. The power key counters were unchanged. The PCIe root port wakeup count also advanced by one, and Linux did not identify a unique wake IRQ. |
+| Recovery | System and device resume returned success. PCM40 advanced once. The first 4 KiB UFS read completed via MCQ with one completion interrupt and no fault. PCIe reported an L2 timeout at `0x12` and recovered at Gen3 ×2. Wi-Fi was up. Both display interfaces logged underruns before entry and after return. |
+
+The preceding build already retained the USB domains, applied the QUP
+active/wake floor and skipped both SoCCP `0x0f` notifications. Its screen
+stayed black after the alarm deadline. No same-cycle log survived to show
+whether a CPU returned. The only kernel change for the successful trial
+was [the AP sleep bandwidth floor](sources.md#native-power-management).
+This comparison cannot establish which resource was necessary. The CX,
+DDR and AOSD records were inactive. Neither their physical state nor
+overnight energy use can be inferred from the APSS interval.
+
+Earlier integrated builds also returned from two USB-connected cycles.
+The power key and RTC runs recorded 82.190066 s and 74.999254 s of APSS
+residency respectively. Those builds used an earlier userspace writer.
+The dual-PHY peripheral connected at 480 Mbps in either orientation.
+Host mode and SuperSpeed operation still need separate hardware evidence.
+
 ## Dual DSI display
 
 On 2026-12-23 the owner accepted a 3200 × 2136 display run on the integrated
@@ -38,8 +69,8 @@ process. The counters stayed unchanged during the next observation on the
 Resources tab. The owner also reported artifacts during screen blanking.
 Those observations do not identify a trigger or a count of corrupted frames.
 
-[Display patches 0038–0049](sources.md#display-changes) have offline
-coverage only. On the integration tree, host and AArch64 user-mode tests
+[Display patches 0038–0049](sources.md#display-changes) have targeted offline
+coverage. Their specific timing cases remain unverified on hardware. On the integration tree, host and AArch64 user-mode tests
 exercised extracted driver functions with simulated registers and interrupts.
 Delaying a cursor timer across a state swap produced three mismatches across
 three constructed cases before the handoff fix and none afterwards.
@@ -78,7 +109,7 @@ These are counts of test steps. They do not measure a driver pass rate.
 | --- | --- | --- |
 | Boot and services | The tablet booted the selected NixOS generation. The running kernel and DT wiring matched the intended build. All 18 tracked service units and 37 expected modules were present. | Directed reboot only. A power-off cold start was outside this run. |
 | CPU and temperature | Eight CPUs online, both frequency domains changed rates. The PMIC ADC and first readings from 57 thermal zones were visible. | No sustained thermal or calibration test. |
-| UFS | Four direct reads of the same immutable file on the live root filesystem, each two 4 KiB blocks, matched buffered reads. Samples included first use after resume and both playback windows. | No raw device writes. Battery-only recovery remains open. |
+| UFS | Four direct reads of the same immutable file on the live root filesystem, each two 4 KiB blocks, matched buffered reads. Samples included first use after resume and both playback windows. | No raw device writes. That run covered connected recovery only. |
 | USB and charging | USB NCM returned after wake. The battery service acknowledged 14 of 14 configuration transfers. Battery level, temperature, current and voltage were readable. | No independent ACM data test, charger negotiation or discharge comparison. |
 | Wi-Fi | Tablet-originated traffic over Wi-Fi delivered 48 MiB in each direction, including four 2 MiB exchanges and a 40 MiB stream. Payloads matched before and after sleep and during playback. USB NCM carried control only. | PCIe L2 entry timed out. See below. |
 | Bluetooth | The owner used a paired device, disconnected, reconnected and used it again after wake. | It was deliberately disconnected before browser sampling. Sustained concurrent Bluetooth use remains unmeasured. |
@@ -114,7 +145,7 @@ was configured. No L1.2 entry or dwell time was measured in this test.
 after unplugging. There was no same-cycle return or residency record to
 establish its depth. The fifth run did not repeat that test.
 [Four patches](sources.md#suspend-changes) improve error handling and
-reporting. The cause and reliability of unplugged wake remain unknown.
+reporting. A [later run](#battery-only-resume) recovered on battery. Reliability remains open.
 Neither successful screen-on nor a suspend counter alone can establish
 a deepest-state return. The optional SoCCP `0x0f` notification stayed off.
 
@@ -139,5 +170,5 @@ soak, overnight standby or battery-life measurement.
 
 The current integration does not provide a camera pipeline, independent
 pen pressure or hover, automatic desktop rotation, a general analog headset
-route, Linux-controlled fast charging, UCSI or DisplayPort Alt Mode.
+route, Linux-controlled fast charging or DisplayPort Alt Mode.
 Iris handles memory-to-memory video and does not establish camera support.

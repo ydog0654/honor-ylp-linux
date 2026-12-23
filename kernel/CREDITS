@@ -163,3 +163,9 @@ Source: qualcomm-linux/kernel qcom-next db8f3745df9d012473d16a2628a1431a68a134f4
 Link: https://lore.kernel.org/all/20261031-fix_dec_seek-v1-3-cfedf0c267ee@oss.qualcomm.com/
 Signed-off-by: Vishnu Reddy <busanna.reddy@oss.qualcomm.com>
 Signed-off-by: Nagesh Jamakhandi <njamakha@qti.qualcomm.com>
+
+Arpit Saini <arpit.saini@oss.qualcomm.com>
+drm/msm/dsi: fix AHB clock staying enabled across suspend
+Source: Linux 5d803e18119669a0bf4dcba88c6ff11f89a58831
+Link: https://github.com/torvalds/linux/commit/5d803e18119669a0bf4dcba88c6ff11f89a58831
+Patch 0069 adapts the header context to preserve YLP supply tracking.

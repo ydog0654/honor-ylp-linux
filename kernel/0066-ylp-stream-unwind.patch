@@ -1,0 +1,26 @@
+diff --git a/drivers/soc/qcom/smp2p-sleepstate.c b/drivers/soc/qcom/smp2p-sleepstate.c
+index d2e58a8f8111c33b6bf0a65a8802b1e92c2a77e4..86cd248f0448d1e31338852df8915bc5f9ca8ffa 100644
+--- a/drivers/soc/qcom/smp2p-sleepstate.c
++++ b/drivers/soc/qcom/smp2p-sleepstate.c
+@@ -43,10 +43,18 @@ static int sleepstate_set(struct smp2p_sleepstate *s, bool awake)
+ static int streams(unsigned long event)
+ {
+ #ifdef CONFIG_YLP_SOC_SLEEP
+-	if (ylp_sleep_active())
+-		return blocking_notifier_call_chain(&ylp_stream_chain, event, NULL);
+-#endif
++	if (!ylp_sleep_active())
++		return NOTIFY_DONE;
++
++	/* A veto skips this PM notifier's POST. Unwind earlier clients here. */
++	if (event == PM_SUSPEND_PREPARE)
++		return blocking_notifier_call_chain_robust(&ylp_stream_chain, event,
++							   PM_POST_SUSPEND, NULL);
++
++	return blocking_notifier_call_chain(&ylp_stream_chain, event, NULL);
++#else
+ 	return NOTIFY_DONE;
++#endif
+ }
+ 
+ static void wake_streams(struct smp2p_sleepstate *s)
