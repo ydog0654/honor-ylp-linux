@@ -1,0 +1,89 @@
+#!/bin/sh
+# Shared by stage 1 and systemd. Exit 75 only for a transient condition.
+set -eu
+lock=/run/ylp-ncm.lock
+mkdir "$lock" || exit 1
+trap 'rmdir "$lock"' EXIT
+fail() { echo "ylp-ncm: $*" >&2; exit 1; }
+udc=a600000.usb
+set -- /sys/class/udc/*
+[ -d "$1" ] || exit 75
+[ "$#" = 1 ] && [ "$1" = "/sys/class/udc/$udc" ] || fail 'foreign or multiple controllers'
+# DRD may remove the UDC between enumeration and either owner read.
+function_file=$1/function
+udc_error() {
+    [ -e "$function_file" ] || exit 75
+    fail "$1"
+}
+case "$(readlink -f "$1")" in
+    */a600000.usb/udc/a600000.usb) ;;
+    *) [ -d "$1" ] || exit 75
+       fail 'unexpected UDC path' ;;
+esac
+owner=$(cat "$function_file") || udc_error 'cannot read UDC owner'
+base=/sys/kernel/config
+if ! grep -q " $base configfs " /proc/mounts; then
+    mount -t configfs configfs "$base"
+fi
+g=$base/usb_gadget/ylp
+cfg=$g/configs/c.1
+acm=$g/functions/acm.debug
+ncm=$g/functions/ncm.debug
+lang=strings/0x409
+for other in "$base"/usb_gadget/*; do
+    [ ! -d "$other" ] || [ "$other" = "$g" ] || fail 'foreign gadget'
+done
+if [ ! -d "$g" ]; then
+    [ -z "$owner" ] || fail 'UDC in use'
+    mkdir "$g"
+    echo 0x1d6b > "$g/idVendor"
+    echo 0x0104 > "$g/idProduct"
+    echo 0xef > "$g/bDeviceClass"
+    echo 0x02 > "$g/bDeviceSubClass"
+    echo 0x01 > "$g/bDeviceProtocol"
+    mkdir -p "$g/$lang" "$cfg/$lang"
+    echo YLP-W00 > "$g/$lang/product"
+    echo 'YLP development' > "$g/$lang/manufacturer"
+    echo 'ACM + NCM' > "$cfg/$lang/configuration"
+    mkdir "$acm" "$ncm"
+    ln -s "$acm" "$cfg/acm.debug"
+    ln -s "$ncm" "$cfg/ncm.debug"
+fi
+# Never adopt or bind a partial/modified configuration.
+[ "$(cat "$g/idVendor")" = 0x1d6b ] && [ "$(cat "$g/idProduct")" = 0x0104 ] &&
+    [ "$(cat "$g/$lang/product")" = YLP-W00 ] &&
+    [ "$(cat "$g/bDeviceClass")" = 0xef ] && [ "$(cat "$g/bDeviceSubClass")" = 0x02 ] &&
+    [ "$(cat "$g/bDeviceProtocol")" = 0x01 ] || fail 'unexpected descriptor'
+set -- "$g"/configs/*
+[ "$#" = 1 ] && [ "$1" = "$cfg" ] || fail 'unexpected configuration'
+set -- "$g"/functions/*
+[ "$#" = 2 ] && [ -d "$acm" ] && [ -d "$ncm" ] || fail 'unexpected functions'
+for fn in acm.debug ncm.debug; do
+    [ -L "$cfg/$fn" ] && [ "$(readlink -f "$cfg/$fn")" = "$g/functions/$fn" ] ||
+        fail 'wrong function link'
+done
+case "$(cat "$g/UDC")" in
+    "$udc") ;;  # Even without cable/carrier, leave the driver registered.
+    '')
+        [ -z "$owner" ] || fail 'UDC in use'
+        echo "$udc" > "$g/UDC" || udc_error 'UDC bind failed'
+        [ "$(cat "$g/UDC")" = "$udc" ] || fail 'UDC bind failed'
+        ;;
+    *) fail 'wrong binding' ;;
+esac
+owner=$(cat "$function_file") || udc_error 'cannot verify UDC owner'
+case "$owner" in
+    ylp) ;;
+    '') exit 75 ;;
+    *) fail 'unexpected UDC owner' ;;
+esac
+net=$(cat "$ncm/ifname")
+case "$net" in ''|*[!a-zA-Z0-9_.-]*) fail 'invalid interface' ;; esac
+[ -d "/sys/class/net/$net" ] || exit 75
+addrs=$(ip -4 addr show dev "$net")
+if ! echo "$addrs" | grep -q 'inet 192\.168\.7\.2/30 '; then
+    if echo "$addrs" | grep -q 'inet '; then fail 'unexpected IPv4 address'; fi
+    ip addr add 192.168.7.2/30 dev "$net"
+fi
+flags=$(cat "/sys/class/net/$net/flags")
+if [ "$((flags & 1))" = 0 ]; then ip link set "$net" up; fi

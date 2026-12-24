@@ -50,6 +50,7 @@ The board graph selects which clients actually bind.
 | USB2 device | Apply `-device.dtso` after UCSI to add the data graph and transfer ownership to the kernel. |
 | USB2 dual role | Add `-otg.dtso` after both USB2 overlays. Use the [separate dual-role build](build.md#2-run-the-short-checks). Host operation still requires suitable power and data roles. |
 | Dual PHY | Start with `-ss.dts`. It includes its own connector, M31, orientation GPIO and QMP path. Omit the USB2 connector overlays. |
+| Dual PHY OTG | Apply `-otg.dtso` over the dual-PHY tree. Use the OTG kernel. UCSI must report a data partner, valid orientation and source power for Host. |
 | UFS MCQ | Use `-mcq.dts` or include `honor-ylp-w00-mcq.dtsi` with the chosen board before compilation. It adds the second register window and the ITS device ID. |
 
 [The wiring check](../tools/check-dtb.sh) builds these combinations in a
@@ -70,7 +71,7 @@ Their intended callers provide the matching device nodes and services.
 | [Refresh](../nixos/readiness/ylp-refresh.py) | A separate optional task can offer 165 Hz to the compositor on a ready 120 Hz panel. An absent or busy mode gate does not change the touch result. |
 | [Sensors](../nixos/readiness/sensor-ready.py) | The integrator supplies event, module setup and readiness callbacks. Check the running ADSP, RPMSG channel identity and a matching compute bank bind before proceeding. |
 | [Capture](../nixos/readiness/mic-ready.sh) | Trigger on the capture PCM device, including coldplug. Wait for the corresponding ALSA status file. Missing capture hardware fails the check. Speaker preflight is a separate step. |
-| [USB](../nixos/readiness/usb-ready.sh) | Run after NCM reconciliation. With `usb-role-switch` leave the session to Linux. Otherwise check telemetry and UDC state before publishing the one-time handoff marker. A configured host does not require extra cable property queries. |
+| [USB](../nixos/readiness/usb-ready.sh) | Run after [NCM reconciliation](../nixos/readiness/ncm). The optional example uses 192.168.7.2/30. Exit 75 means the UDC is absent or changing. Retry on the next normal service pass. With `usb-role-switch` leave the session to Linux. Otherwise check telemetry and UDC state before publishing the one-time handoff marker. A configured host does not require extra cable property queries. |
 
 After a successful service stop and removal of the QSH module, the
 integrator can call `reuse_ready(root, secure)` before reattaching to

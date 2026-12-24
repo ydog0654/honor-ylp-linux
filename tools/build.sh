@@ -25,9 +25,11 @@ case "${YLP_USB:-peripheral}" in
   peripheral) ;;
   otg)
     "$src/scripts/config" --file "$out/.config" -d USB_DWC3_GADGET -e USB_DWC3_DUAL_ROLE \
-        -e USB_XHCI_HCD -e USB_XHCI_PLATFORM -d USB_XHCI_PCI -e USB_HID -e HID_GENERIC
-    usb=(USB_DWC3_DUAL_ROLE USB_XHCI_HCD USB_XHCI_PLATFORM USB_HID HID_GENERIC)
-    extra=(drivers/usb/dwc3/drd.o drivers/usb/dwc3/host.o drivers/usb/host/xhci-plat.o)
+        -e USB_XHCI_HCD -e USB_XHCI_PLATFORM -d USB_XHCI_PCI -e USB_HID -e HID_GENERIC -e USB_STORAGE -e USB_UAS
+    usb=(USB_DWC3_DUAL_ROLE USB_XHCI_HCD USB_XHCI_PLATFORM USB_HID HID_GENERIC
+         USB_STORAGE USB_UAS BLK_DEV_SD USB_CONFIGFS_NCM USB_CONFIGFS_ACM PHY_QCOM_QMP_COMBO)
+    extra=(drivers/usb/{dwc3,storage,host}/ drivers/hid/{hid-generic,usbhid/hid-core}.o
+           drivers/usb/gadget/function/{f_ncm,u_ether}.o)
     ;;
   *) echo "Expected YLP_USB=peripheral or otg" >&2; exit 2 ;;
 esac

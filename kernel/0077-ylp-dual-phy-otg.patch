@@ -1,0 +1,56 @@
+diff --git a/drivers/usb/dwc3/core.c b/drivers/usb/dwc3/core.c
+index ae215262d94a0e2c3d990ed9fc18e5141fa5f99f..7b18a8e8b1e54de68242fda6b0cfa8ce876920f0 100644
+--- a/drivers/usb/dwc3/core.c
++++ b/drivers/usb/dwc3/core.c
+@@ -163,7 +163,7 @@ void dwc3_set_prtcap(struct dwc3 *dwc, u32 mode, bool ignore_susphy)
+ }
+ EXPORT_SYMBOL_GPL(dwc3_set_prtcap);
+ 
+-/* This port has one USB2 PHY and the Type-C PPM owns VBUS. */
++/* The Type-C PPM owns VBUS. The single port may also have a USB3 PHY. */
+ static int dwc3_start_session_role(struct dwc3 *dwc, bool connect)
+ {
+ 	unsigned long flags;
+@@ -171,6 +171,8 @@ static int dwc3_start_session_role(struct dwc3 *dwc, bool connect)
+ 
+ 	if (dwc->current_dr_role == DWC3_GCTL_PRTCAP_HOST) {
+ 		ret = phy_set_mode(dwc->usb2_generic_phy[0], PHY_MODE_USB_HOST);
++		if (!ret && dwc->usb3_generic_phy[0])
++			ret = phy_set_mode(dwc->usb3_generic_phy[0], PHY_MODE_USB_HOST);
+ 		if (!ret)
+ 			ret = dwc3_host_init(dwc);
+ 		if (!ret)
+@@ -189,6 +191,8 @@ static int dwc3_start_session_role(struct dwc3 *dwc, bool connect)
+ 	if (ret)
+ 		return ret;
+ 	ret = phy_set_mode(dwc->usb2_generic_phy[0], PHY_MODE_USB_DEVICE);
++	if (!ret && dwc->usb3_generic_phy[0])
++		ret = phy_set_mode(dwc->usb3_generic_phy[0], PHY_MODE_USB_DEVICE);
+ 	if (ret)
+ 		return ret;
+ 	ret = dwc3_event_buffers_setup(dwc);
+diff --git a/drivers/usb/dwc3/dwc3-qcom.c b/drivers/usb/dwc3/dwc3-qcom.c
+index 7582789bd78a9fe2ecd4c51b4a73ed5514ad39c7..fe73a0ef355604f7c23fe2124ea4a5a44bba5d89 100644
+--- a/drivers/usb/dwc3/dwc3-qcom.c
++++ b/drivers/usb/dwc3/dwc3-qcom.c
+@@ -987,16 +987,18 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
+ 		dwc3_qcom_select_utmi_clk(qcom);
+ 
+ 	if (qcom->num_ports == 1 && of_machine_is_compatible("honor,ylp-w00")) {
++		enum usb_device_speed speed = usb_get_maximum_speed(dev);
++
+ 		qcom->ylp_gadget_l2 = qcom->mode == USB_DR_MODE_PERIPHERAL;
+ 		/* Do not train on the default QMP lanes before the first CC sample. */
+ 		if (IS_REACHABLE(CONFIG_USB_ROLE_SWITCH) && qcom->ylp_gadget_l2 &&
+-		    usb_get_maximum_speed(dev) >= USB_SPEED_SUPER &&
++		    speed >= USB_SPEED_SUPER &&
+ 		    device_property_read_bool(dev, "usb-role-switch"))
+ 			qcom->dwc.gadget_parked = true;
+ 
+ 		if (IS_ENABLED(CONFIG_USB_DWC3_DUAL_ROLE) &&
+ 		    qcom->mode == USB_DR_MODE_OTG &&
+-		    usb_get_maximum_speed(dev) == USB_SPEED_HIGH &&
++		    (speed == USB_SPEED_HIGH || speed == USB_SPEED_SUPER_PLUS) &&
+ 		    device_property_read_bool(dev, "usb-role-switch")) {
+ 			qcom->ylp_gadget_l2 = true;
+ 			/* YLP's single DRD port uses an M31 eUSB2 PHY and repeater. */

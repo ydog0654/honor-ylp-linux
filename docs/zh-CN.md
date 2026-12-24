@@ -27,7 +27,7 @@ tools/build.sh "$work/linux" "$work/obj" check
 tools/build.sh "$work/linux" "$work/obj" full
 ```
 
-- `prepare.sh` 按[清单](../kernel/series)重放 75 个补丁，复制板级 DTS，并核对 [470 个文件的摘要](../kernel/files.sha256)。
+- `prepare.sh` 按[清单](../kernel/series)重放 76 个补丁，复制板级 DTS，并核对 [470 个文件的摘要](../kernel/files.sha256)。
 - `test.sh` 在主机上用临时文件、模拟事件和本地套接字运行 8 个脚本，不连接平板。
 - `check` 编译 67 个内核对象和基础 DTB，另核对双无线、RTC、USB2 双角色、双 PHY 和 MCQ 接线。`full` 继续链接内核、树内模块和 2 个外部 Pogo 模块。
 - 离开内核构建环境后可用 `nix-instantiate nixos -A rootfs` 求值最小 NixOS。该示例不启动桌面、远程登录或平板专属服务。
@@ -37,6 +37,10 @@ tools/build.sh "$work/linux" "$work/obj" full
 [U-Boot 构建指南](../u-boot/README.md)使用单独的 `nix-shell --pure u-boot/shell.nix`。固定上游 `e82ab63c`，重放 5 个补丁，核对 68 个移植文件和一份配置。AArch64 ELF 链接通过，内存模拟覆盖读取成功、分段失败和重试。
 
 公开源码保留原有卷和文件摘要核对。实机上的开发加载器另有集成差异。公开 ELF 未上板，不含控制树、设备选择记录、封装或刷写工具。
+
+## 双 PHY OTG
+
+使用 `YLP_USB=otg` 单独构建双角色配置及双 PHY 树，支持平台 xHCI、USB 存储、UAS 和通用 HID。默认树保持外设模式。主机供电、实际速率、切回 NCM 和睡眠唤醒待实机验收。
 
 ## 双路显示验收
 

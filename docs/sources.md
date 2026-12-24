@@ -8,9 +8,9 @@ patch series, build and verification record.
 | Input | Revision |
 | --- | --- |
 | Linux v7.4 | `87b69755cfd30f028f8f8822a7f1ea88036f7d88` |
-| Linux port main | `0bba6b48acd80446828ceef7e772dc7b90f688af` |
-| Integration main at export | `0b879ebc5187273112224101b57b4adecfbfd386` |
-| Previous public snapshot | [80da415](https://github.com/ydog0654/honor-ylp-linux/tree/80da415fd71f85886d5d0a528baf5a351a47153c) |
+| Linux port main | `ef34125ef65a6ac5d4367241b045206a2e424c7b` |
+| Integration main at export | `5b1f56a7d975215df1611b750257f787ad4fcb16` |
+| Previous public snapshot | [4d2c466](https://github.com/ydog0654/honor-ylp-linux/tree/4d2c466969810898c73fdfee294a3b8780c77118) |
 
 The two port hashes identify source snapshots in separate repositories.
 Only the [upstream commit](../kernel/upstream) is needed to build this
@@ -155,7 +155,21 @@ preserves details of earlier tests and their original limits.
 | [0075](../kernel/0075-ylp-video-fifo.patch) | Distinguish video FIFO underflow and overflow from occupancy and lane errors. |
 | [0076](../kernel/0076-ylp-sspp-ownership.patch) | Drop stale pipe bindings on invisible virtual planes before another plane reuses the SSPP. |
 
+## Dual-PHY USB role switching
+
+[0077](../kernel/0077-ylp-dual-phy-otg.patch) extends managed YLP sessions
+to the SuperSpeed Plus tree and sets the optional QMP mode before xHCI
+or UDC startup. The PPM retains control of the power role.
+
 ## Public verification
+
+All 76 patches applied and 470 file digests matched. The OTG check built
+the dual-PHY DTB with RTC and MCQ and compiled the ARM64 host, gadget,
+storage and HID paths. Integration fixtures exercised 64 role cycles,
+runtime and system PM and transient UDC removal during NCM setup. Host
+power, data rates, network return and wake remain untested on hardware.
+
+### Display snapshot (4d2c466)
 
 The display update replayed 75 patches and 21 board files. All 470 digests
 matched. A second replay in a Git index matched the port tree apart from

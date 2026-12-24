@@ -58,8 +58,11 @@ has no interrupt parent. The script verifies the SPMI interrupt controller
 and four-cell specifier in the applied tree. This check covers selected
 connections only.
 
-For the optional USB2 host and device paths, choose a separate output
-directory. This adds the DWC3 role and host objects and platform xHCI.
+For dual-role support choose a separate output directory. The check
+compiles DWC3, platform xHCI, storage, UAS, HID and NCM. Use the matching
+`arch/arm64/boot/dts/qcom/kaanapali-honor-ylp-w00-ss-otg.dtb` under that
+directory for the dual-PHY, RTC and MCQ combination. The base DTB retains
+its peripheral configuration.
 
 ```sh
 YLP_USB=otg tools/build.sh "$work/linux" "$work/otg" check

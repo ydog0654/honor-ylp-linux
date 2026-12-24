@@ -121,4 +121,16 @@ expect s "$rtc" compatible qcom,pmk8350-rtc
 expect x "${rtc%/*/*}" '#interrupt-cells' 4
 expect x "${rtc%/*/*}" interrupt-controller ''
 expect x "$rtc" interrupts '0 62 1 1'
+dtb="$tmp/combined-otg.dtb"
+fdtoverlay -i "$tmp/combined.dtb" -o "$dtb" "$tmp/otg.dtbo"
+expect s "$ctrl" dr_mode otg
+expect s "$ctrl" role-switch-default-mode peripheral
+expect s "$ctrl" maximum-speed super-speed-plus
+expect s "$ctrl" phy-names "usb2-phy usb3-phy"
+expect x "$ctrl" usb-role-switch ''
+expect s "$conn" data-role dual
+expect s "$conn" power-role dual
+if [[ ${YLP_USB:-peripheral} == otg ]]; then
+    cp "$dtb" "$(dirname "$2")/$name-ss-otg.dtb"
+fi
 echo 'Verified native USB2, dual-role, dual-PHY, RTC and MCQ DT wiring'
