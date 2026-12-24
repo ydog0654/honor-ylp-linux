@@ -9,7 +9,7 @@ patch series, build and verification record.
 | --- | --- |
 | Linux v7.4 | `87b69755cfd30f028f8f8822a7f1ea88036f7d88` |
 | Linux port main | `ef34125ef65a6ac5d4367241b045206a2e424c7b` |
-| Integration main at export | `5b1f56a7d975215df1611b750257f787ad4fcb16` |
+| Integration main at export | `12d73a768b28ec129f8f0baef318049ee6f7e3f9` |
 | Previous public snapshot | [4d2c466](https://github.com/ydog0654/honor-ylp-linux/tree/4d2c466969810898c73fdfee294a3b8780c77118) |
 
 The two port hashes identify source snapshots in separate repositories.
@@ -160,6 +160,21 @@ preserves details of earlier tests and their original limits.
 [0077](../kernel/0077-ylp-dual-phy-otg.patch) extends managed YLP sessions
 to the SuperSpeed Plus tree and sets the optional QMP mode before xHCI
 or UDC startup. The PPM retains control of the power role.
+
+## Optional Android container kernel support
+
+The [Waydroid configuration](../kernel/waydroid.config) builds the Linux
+7.4 Rust Binder driver. Its binderfs creates binder, hwbinder and vndbinder
+at mount. The locked Waydroid 1.6.3 network script prefers iptables-legacy
+when available, so the fragment includes the IPv4 filter, NAT, mangle and
+checksum targets alongside nftables. It keeps the existing DRM/MSM stack.
+
+The locked NixOS module still lists ANDROID_BINDER_IPC and ANDROID_BINDERFS.
+These are stale checks for 7.4. The external-kernel integration evaluates
+with Waydroid and LXC 7.0.0 enabled because nixpkgs skips those assertions
+for kernel packages with a features attribute. Inspect the actual kernel
+configuration independently. No Android images or guest runtime are part
+of this preview.
 
 ## Public verification
 

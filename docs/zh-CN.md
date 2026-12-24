@@ -38,6 +38,10 @@ tools/build.sh "$work/linux" "$work/obj" full
 
 公开源码保留原有卷和文件摘要核对。实机上的开发加载器另有集成差异。公开 ELF 未上板，不含控制树、设备选择记录、封装或刷写工具。
 
+## Waydroid 内核选项
+
+[构建说明](build.md#2-run-the-short-checks)中的 `YLP_WAYDROID=1` 启用 Linux 7.4 Rust Binder、BinderFS、PSI、回环设备及容器网络。未包含 Android 镜像，用户态须另行配置。
+
 ## 双 PHY OTG
 
 使用 `YLP_USB=otg` 单独构建双角色配置及双 PHY 树，支持平台 xHCI、USB 存储、UAS 和通用 HID。默认树保持外设模式。主机供电、实际速率、切回 NCM 和睡眠唤醒待实机验收。

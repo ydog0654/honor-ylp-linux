@@ -7,6 +7,7 @@ let
              sha256 = "sha256-P2MPChVGraSc3Lt8RCUpTwu07reSinLxqmVV/rzq2io=";
            };
   pkgs = import source {};
+  rust = builtins.getEnv "YLP_WAYDROID" == "1";
   llvm = pkgs.llvmPackages_21;
 in pkgs.mkShell {
   passthru.nixpkgsSource = source;
@@ -16,7 +17,8 @@ in pkgs.mkShell {
     python3 llvm.clang llvm.llvm llvm.lld gnumake gcc bc bison flex pkg-config
     openssl elfutils dtc patch git
     perl which file
-  ];
+  ] ++ pkgs.lib.optionals rust [ rustc-unwrapped rust-bindgen-unwrapped rustfmt ];
+  RUST_LIB_SRC = pkgs.lib.optionalString rust pkgs.rustPlatform.rustLibSrc;
   TARGET_CLANG = "${llvm.clang-unwrapped}/bin/clang";
   LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [ pkgs.openssl pkgs.elfutils ];
 }

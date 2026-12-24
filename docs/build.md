@@ -68,6 +68,16 @@ its peripheral configuration.
 YLP_USB=otg tools/build.sh "$work/linux" "$work/otg" check
 ```
 
+To add the optional [Waydroid kernel features](sources.md#optional-android-container-kernel-support),
+enter the pinned shell with Rust enabled. Use an ASCII-only absolute output
+path for the host Rust linker. This compiles kernel objects only.
+
+```sh
+export work YLP_WAYDROID=1
+nix-shell --pure --keep YLP_WAYDROID --keep work
+YLP_USB=otg tools/build.sh "$work/linux" "$work/waydroid" check
+```
+
 ## 3. Link the kernel and modules
 
 ```sh

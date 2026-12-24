@@ -33,7 +33,18 @@ case "${YLP_USB:-peripheral}" in
     ;;
   *) echo "Expected YLP_USB=peripheral or otg" >&2; exit 2 ;;
 esac
+if [[ ${YLP_WAYDROID:-0} == 1 ]]; then
+    make "${args[@]}" rustavailable
+    "$src/scripts/kconfig/merge_config.sh" -m -O "$out" "$out/.config" "$root/kernel/waydroid.config"
+    extra+=(drivers/android/ drivers/block/loop.o fs/fuse/ net/bridge/ net/netfilter/ net/ipv4/netfilter/ kernel/sched/psi.o)
+    usb+=(RUST ANDROID_BINDER_IPC_RUST MEMFD_CREATE PSI USER_NS PID_NS NET_NS IPC_NS UTS_NS
+          CGROUP_BPF MEMCG CGROUP_PIDS SECCOMP_FILTER TUN VETH BRIDGE NF_NAT NFT_MASQ
+          IP_NF_FILTER IP_NF_MANGLE IP_NF_NAT NETFILTER_XT_TARGET_MASQUERADE BLK_DEV_LOOP FUSE_FS)
+fi
 make "${args[@]}" olddefconfig
+if [[ ${YLP_WAYDROID:-0} == 1 ]]; then
+    grep -qx 'CONFIG_ANDROID_BINDER_DEVICES="binder,hwbinder,vndbinder"' "$out/.config"
+fi
 test "$("$src/scripts/config" --file "$out/.config" -s YLP_SLEEP_TRACE)" = "$trace"
 for required in ENERGY_MODEL NO_HZ_IDLE CPU_IDLE_GOV_TEO QCOM_ICC_BWMON \
     PCIEASPM_POWER_SUPERSAVE DRM_MSM_YLP_DAILYUSE ZONE_DMA32 QCOM_SPMI_ADC5_GEN3 \
