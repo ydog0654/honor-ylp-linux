@@ -56,7 +56,7 @@ Host mode and SuperSpeed operation still need separate hardware evidence.
 ## Dual DSI display
 
 The tablet observations below predate [patches 0073–0076](sources.md#display-timing-and-pipe-ownership).
-The changes have only been checked offline. For intermittent corruption
+The [later integrated test](#165-hz-peak-bandwidth) included those patches. For intermittent corruption
 during active scanout, compare both underrun counters within one continuous
 enable interval. Re-enabling a physical encoder resets its counter.
 An underrun alone cannot identify DDR as the cause.

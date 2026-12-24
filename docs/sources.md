@@ -8,9 +8,9 @@ patch series, build and verification record.
 | Input | Revision |
 | --- | --- |
 | Linux v7.4 | `87b69755cfd30f028f8f8822a7f1ea88036f7d88` |
-| Linux port main | `ff1641b3749ed293c8e3ea2a8724d67be632530b` |
-| Integration main at export | `9941786d28c9cbb24f7ab1af3b9b4d41a225a926` |
-| Previous public snapshot | `35e8537486acc4f53a4b5a75f4122093c0404045` |
+| Linux port main | `06bcd7c650ca8c92f11f6cfc74229f6c5692ee62` |
+| Integration main at export | `1db80cc35201df4d75ac67b02cc70b2a87828249` |
+| Previous public snapshot | `b1e42f9fd6c4943bbf7e6b1610670edc30986747` |
 
 The two port hashes identify source snapshots in separate repositories.
 Only the [upstream commit](../kernel/upstream) is needed to build this
@@ -187,6 +187,10 @@ Clock programming, panel timings and the watchdog sequence are unchanged.
 ## Public verification
 
 All 78 patches applied against Linux v7.4 and 471 source digests matched.
+The ARM64 preview check compiled dpu_core_perf.o and verified USB, RTC and MCQ device tree wiring.
+
+### Driver interface snapshot (0078)
+
 The minimal NixOS evaluation retained its output path. With the same
 radio startup input, the six optional service and path units matched
 the integration build. These checks did not build or boot an image.
