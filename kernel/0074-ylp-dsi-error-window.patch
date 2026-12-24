@@ -1,0 +1,43 @@
+diff --git a/drivers/gpu/drm/msm/dsi/dsi_host.c b/drivers/gpu/drm/msm/dsi/dsi_host.c
+index 56f7f07852b115f4671c9c6c76562487cd8596f1..f267e322bd85c047942f2dd1ca06a9ab789ca124 100644
+--- a/drivers/gpu/drm/msm/dsi/dsi_host.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_host.c
+@@ -152,6 +152,7 @@ struct msm_dsi_host {
+ #ifdef CONFIG_DRM_MSM_YLP_FIRST_SCANOUT
+ 	/* Zeroed with the host. Preserve error IRQ history across W1C. */
+ 	atomic_t ylp_irq_count;
++	u32 ylp_irq_base;
+ 	atomic_t ylp_cmd_irq;
+ 	u32 ylp_gate_run, ylp_gate_ctrl, ylp_gate_comp;
+ 	u64 ylp_gate_ns;
+@@ -2725,7 +2726,7 @@ static int ylp_pps_error(struct ylp_pps *r, unsigned int i)
+ 	u32 timeout = dsi_read(h, REG_DSI_TIMEOUT_STATUS);
+ 	u32 phy = dsi_read(h, REG_DSI_DLN0_PHY_ERR);
+ 	u32 status = dsi_read(h, REG_DSI_STATUS0);
+-	u32 errors = atomic_read(&h->ylp_irq_count);
++	u32 errors = (u32)atomic_read(&h->ylp_irq_count) - h->ylp_irq_base;
+ 
+ 	if (!(status & DSI_CMD_BUSY))
+ 		h->tx_pending = false;
+@@ -3518,6 +3519,10 @@ void msm_dsi_host_enable_irq(struct mipi_dsi_host *host)
+ {
+ 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+ 
++#ifdef CONFIG_DRM_MSM_YLP_FIRST_SCANOUT
++	/* Count errors from IRQ enable through both pre and post commands. */
++	msm_host->ylp_irq_base = atomic_read(&msm_host->ylp_irq_count);
++#endif
+ 	enable_irq(msm_host->irq);
+ }
+ 
+@@ -3558,6 +3563,10 @@ int msm_dsi_host_disable(struct mipi_dsi_host *host)
+ 	guard(mutex)(&msm_host->cmd_mutex);
+ 	if (dsi_tx_busy(msm_host))
+ 		return -EBUSY;
++#ifdef CONFIG_DRM_MSM_YLP_FIRST_SCANOUT
++	/* LP OFF follows a new controller reset. Keep errors during stop. */
++	msm_host->ylp_irq_base = atomic_read(&msm_host->ylp_irq_count);
++#endif
+ 	msm_host->enabled = false;
+ 	dsi_op_mode_config(msm_host,
+ 		!!(msm_host->mode_flags & MIPI_DSI_MODE_VIDEO), false);

@@ -27,7 +27,7 @@ tools/build.sh "$work/linux" "$work/obj" check
 tools/build.sh "$work/linux" "$work/obj" full
 ```
 
-- `prepare.sh` 按[清单](../kernel/series)重放 71 个补丁，复制板级 DTS，并核对 [470 个文件的摘要](../kernel/files.sha256)。
+- `prepare.sh` 按[清单](../kernel/series)重放 75 个补丁，复制板级 DTS，并核对 [470 个文件的摘要](../kernel/files.sha256)。
 - `test.sh` 在主机上用临时文件、模拟事件和本地套接字运行 8 个脚本，不连接平板。
 - `check` 编译 67 个内核对象和基础 DTB，另核对双无线、RTC、USB2 双角色、双 PHY 和 MCQ 接线。`full` 继续链接内核、树内模块和 2 个外部 Pogo 模块。
 - 离开内核构建环境后可用 `nix-instantiate nixos -A rootfs` 求值最小 NixOS。该示例不启动桌面、远程登录或平板专属服务。
@@ -39,6 +39,8 @@ tools/build.sh "$work/linux" "$work/obj" full
 公开源码保留原有卷和文件摘要核对。实机上的开发加载器另有集成差异。公开 ELF 未上板，不含控制树、设备选择记录、封装或刷写工具。
 
 ## 双路显示验收
+
+[0073–0076](sources.md#display-timing-and-pipe-ownership) 同步两档 C-PHY 与主机时序，限定错误计数区间，细分视频 FIFO 错误，并清除不可见虚拟图层的旧 SSPP 绑定。离线回放中，并行模式丢失从 4 例中的 2 例降至 0 例。以下实机记录早于这组修改，正常亮屏时偶发彩条的根因仍待确认。
 
 2026-12-23，机主确认集成版在 3200×2136 下完成 120 → 165 → 120 Hz 切换，启动及桌面观察期间未见彩条。两路均未记录欠载或显示提交超时。[0030–0037 八项补丁](sources.md#display-changes)涵盖多平面取数、ICC 投票、QoS、消隐预取、停扫顺序和错误诊断。165 Hz 桌面阶段约 44 秒，长期稳定性和早期偶发彩条的根因仍待观察。[两档参数与验收范围](hardware.md#dual-dsi-display)。
 

@@ -8,9 +8,9 @@ patch series, build and verification record.
 | Input | Revision |
 | --- | --- |
 | Linux v7.4 | `87b69755cfd30f028f8f8822a7f1ea88036f7d88` |
-| Linux port main | `35646d12bf6fcb30c25b1014433e37a4e532610b` |
-| Integration main at export | `a1849a38b2e3257ca39ca0dcfe09198f5fd797b9` |
-| Previous public snapshot | [911e9d3](https://github.com/ydog0654/honor-ylp-linux/tree/911e9d3f1aacd0346c3b9f434fb3d64266c3364e) |
+| Linux port main | `0bba6b48acd80446828ceef7e772dc7b90f688af` |
+| Integration main at export | `0b879ebc5187273112224101b57b4adecfbfd386` |
+| Previous public snapshot | [80da415](https://github.com/ydog0654/honor-ylp-linux/tree/80da415fd71f85886d5d0a528baf5a351a47153c) |
 
 The two port hashes identify source snapshots in separate repositories.
 Only the [upstream commit](../kernel/upstream) is needed to build this
@@ -146,7 +146,26 @@ Original reviews apply to the corresponding upstream work. The
 [previous README](https://github.com/ydog0654/honor-ylp-linux/blob/4c5e8daf145bb95cf51e7c39ba7df6243b5cfd88/README.md)
 preserves details of earlier tests and their original limits.
 
+## Display timing and pipe ownership
+
+| Patch | Change |
+| --- | --- |
+| [0073](../kernel/0073-ylp-cphy-timing.patch) | Share the board C-PHY pre/post values (0x23 and 0x19) with the DSI host at both 120 and 165 Hz. |
+| [0074](../kernel/0074-ylp-dsi-error-window.patch) | Keep cumulative IRQ history while checking errors relative to the current enable interval. |
+| [0075](../kernel/0075-ylp-video-fifo.patch) | Distinguish video FIFO underflow and overflow from occupancy and lane errors. |
+| [0076](../kernel/0076-ylp-sspp-ownership.patch) | Drop stale pipe bindings on invisible virtual planes before another plane reuses the SSPP. |
+
 ## Public verification
+
+The display update replayed 75 patches and 21 board files. All 470 digests
+matched. A second replay in a Git index matched the port tree apart from
+its local contributor instructions. The ARM64 build compiled dpu_plane.o,
+dsi_host.o and dsi_phy_7nm.o from the public sources. Integration tests on
+the host and under AArch64 user emulation reproduced loss of parallel mode
+in two of four handoff cases before 0076 and zero afterward. These checks
+did not include a full kernel link or a tablet run.
+
+### Previous snapshot (80da415)
 
 A clean replay of 71 patches and 21 board files against the upstream pin
 matched [470 SHA-256 entries](../kernel/files.sha256). A separate Git

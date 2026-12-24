@@ -69,3 +69,7 @@
 0070-ylp-usb-retention.patch
 0071-ylp-qup-floor.patch
 0072-ylp-s2idle-shared-memory.patch
+0073-ylp-cphy-timing.patch
+0074-ylp-dsi-error-window.patch
+0075-ylp-video-fifo.patch
+0076-ylp-sspp-ownership.patch

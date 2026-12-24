@@ -1,0 +1,51 @@
+diff --git a/drivers/gpu/drm/msm/dsi/dsi_host.c b/drivers/gpu/drm/msm/dsi/dsi_host.c
+index f267e322bd85c047942f2dd1ca06a9ab789ca124..e85e7730a334008bfb8fcf40f538fea232db40ef 100644
+--- a/drivers/gpu/drm/msm/dsi/dsi_host.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_host.c
+@@ -88,6 +88,8 @@ static int dsi_get_version(const void __iomem *base, u32 *major, u32 *minor)
+ 	}
+ }
+ 
++#define DSI_ERR_STATE_VIDEO_FIFO_UNDERFLOW	0x0080
++#define DSI_ERR_STATE_VIDEO_FIFO_OVERFLOW	0x0100
+ #define DSI_ERR_STATE_ACK			0x0040
+ #define DSI_ERR_STATE_TIMEOUT			0x0001
+ #define DSI_ERR_STATE_DLN0_PHY			0x0002
+@@ -1937,12 +1939,33 @@ static void dsi_fifo_status(struct msm_dsi_host *msm_host)
+ 	status = dsi_read(msm_host, REG_DSI_FIFO_STATUS);
+ 	ylp_latch(msm_host, fifo, status);
+ 
+-	/* fifo underflow, overflow */
+-	if (status) {
++	if (status)
+ 		dsi_write(msm_host, REG_DSI_FIFO_STATUS, status);
+-		atomic_or(DSI_ERR_STATE_FIFO, &msm_host->err_work_state);
++
++	/* Empty, full and watermark bits may be set even on a clean link. */
++	status &= DSI_FIFO_STATUS_VIDEO_MDP_FIFO_OVERFLOW |
++		  DSI_FIFO_STATUS_VIDEO_MDP_FIFO_UNDERFLOW |
++		  DSI_FIFO_STATUS_CMD_MDP_FIFO_UNDERFLOW |
++		  DSI_FIFO_STATUS_CMD_DMA_FIFO_UNDERFLOW |
++		  DSI_FIFO_STATUS_DLN0_LP_FIFO_OVERFLOW |
++		  DSI_FIFO_STATUS_DLN0_HS_FIFO_OVERFLOW |
++		  DSI_FIFO_STATUS_DLN0_HS_FIFO_UNDERFLOW |
++		  DSI_FIFO_STATUS_DLN1_HS_FIFO_OVERFLOW |
++		  DSI_FIFO_STATUS_DLN1_HS_FIFO_UNDERFLOW |
++		  DSI_FIFO_STATUS_DLN2_HS_FIFO_OVERFLOW |
++		  DSI_FIFO_STATUS_DLN2_HS_FIFO_UNDERFLOW |
++		  DSI_FIFO_STATUS_DLN3_HS_FIFO_OVERFLOW |
++		  DSI_FIFO_STATUS_DLN3_HS_FIFO_UNDERFLOW;
++	if (status) {
++		u32 errors = DSI_ERR_STATE_FIFO;
++
+ 		if (status & DSI_FIFO_STATUS_CMD_MDP_FIFO_UNDERFLOW)
+-			atomic_or(DSI_ERR_STATE_MDP_FIFO_UNDERFLOW, &msm_host->err_work_state);
++			errors |= DSI_ERR_STATE_MDP_FIFO_UNDERFLOW;
++		if (status & DSI_FIFO_STATUS_VIDEO_MDP_FIFO_UNDERFLOW)
++			errors |= DSI_ERR_STATE_VIDEO_FIFO_UNDERFLOW;
++		if (status & DSI_FIFO_STATUS_VIDEO_MDP_FIFO_OVERFLOW)
++			errors |= DSI_ERR_STATE_VIDEO_FIFO_OVERFLOW;
++		atomic_or(errors, &msm_host->err_work_state);
+ 	}
+ }
+ 

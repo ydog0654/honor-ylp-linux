@@ -1,0 +1,22 @@
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
+index 7ba2301eb9b5c379503102546a70538c27b26f90..e96d7eaf24e16961aa441d2fefd34655cbea42e6 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
+@@ -891,8 +891,16 @@ static int dpu_plane_atomic_check_nosspp(struct drm_plane *plane,
+ 		DPU_DEBUG_PLANE(pdpu, "Check plane state failed (%d)\n", ret);
+ 		return ret;
+ 	}
+-	if (!new_plane_state->visible)
++	if (!new_plane_state->visible) {
++		/*
++		 * Invisible virtual planes take no part in SSPP assignment.
++		 * Drop the copied bindings before disable or flush can write
++		 * to a pipe reassigned to another plane in this commit.
++		 */
++		if (dpu_use_virtual_planes)
++			memset(pstate->pipe, 0, sizeof(pstate->pipe));
+ 		return 0;
++	}
+ 
+ 	pstate->stage = DPU_STAGE_0 + pstate->base.normalized_zpos;
+ 	if (pstate->stage >= pdpu->catalog->caps->max_mixer_blendstages) {

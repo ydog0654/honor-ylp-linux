@@ -23,7 +23,7 @@ CPU0 was the first core to return. CPU5 completed the SS3 request, and
 the application subsystem recorded **64.60 seconds** of residency. The RTC alarm interrupt advanced once. The PCIe root port
 also registered a wake event.
 
-The [latest kernel patch](kernel/0072-ylp-s2idle-shared-memory.patch) keeps a
+The [sleep policy patch](kernel/0072-ylp-s2idle-shared-memory.patch) keeps a
 minimum application processor bandwidth request on three shared paths during s2idle. The
 previous build stayed dark in the same test. One successful cycle leaves
 the exact cause, repeatability, CX and DDR residency and overnight drain
@@ -33,7 +33,7 @@ open. [Measurements and limits](docs/hardware.md#battery-only-resume).
 
 | Area | Status |
 | --- | --- |
-| Kernel and board | [71 patches](kernel/series) and [21 board files](board/). A clean replay matched [470 source digests](kernel/files.sha256). ARM64 peripheral, tracing and USB2 dual-role checks passed. |
+| Kernel and board | [75 patches](kernel/series) and [21 board files](board/). A clean replay matched [470 source digests](kernel/files.sha256). The [display update](docs/sources.md#display-timing-and-pipe-ownership) passed offline checks. Tablet validation remains open. |
 | USB and storage | [Optional device trees](docs/integration.md#native-usb-rtc-and-ufs) for PMIC RTC, UCSI data roles, dual-PHY USB and UFS multi-circular queues. The integrated peripheral enumerated at 480 Mbps in both orientations. SuperSpeed throughput and USB host operation await hardware tests. |
 | Desktop power management | [Optional NixOS sources](nixos/desktop/) use the standard systemd suspend service with a single `freeze` target. The separate [PCM40 sleep client](kernel/pcm40/) requires the integrated sound card driver. The minimal example leaves both disabled. |
 | Display and media | The integrated desktop switched 120 → 165 → 120 Hz, recorded and played audio and decoded video. [Display underruns, a playback stall and quiet capture](docs/hardware.md) remain under investigation. |

@@ -35,6 +35,12 @@ Host mode and SuperSpeed operation still need separate hardware evidence.
 
 ## Dual DSI display
 
+The tablet observations below predate [patches 0073–0076](sources.md#display-timing-and-pipe-ownership).
+The changes have only been checked offline. For intermittent corruption
+during active scanout, compare both underrun counters within one continuous
+enable interval. Re-enabling a physical encoder resets its counter.
+An underrun alone cannot identify DDR as the cause.
+
 On 2026-12-23 the owner accepted a 3200 × 2136 display run on the integrated
 YLP-W00 VB with [display patches 0030–0037](sources.md#display-changes).
 The desktop selected 165 Hz after startup. The owner returned to 120 Hz.
