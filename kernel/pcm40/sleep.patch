@@ -1,6 +1,8 @@
 --- a/pcm.h
 +++ b/pcm.h
-@@ -51,0 +52 @@
+@@ -51 +51,2 @@
+-static unsigned int blocked36;
++static unsigned int blocked36;
 +static bool sleep_held36;
 @@ -421 +422 @@
 -		if (blocked36 || READ_ONCE(fault36) || !READ_ONCE(armed36))

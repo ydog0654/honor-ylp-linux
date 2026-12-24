@@ -29,7 +29,7 @@
 
 前一版同场景仍黑屏。本轮只在 s2idle 期间给 AP 的 SN0、SH0 和 MC0 保留最低平均带宽，三项均有实机请求记录。后续过夜挂起成功（83% → 81%，7 小时 15 分钟；按约 49 Wh 标称容量估算 135 mW）。电量整数读数存在误差，远端私有请求、实际 CX 和 DDR 驻留及重复唤醒可靠性仍待确认。详见[逐阶段证据](hardware.md#battery-only-resume)。
 
-本次补齐[原生睡眠、RTC、USB 角色、UFS MCQ 及其依赖](sources.md#native-power-management)。早期双 PHY 外设正反插均测到 480 Mbps，后续 Host U 盘以 5000 Mbps 枚举并挂载。[可选桌面配置](../nixos/desktop/)保留标准 systemd 挂起服务和唯一 `freeze` 入口。最小 NixOS 示例默认不启用这些组件。[PCM40 睡眠回调与注册补丁](../kernel/pcm40/)单独提供，需要配套的外置声卡实现，不含扬声器保护数据。
+本次补齐[原生睡眠、RTC、USB 角色、UFS MCQ 及其依赖](sources.md#native-power-management)。早期双 PHY 外设正反插均测到 480 Mbps，后续 Host U 盘以 5000 Mbps 枚举并挂载。[可选桌面配置](../nixos/desktop/)保留标准 systemd 挂起服务和唯一 `freeze` 入口。最小 NixOS 示例默认不启用这些组件。[PCM40 温度与电压采样补丁、睡眠回调及注册补丁](../kernel/pcm40/)单独提供，需要配套的外置声卡实现，不含扬声器保护数据。采样与恢复改动已通过离线测试，尚待实机验收。
 
 [0078](../kernel/0078-ylp-driver-interfaces.patch) 将面板扫描区、面板状态和看门狗按键接口从早期诊断中分离。最小系统共用[板级启动配置](../nixos/hardware/ylp-w00.nix)。[触控、USB、串口与无线服务](integration.md#nixos-boundaries)按需导入，需配套的启动件和模块。无线启动脚本由集成方提供。公开预览版仅做离线核对，驱动整合已随日用内核启动。
 

@@ -175,14 +175,20 @@ sleep and unwinds earlier clients on a veto. The finish step checks the
 same invocation, kernel cycle and PCM40 counter. No frozen user process
 has to acknowledge the transition.
 
-The [PCM40 sleep client](../kernel/pcm40/sleep.h) and its
-[registration patch](../kernel/pcm40/sleep.patch) belong to a separate
-ALSA module. They show how the integrated board acquires the start gate,
-quiesces playback, joins pending work and handles a cancelled transition.
-The client requires the matching card implementation, which is outside
-this repository. The two files are independent of the Linux patch series
-and cannot arm the speakers. The patch was checked without fuzz against
-the matching source, with no speaker data included.
+The separate PCM40 ALSA module needs the matching board implementation
+and protected speaker data, which are outside this repository. On the
+integrated source, apply the [supply sampling patch](../kernel/pcm40/temperature.patch)
+after the ownership changes, then add the [sleep client](../kernel/pcm40/sleep.h)
+and apply its [registration patch](../kernel/pcm40/sleep.patch). Both patches
+were applied without fuzz. They are independent of the Linux patch series.
+
+The module checks fresh temperature and voltage at startup. During playback
+it requests both after 120 ms and then every five seconds, aligned to the
+next four-period boundary. A rejected temperature read gets up to three
+attempts in total. After three failures playback stops. Following a clean
+shutdown, a new ALSA start request can retry after one second. Hardware
+faults and incomplete shutdown still block recovery. Offline tests covered
+these paths. Recovery on the tablet remains unverified.
 
 The [optional USB watcher](../nixos/usb/) supports systems using the old
 peripheral graph. It stands down on a native data graph, even if an older

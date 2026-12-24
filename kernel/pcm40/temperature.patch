@@ -1,0 +1,116 @@
+--- a/play.c
++++ b/play.c
+@@ -67 +67,2 @@
+-	const char *step, *supply;
++	const char *step;
++	enum { SAMPLE_NONE, SAMPLE_TEMP, SAMPLE_VOLTAGE } supply;
+--- a/sequence.h
++++ b/sequence.h
+@@ -44,0 +45,2 @@
++static bool requested36(void);
++
+@@ -48,6 +50,15 @@
+-	int rc = get_temp(temp);
+-	const char *property = "temp";
+-
+-	if (!rc) {
+-		property = "voltage_now";
+-		rc = get_uv(uv);
++	/* Retry only a rejected temperature read, within this sample pair.
++	 * Never carry a previous measurement across the protection gate.
++	 */
++	enum { TEMP_ATTEMPTS = 3 };
++	int rc, attempt;
++
++	for (attempt = 0; attempt < TEMP_ATTEMPTS; attempt++) {
++		rc = get_temp(temp);
++		if (rc != -EREMOTEIO || !requested36())
++			break;
++	}
++	if (rc) {
++		state.supply = SAMPLE_TEMP;
++		state.supply_rc = rc;
++		return rc;
+@@ -54,0 +66 @@
++	rc = get_uv(uv);
+@@ -56 +68 @@
+-		state.supply = property;
++		state.supply = SAMPLE_VOLTAGE;
+@@ -111,10 +123,5 @@
+-	/* Keep all four-period reads and immediate row transitions. Only
+-	 * repeat an unchanged coefficient at PAL's timer cadence. */
+-	if (first || wr37.temp_row != t || state.hoc_ok != 63 ||
+-	    ktime_compare(ktime_get(), wr37.refresh) >= 0) {
+-		TRY(hoc16(t,false));
+-		wr37.hoc_updates++;
+-		wr37.temp_row = t;
+-		if (first || ktime_compare(ktime_get(), wr37.refresh) >= 0)
+-			wr37.refresh = ktime_add_ms(ktime_get(), first ? 120 : 5000);
+-	}
++	TRY(hoc16(t,false));
++	wr37.hoc_updates++;
++	wr37.temp_row = t;
++	if (first)
++		wr37.refresh = ktime_add_ms(ktime_get(), 120);
+@@ -419,0 +427,11 @@
++/* Match the PAL supply timer on existing four-period boundaries.
++ * The playback worker owns the deadline. Never queue catch-up reads.
++ */
++static bool supply_due(ktime_t now)
++{
++	if (state.period % 4 || ktime_compare(now, wr37.refresh) < 0)
++		return false;
++	wr37.refresh = ktime_add_ms(now, 5000);
++	return true;
++}
++
+@@ -433,3 +451 @@
+-	/* One pair per four periods. Advance only sensor I/O; apply at
+-	 * the same boundary, never carry a result into a later group. */
+-	if (state.period % 4 == 0) {
++	if (supply_due(ktime_get())) {
+@@ -524 +540 @@
+-	if (midpoint && !rc) {
++	if (midpoint && mid30.scheduled && !rc) {
+@@ -588 +603,0 @@
+-static bool requested36(void);
+--- a/pcm.h
++++ b/pcm.h
+@@ -17,0 +18,2 @@
++#define TEMP_RECHECK_MS 1000
++static ktime_t temp_recheck;
+@@ -35 +37,5 @@
+-	return !restart_pending && rc == -EREMOTEIO && state.supply_rc == rc &&
++	/* Only repeated temperature failures qualify for another clean START. */
++	if (restart_pending && (!temp_recheck || state.supply != SAMPLE_TEMP))
++		return false;
++
++	return rc == -EREMOTEIO && state.supply_rc == rc &&
+@@ -263 +269 @@
+-			if (!(state.period % 4))
++			if (mid30.ready)
+@@ -303,0 +310,10 @@
++	/* Rate limit before acquiring anything. STOP and suspend wake slot_wait.
++	 * No timer starts a stream. ALSA recovery must still request START.
++	 */
++	if (temp_recheck) {
++		s64 left = ktime_us_delta(temp_recheck, ktime_get());
++
++		if (left > 0)
++			wait_event_timeout(slot_wait, !requested36(),
++					   usecs_to_jiffies(left) + 1);
++	}
+@@ -362 +378 @@
+-			if (!retry)
++			if (!retry) {
+@@ -363,0 +380,3 @@
++				if (state.supply == SAMPLE_TEMP)
++					temp_recheck = ktime_add_ms(ktime_get(), TEMP_RECHECK_MS);
++			}
+@@ -371 +390,3 @@
+-		       state.supply ?: "none", state.supply_rc, state.control_rc, scan_status,
++		       state.supply == SAMPLE_TEMP ? "temp" :
++		       state.supply == SAMPLE_VOLTAGE ? "voltage_now" : "none",
++		       state.supply_rc, state.control_rc, scan_status,
+@@ -380,0 +402 @@
++		temp_recheck = 0;
