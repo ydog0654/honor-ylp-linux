@@ -99,7 +99,7 @@ a3900aeed60c2fc3f923f0f7e70b26ad94ee81f0e57e06950c9e8b1b29726ded  drivers/gpu/dr
 1e5035b8f1475f4e547e9881acec3ff17c082f551918c135a85cc08677edec56  drivers/gpu/drm/msm/adreno/adreno_device.c
 423beb521dcf508b9e2195b43639fcf4e73ebc02b2be71dfc89784552354f4df  drivers/gpu/drm/msm/adreno/adreno_gpu.c
 ccde93920d25e03176dc152db589b39eedf6e468eddca03817c5e791ba686af6  drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_13_0_kaanapali.h
-1fd9ff59577a460b96adbd188e8ae294a3ddeb6b3447e71140d610f5710fe84a  drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c
+743ae0e4e5a9c3f0e69aba3fbf8b71d3f9c013b6bf387325572a1499d1b29a1a  drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c
 d04baeeedfcbb374f748a8155a253f9bad8605d44e5798278324c0560bdfb16c  drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.h
 7414b34ea233821ab80e3d476cf9641f12c69fe9c5632524e79124ad5509bd58  drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
 2b7f43a2288b4026eb41fa4c52ba2d477becf095565d5099f52b95f0e054b46c  drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.h

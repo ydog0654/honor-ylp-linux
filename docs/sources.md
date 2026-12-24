@@ -154,6 +154,7 @@ preserves details of earlier tests and their original limits.
 | [0074](../kernel/0074-ylp-dsi-error-window.patch) | Keep cumulative IRQ history while checking errors relative to the current enable interval. |
 | [0075](../kernel/0075-ylp-video-fifo.patch) | Distinguish video FIFO underflow and overflow from occupancy and lane errors. |
 | [0076](../kernel/0076-ylp-sspp-ownership.patch) | Drop stale pipe bindings on invisible virtual planes before another plane reuses the SSPP. |
+| [0079](../kernel/0079-ylp-165-peak.patch) | Apply the core IB floor to the shared memory path during nonzero fetch demand in the exact YLP 165 Hz mode. [Tablet results](hardware.md#165-hz-peak-bandwidth). |
 
 ## Dual-PHY USB role switching
 
@@ -185,7 +186,7 @@ Clock programming, panel timings and the watchdog sequence are unchanged.
 
 ## Public verification
 
-All 77 patches applied against Linux v7.4 and 471 source digests matched.
+All 78 patches applied against Linux v7.4 and 471 source digests matched.
 The minimal NixOS evaluation retained its output path. With the same
 radio startup input, the six optional service and path units matched
 the integration build. These checks did not build or boot an image.

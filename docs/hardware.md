@@ -2,6 +2,26 @@
 
 [Overview](../README.md) · [Build scope](build.md) · [Integration](integration.md) · [Patch guide](sources.md)
 
+## 165 Hz peak bandwidth
+
+[Patch 0079](../kernel/0079-ylp-165-peak.patch) sets a minimum peak
+request of 2,500,000 kB/s on the shared display memory path when the
+YLP 165 Hz mode has nonzero fetch demand. The average bandwidth calculation,
+pipe allocation and clock policy are unchanged.
+
+On an integrated YLP-W00 VB build, the desktop switched from 165 to 120 Hz
+and back. Both interfaces completed the first flush after each switch.
+The full-screen AB/IB requests were 4,066,100/1,588,320 kB/s at 120 Hz
+and 5,519,924/2,500,000 kB/s at 165 Hz. A higher request of
+6,403,111/2,501,216 kB/s also passed through. These are software requests.
+The logs show two rectangles on SSPP 9 and an additional AR24 plane on 10.
+
+The owner saw no corrupt frame during the short two-rate test. No video
+underrun or DSI error appeared in the sampled log through 164.90 seconds
+of uptime. Logging is rate limited. The cause of earlier artifacts,
+worst-case service latency and power cost remain open. The public preview
+itself was tested offline.
+
 ## Battery-only resume
 
 On 2026-12-24 a YLP-W00 VB running the **integrated** Linux 7.4 port

@@ -144,6 +144,7 @@ objects=(
     drivers/pinctrl/qcom/pinctrl-sm8650-lpass-lpi.o
     sound/soc/qcom/qdsp6/q6apm.o
     sound/soc/qcom/qdsp6/q6apm-dai.o
+    drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.o
     drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.o
     drivers/gpu/drm/msm/ylp_first.o
     drivers/gpu/drm/msm/adreno/a6xx_gmu.o

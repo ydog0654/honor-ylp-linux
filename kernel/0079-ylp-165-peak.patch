@@ -1,0 +1,14 @@
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c
+index 413987bd7e918fff07a3f9753785e06c27432fe8..7c12c898537ad6cb13bf1b66ab2751338a69a47f 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c
+@@ -127,6 +127,9 @@ static void _dpu_core_perf_calc_crtc(const struct dpu_core_perf *core_perf,
+ 
+ 	perf->bw_ctl = _dpu_core_perf_calc_bw(perf_cfg, state);
+ 	perf->max_per_pipe_ib = perf_cfg->min_dram_ib;
++	/* YLP experiment A: test only the shared path peak at 165 Hz. */
++	if (perf->bw_ctl && ylp_w00_mode_hz(&state->mode) == 165)
++		perf->max_per_pipe_ib = max(perf->max_per_pipe_ib, perf_cfg->min_core_ib);
+ 	perf->core_clk_rate = _dpu_core_perf_calc_clk(perf_cfg, state);
+ 	DRM_DEBUG_ATOMIC(
+ 		"crtc=%d clk_rate=%llu core_ib=%u core_ab=%u\n",

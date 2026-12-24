@@ -29,7 +29,7 @@ tools/build.sh "$work/linux" "$work/obj" check
 tools/build.sh "$work/linux" "$work/obj" full
 ```
 
-- `prepare.sh` 按[清单](../kernel/series)重放 77 个补丁，复制板级 DTS，并核对 [471 个文件的摘要](../kernel/files.sha256)。
+- `prepare.sh` 按[清单](../kernel/series)重放 78 个补丁，复制板级 DTS，并核对 [471 个文件的摘要](../kernel/files.sha256)。
 - `test.sh` 在主机上用临时文件、模拟事件和本地套接字运行 8 个脚本，不连接平板。
 - `check` 编译 67 个内核对象和基础 DTB，另核对双无线、RTC、USB2 双角色、双 PHY 和 MCQ 接线。`full` 继续链接内核、树内模块和 2 个外部 Pogo 模块。
 - 离开内核构建环境后可用 `nix-instantiate nixos -A rootfs` 求值最小 NixOS。该示例不启动桌面、远程登录或平板专属服务。
@@ -83,3 +83,9 @@ Firefox 硬解期间发生过有声停帧，随后同一解码进程恢复，中
 | 003 拔线唤醒 | 此前有拔线未唤醒记录。第五轮包含[四项相关修复](sources.md#suspend-changes)，没有做拔线挂起。后续集成版有一次拔线成功记录，重复可靠性待验。 |
 
 更多限制见[实机回执](hardware.md)。分发和第三方贡献见[许可说明](../LICENSE.md)与[来源记录](../kernel/CREDITS)。
+
+## 165 Hz 显示峰值带宽
+
+[0079](../kernel/0079-ylp-165-peak.patch) 在精确匹配 165 Hz 且存在取数需求时，将显示共享路径的 IB 下限设为 2500000 kB/s。保留更高请求，不调整 AB、SSPP 分配和时钟策略。
+
+[整合版实机短测](hardware.md#165-hz-peak-bandwidth)中，120/165 Hz 全屏 AB/IB 请求分别为 4066100/1588320 和 5519924/2500000 kB/s。两次切档的双路首次刷新均成功。机主暂未看到花帧，采集区间未见欠载或 DSI 错误日志。日志有限频，历史花帧根因和功耗影响仍未确认。公开预览版只做了离线验证。
