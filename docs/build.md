@@ -78,6 +78,34 @@ nix-shell --pure --keep YLP_WAYDROID --keep work
 YLP_USB=otg tools/build.sh "$work/linux" "$work/waydroid" check
 ```
 
+### Optional storage and network filesystems
+
+Set `YLP_FILESYSTEMS=1` to merge the [filesystem fragment](../kernel/filesystems.config).
+For a USB storage device, also select the OTG profile and matching DTB.
+The option works independently of Waydroid.
+
+```sh
+YLP_USB=otg YLP_FILESYSTEMS=1 tools/build.sh "$work/linux" "$work/storage" check
+```
+
+This adds MBR, UTF-8 defaults, CP936, exFAT, NTFS3, ext2 through ext4,
+Btrfs, XFS, F2FS, EROFS, SquashFS, ISO9660/Joliet and UDF.
+NFS v3/v4 and SMB clients are modules so the existing radio stack keeps
+its modular crypto dependencies. SMB1 is disabled.
+
+For network mounts, run the same command with `full` in place of `check`,
+then stage the matching module tree in a new directory.
+
+```sh
+tools/netfs-modules.sh "$work/storage" "$work/storage-modules"
+```
+
+The helper indexes in-tree modules and prints the dependency chains without
+loading anything. On the target, verify `SHA256SUMS` and compare `notes.bin`
+with `/sys/kernel/notes` before using the directory with `modprobe -d`.
+Mount helpers and desktop automount policy belong to userspace.
+Hardware mounts and the complete network module bundle still need validation.
+
 ## 3. Link the kernel and modules
 
 ```sh

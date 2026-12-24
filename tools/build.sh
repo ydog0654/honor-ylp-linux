@@ -41,7 +41,25 @@ if [[ ${YLP_WAYDROID:-0} == 1 ]]; then
           CGROUP_BPF MEMCG CGROUP_PIDS SECCOMP_FILTER TUN VETH BRIDGE NF_NAT NFT_MASQ
           IP_NF_FILTER IP_NF_MANGLE IP_NF_NAT NETFILTER_XT_TARGET_MASQUERADE BLK_DEV_LOOP FUSE_FS)
 fi
+case "${YLP_FILESYSTEMS:-0}" in
+  0) ;;
+  1)
+    fragment="$root/kernel/filesystems.config"
+    cp "$out/.config" "$out/before-filesystems.config"
+    "$src/scripts/kconfig/merge_config.sh" -m -O "$out" "$out/.config" "$fragment"
+    extra+=(block/partitions/msdos.o fs/{fat,ext4,exfat,ntfs3,btrfs,xfs,f2fs,erofs,squashfs,isofs,udf,nls,nfs,nfs_common,smb/common,smb/client,lockd,netfs}/
+            net/{sunrpc,dns_resolver}/ crypto/ lib/crypto/)
+    ;;
+  *) echo "YLP_FILESYSTEMS must be 0 or 1" >&2; exit 2 ;;
+esac
 make "${args[@]}" olddefconfig
+if [[ ${YLP_FILESYSTEMS:-0} == 1 ]]; then
+    diff -u <(grep -E '^(# )?CONFIG_' "$fragment" | sort) <(grep -Fxf "$fragment" "$out/.config" | sort)
+    if grep -Fxvf "$out/.config" <(grep '=m$' "$out/before-filesystems.config"); then
+        echo "Existing module selection changed" >&2
+        exit 1
+    fi
+fi
 if [[ ${YLP_WAYDROID:-0} == 1 ]]; then
     grep -qx 'CONFIG_ANDROID_BINDER_DEVICES="binder,hwbinder,vndbinder"' "$out/.config"
 fi

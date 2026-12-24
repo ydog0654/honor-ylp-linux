@@ -15,7 +15,7 @@ in pkgs.mkShell {
   LC_ALL = "C.UTF-8";
   packages = with pkgs; [
     python3 llvm.clang llvm.llvm llvm.lld gnumake gcc bc bison flex pkg-config
-    openssl elfutils dtc patch git
+    openssl elfutils dtc patch git kmod
     perl which file
   ] ++ pkgs.lib.optionals rust [ rustc-unwrapped rust-bindgen-unwrapped rustfmt ];
   RUST_LIB_SRC = pkgs.lib.optionalString rust pkgs.rustPlatform.rustLibSrc;
