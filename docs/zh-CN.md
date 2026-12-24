@@ -6,15 +6,32 @@
 
 **当前交付的是源码预览版。** 公开基础设备树保留启动时的帧缓冲，默认关闭原生显示、PCIe0 和 ADSP。平板实测另外使用了组合设备树、早期用户空间、固件、校准、保护组件及桌面配置。仓库没有可刷镜像，请勿用基础 DTB 替换平板现有配置。
 
+## 当前功能状态（2026-12-24）
+
+以下为同一台 YLP-W00 VB 的完整集成系统实机结果，非公开基础 DTB 的试启结果。
+
+| 功能 | 状态 |
+| --- | --- |
+| 启动与存储 | NixOS 已可日用，UFS MCQ、根盘访问和挂起恢复已有实测。 |
+| 显示与 GPU | 3200×2136、120/165 Hz、Wayland 硬件加速可用；165 Hz 峰值带宽修复后，机主日用暂未再观察到花帧。 |
+| 触控与 Pogo | 触控、键盘和触控板可用；Esc 键无响应待查。 |
+| 无线与传感器 | Wi-Fi、蓝牙、惯性及光感已有实测，恢复与重连继续观察。 |
+| 音频与媒体 | 扬声器、双声道录音及视频硬解可用；第三路麦克风、录音增益和空间降噪待补齐。 |
+| USB-C | NCM 外设模式及 USB 3.0 Host 存储已通过实机，U 盘以 5 Gbps 枚举并挂载。USB 2-only Host、10 Gbps、正反插和角色切换仍需补充验证；DP Alt Mode 未启用。 |
+| 睡眠 | 拔线自动唤醒及过夜唤醒已有成功记录。7 小时 15 分钟掉电 2%，估算平均约 135 mW。 |
+| Android 应用 | 机主确认新版日用内核 Droidloom 实机测试通过；本仓提供内核基础，不包含 Android 用户空间及 Droidloom 打包。 |
+
+剩余主要功能为摄像头、三麦克风空间降噪及 DP 外接显示；其他体验优化和稳定性边界见[实机回执](hardware.md)。
+
 ## 拔线挂起与自动唤醒
 
 **2026-12-24，集成版完成一次拔线 RTC 自动唤醒。** 机主拔线后，USB 控制器已在运行时挂起状态保持至少 4.304 秒。随后从 GNOME 菜单挂起一次，屏幕自动亮起后才重新接线。CPU5 从 SS3 成功返回，CPU0 最先从 C4 返回，APSS 实测驻留 64.60 秒。RTC 中断和唤醒计数各增加 1，电源键计数未变。PCIe 根端口也记录了唤醒事件，无法确定唯一来源。
 
-前一版同场景仍黑屏。本轮只在 s2idle 期间给 AP 的 SN0、SH0 和 MC0 保留最低平均带宽，三项均有实机请求记录。远端私有请求、实际 CX 和 DDR 驻留、长期掉电及重复唤醒可靠性仍待确认。详见[逐阶段证据](hardware.md#battery-only-resume)。
+前一版同场景仍黑屏。本轮只在 s2idle 期间给 AP 的 SN0、SH0 和 MC0 保留最低平均带宽，三项均有实机请求记录。后续过夜挂起成功（83% → 81%，7 小时 15 分钟；按约 49 Wh 标称容量估算 135 mW）。电量整数读数存在误差，远端私有请求、实际 CX 和 DDR 驻留及重复唤醒可靠性仍待确认。详见[逐阶段证据](hardware.md#battery-only-resume)。
 
-本次补齐[原生睡眠、RTC、USB 角色、UFS MCQ 及其依赖](sources.md#native-power-management)。双 PHY 外设正反插均测到 480 Mbps，USB3 高速和 Host 仍待实测。[可选桌面配置](../nixos/desktop/)保留标准 systemd 挂起服务和唯一 `freeze` 入口。最小 NixOS 示例默认不启用这些组件。[PCM40 睡眠回调与注册补丁](../kernel/pcm40/)单独提供，需要配套的外置声卡实现，不含扬声器保护数据。
+本次补齐[原生睡眠、RTC、USB 角色、UFS MCQ 及其依赖](sources.md#native-power-management)。早期双 PHY 外设正反插均测到 480 Mbps，后续 Host U 盘以 5000 Mbps 枚举并挂载。[可选桌面配置](../nixos/desktop/)保留标准 systemd 挂起服务和唯一 `freeze` 入口。最小 NixOS 示例默认不启用这些组件。[PCM40 睡眠回调与注册补丁](../kernel/pcm40/)单独提供，需要配套的外置声卡实现，不含扬声器保护数据。
 
-[0078](../kernel/0078-ylp-driver-interfaces.patch) 将面板扫描区、面板状态和看门狗按键接口从早期诊断中分离。最小系统共用[板级启动配置](../nixos/hardware/ylp-w00.nix)。[触控、USB、串口与无线服务](integration.md#nixos-boundaries)按需导入，需配套的启动件和模块。无线启动脚本由集成方提供。此版本仅做离线核对。
+[0078](../kernel/0078-ylp-driver-interfaces.patch) 将面板扫描区、面板状态和看门狗按键接口从早期诊断中分离。最小系统共用[板级启动配置](../nixos/hardware/ylp-w00.nix)。[触控、USB、串口与无线服务](integration.md#nixos-boundaries)按需导入，需配套的启动件和模块。无线启动脚本由集成方提供。公开预览版仅做离线核对，驱动整合已随日用内核启动。
 
 ## 离线复核
 
@@ -46,15 +63,15 @@ tools/build.sh "$work/linux" "$work/obj" full
 
 ## Droidloom 内核选项
 
-[ARM64 构建](build.md#droidloom-on-arm64)同时启用 `YLP_WAYDROID=1` 和 `YLP_FILESYSTEMS=1`。Android 配置内建 DMA-BUF System Heap，组合配置检查 Binder、EROFS、网络、图形及媒体缓冲区依赖。用户空间需另行适配，设备权限和音视频解码待实机验证。
+[ARM64 构建](build.md#droidloom-on-arm64)同时启用 `YLP_WAYDROID=1` 和 `YLP_FILESYSTEMS=1`。Android 配置内建 DMA-BUF System Heap，组合配置检查 Binder、EROFS、网络、图形及媒体缓冲区依赖。机主已确认集成版 Droidloom 实机测试通过。公开仓不包含 Droidloom 用户空间；实际设备权限、GPU/媒体加速覆盖及常驻功耗仍需按使用场景验证。
 
 ## 文件系统内核选项
 
-[文件系统选项](build.md#optional-storage-and-network-filesystems)使用 `YLP_FILESYSTEMS=1`，支持 MBR、exFAT、NTFS3、UTF-8、CP936 及常用 Linux 文件系统。接 USB 存储时一起启用 `YLP_USB=otg` 并使用对应设备树。NFS、SMB 模块按同次内核配对，自动挂载由用户空间管理。实机挂载待验证。
+[文件系统选项](build.md#optional-storage-and-network-filesystems)使用 `YLP_FILESYSTEMS=1`，支持 MBR、exFAT、NTFS3、UTF-8、CP936 及常用 Linux 文件系统。接 USB 存储时一起启用 `YLP_USB=otg` 并使用对应设备树。NFS、SMB 模块按同次内核配对，自动挂载由用户空间管理。USB 3.0 U 盘已有一次实机挂载记录；完整文件系统与网络挂载矩阵尚未验证。
 
 ## 双 PHY OTG
 
-使用 `YLP_USB=otg` 单独构建双角色配置及双 PHY 树，支持平台 xHCI、USB 存储、UAS 和通用 HID。默认树保持外设模式。主机供电、实际速率、切回 NCM 和睡眠唤醒待实机验收。
+使用 `YLP_USB=otg` 单独构建双角色配置及双 PHY 树，支持平台 xHCI、USB 存储、UAS 和通用 HID。默认树保持外设模式。后续集成卷已通过 USB 3.0 Host 存储实测（5000 Mbps）；该数值是链路速率而非传输吞吐量。USB 2-only Host、10 Gbps、正反插、切回 NCM 和挂起后的重新枚举仍待补充验收。
 
 ## 双路显示验收
 
@@ -80,7 +97,7 @@ Firefox 硬解期间发生过有声停帧，随后同一解码进程恢复，中
 | 存储与无线 | 实际根盘文件 4 次直接读取一致。Wi-Fi 双向各 48 MiB 内容校验一致。PCIe L2 等待仍有超时，恢复后链路为 Gen3 ×2。L1.2 仅确认配置。 |
 | 音视频 | 硬解 336 帧与参考一致，H.264 和 HEVC 各编码 24 帧后回读。原 Firefox 播放、拖动和醒后续播正常。录音可听见人声，音量偏小或不清楚。 |
 | 后期优化 | 静置、调音量和锁屏转黑前各出现一次单帧花屏。与麦克风音量一起留作后续优化。 |
-| 003 拔线唤醒 | 此前有拔线未唤醒记录。第五轮包含[四项相关修复](sources.md#suspend-changes)，没有做拔线挂起。后续集成版有一次拔线成功记录，重复可靠性待验。 |
+| 003 拔线唤醒 | 此前有拔线未唤醒记录。第五轮包含[四项相关修复](sources.md#suspend-changes)，没有做拔线挂起。后续集成版已完成拔线短测和过夜唤醒，重复可靠性待验。 |
 
 更多限制见[实机回执](hardware.md)。分发和第三方贡献见[许可说明](../LICENSE.md)与[来源记录](../kernel/CREDITS)。
 
@@ -88,4 +105,4 @@ Firefox 硬解期间发生过有声停帧，随后同一解码进程恢复，中
 
 [0079](../kernel/0079-ylp-165-peak.patch) 在精确匹配 165 Hz 且存在取数需求时，将显示共享路径的 IB 下限设为 2500000 kB/s。保留更高请求，不调整 AB、SSPP 分配和时钟策略。
 
-[整合版实机短测](hardware.md#165-hz-peak-bandwidth)中，120/165 Hz 全屏 AB/IB 请求分别为 4066100/1588320 和 5519924/2500000 kB/s。两次切档的双路首次刷新均成功。机主暂未看到花帧，采集区间未见欠载或 DSI 错误日志。日志有限频，历史花帧根因和功耗影响仍未确认。公开预览版只做了离线验证。
+[整合版实机短测](hardware.md#165-hz-peak-bandwidth)中，120/165 Hz 全屏 AB/IB 请求分别为 4066100/1588320 和 5519924/2500000 kB/s。两次切档的双路首次刷新均成功。机主短测及后续日用暂未再观察到花帧，短测采集区间未见欠载或 DSI 错误日志。日志有限频，历史花帧根因和功耗影响仍未确认。公开预览版只做了离线验证。

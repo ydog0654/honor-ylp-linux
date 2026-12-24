@@ -14,29 +14,42 @@ framebuffer and omits the tablet's boot integration, firmware, calibration
 and personal desktop. There is no flashable image. Keep the base DTB off
 a working tablet.
 
-## Battery-only suspend on Linux 7.4
+## Current hardware status (2026-12-24)
 
-One integrated YLP-W00 VB **resumed automatically with USB unplugged**.
-Once the USB controller was runtime suspended, the owner selected Suspend
-in GNOME. The screen came back on before the cable was reconnected.
-CPU0 was the first core to return. CPU5 completed the SS3 request, and
-the application subsystem recorded **64.60 seconds** of residency. The RTC alarm interrupt advanced once. The PCIe root port
-also registered a wake event.
+These results are from the integrated NixOS system on one YLP-W00 VB,
+not from flashing the public base device tree. The port now supports
+daily desktop use, while several features still need further work.
 
-The [sleep policy patch](kernel/0072-ylp-s2idle-shared-memory.patch) keeps a
-minimum application processor bandwidth request on three shared paths during s2idle. The
-previous build stayed dark in the same test. One successful cycle leaves
-the exact cause, repeatability, CX and DDR residency and overnight drain
-open. [Measurements and limits](docs/hardware.md#battery-only-resume).
+| Area | Integrated tablet status |
+| --- | --- |
+| Boot and storage | NixOS boots from UFS; MCQ, root filesystem access and wake recovery have been tested. |
+| Display and GPU | Native dual-DSI 3200 × 2136 display at 120/165 Hz and hardware-accelerated Wayland desktop. The [165 Hz peak-bandwidth fix](docs/hardware.md#165-hz-peak-bandwidth) passed short testing; the owner has since reported no further corrupt frames in normal use. Long-term reliability remains under observation. |
+| Touch and Pogo | Touchscreen, keyboard and touchpad work. Escape on the Pogo keyboard remains a known issue. |
+| Wi-Fi, Bluetooth and sensors | Wireless traffic, Bluetooth and motion/light sensors have been demonstrated; wake and reconnection remain subject to ongoing testing. |
+| Audio and media | Speaker playback, stereo microphone capture and hardware video decoding work. Capture level, the third microphone and noise reduction remain to be addressed. |
+| USB-C | Native dual-role USB, 480 Mbps peripheral NCM and **5 Gbps USB Host storage** have been demonstrated. 10 Gbps, USB 2-only Host compatibility and all role/orientation transitions are not fully validated. DP Alt Mode is not enabled. |
+| Suspend | Battery-only s2idle resume and [overnight standby](docs/hardware.md#battery-only-resume) passed on the integrated system. One 7 h 15 min run lost 2 percentage points of battery charge (about 135 mW estimated average). |
+| Android apps | The owner confirmed a Droidloom test passed on the updated integrated kernel. This repository contains kernel configuration support, not the Android userspace or a Droidloom NixOS package. |
+| Remaining feature work | Camera, third-microphone routing and spatial noise reduction, DisplayPort output, and peripheral/desktop refinements. See [hardware results and limits](docs/hardware.md). |
+
+### Battery-only suspend on Linux 7.4
+
+The short unplugged test recorded CPU5 returning from SS3, CPU0 returning
+first, and 64.60 s of APSS residency. An RTC alarm and a PCIe wake event
+were recorded. The [sleep policy patch](kernel/0072-ylp-s2idle-shared-memory.patch)
+keeps minimum AP sleep bandwidth requests on SN0, SH0 and MC0. A preceding
+build stayed dark with USB unplugged. The subsequent overnight wake is
+encouraging, but the exact failure mechanism, CX/DDR residency and
+long-term repeatability are not established.
 
 ## What the source includes
 
 | Area | Status |
 | --- | --- |
-| Kernel and board | [78 patches](kernel/series) and [21 board files](board/). A clean replay matched [471 source digests](kernel/files.sha256). The [dual-PHY OTG option](docs/integration.md#native-usb-rtc-and-ufs) passed offline checks. Tablet validation remains open. |
-| USB and storage | [Optional device trees](docs/integration.md#native-usb-rtc-and-ufs) for PMIC RTC, UCSI data roles, dual-PHY USB and UFS multi-circular queues. The integrated peripheral enumerated at 480 Mbps in both orientations. SuperSpeed throughput and USB host operation await hardware tests. |
-| Desktop power management | [Optional NixOS sources](nixos/desktop/) use the standard systemd suspend service with a single `freeze` target. The separate [PCM40 sleep client](kernel/pcm40/) requires the integrated sound card driver. The minimal example leaves both disabled. |
-| Display and media | The integrated desktop passed a [short dual-rate test with the 165 Hz peak floor](docs/hardware.md#165-hz-peak-bandwidth), recorded and played audio and decoded video. [Display underruns, a playback stall and quiet capture](docs/hardware.md) remain under investigation. |
+| Kernel and board | [78 patches](kernel/series) and [21 board files](board/). A clean replay matched [471 source digests](kernel/files.sha256). |
+| USB and storage | [Optional device trees](docs/integration.md#native-usb-rtc-and-ufs) for PMIC RTC, UCSI, dual-PHY OTG and UFS MCQ. Use the corresponding kernel and tree together. |
+| Desktop power management | [Optional NixOS sources](nixos/desktop/) use standard systemd suspend with a single `freeze` target. The separate [PCM40 sleep client](kernel/pcm40/) requires the integrated sound card driver. The minimal example leaves both disabled. |
+| Android container prerequisites | The [optional ARM64 profile](docs/build.md#droidloom-on-arm64) includes Binder, PSI, DMA-BUF heaps, filesystem and network prerequisites. |
 | U-Boot | [Five patches](u-boot/README.md) reproduce 68 port files. The board ELF links and the in-memory read test passes. The tablet uses a separate integration. |
 
 ## Try the source

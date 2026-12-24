@@ -2,6 +2,32 @@
 
 [Overview](../README.md) · [Build scope](build.md) · [Integration](integration.md) · [Patch guide](sources.md)
 
+## Latest integrated daily-use results (2026-12-24)
+
+The owner confirmed normal use on the integrated YLP-W00 VB. The latest
+recorded daily kernel is Linux 7.4, port revision `06bcd7c65`, with the
+165 Hz peak-bandwidth change and matching device tree and modules.
+The daily configuration also includes ARM64 BPF JIT, IPv4/IPv6 policy
+routing, socket diagnostics and BPF traffic control.
+
+- **USB Host:** The owner reported a USB 3.0 flash drive enumerating at
+  5000 Mbps, with partitions, capacity and volume label visible and the
+  drive mounted. This confirms SuperSpeed Host and mass-storage operation,
+  not a measured transfer throughput. An error was observed on the USB 2
+  path at insertion; USB 2-only Host compatibility, both orientations,
+  reconnects and 10 Gbps are still to be validated. No Gen 2 test device
+  was available. DisplayPort Alt Mode is not enabled.
+- **Droidloom:** The owner confirmed the integrated daily build passed
+  an on-device Droidloom test after the kernel configuration additions.
+  No independent application benchmark, GPU/media validation matrix or
+  resident power measurement is available. The public repository does
+  not package the Android userspace.
+- **Display:** Following the 165 Hz peak-bandwidth fix below, the owner
+  later reported no further single-frame corruption during normal use.
+  This is a favorable observation, not a definitive root-cause result.
+- **Pogo:** Keyboard and touchpad work; the owner reported that Escape
+  does not respond. The input mapping/transport has not yet been diagnosed.
+
 ## 165 Hz peak bandwidth
 
 [Patch 0079](../kernel/0079-ylp-165-peak.patch) sets a minimum peak
@@ -18,8 +44,9 @@ The logs show two rectangles on SSPP 9 and an additional AR24 plane on 10.
 
 The owner saw no corrupt frame during the short two-rate test. No video
 underrun or DSI error appeared in the sampled log through 164.90 seconds
-of uptime. Logging is rate limited. The cause of earlier artifacts,
-worst-case service latency and power cost remain open. The public preview
+of uptime. Logging is rate limited. The owner later reported no further
+artifacts in daily use. The exact cause of earlier artifacts, worst-case
+service latency and power cost remain open. The public preview
 itself was tested offline.
 
 ## Battery-only resume
@@ -47,11 +74,26 @@ This comparison cannot establish which resource was necessary. The CX,
 DDR and AOSD records were inactive. Neither their physical state nor
 overnight energy use can be inferred from the APSS interval.
 
+### Overnight standby
+
+The owner subsequently suspended the unplugged integrated tablet on
+2026-12-24 and woke it after **7 h 15 min**. The displayed battery charge
+fell from **83% to 81%**. Assuming approximately 49 Wh nominal battery
+energy, this is an estimated average of **135 mW** (0.98 Wh / 7.25 h).
+This is a gauge-based estimate from one run, not a direct instrument
+measurement or proof of CX/DDR residency. The interval between readings
+does not establish uninterrupted deep sleep; intervening wakes and the
+final wake source were not recorded. Integer battery reporting limits
+the precision. A further roughly 2.5-hour suspend showed no change
+in the displayed percentage; that does not imply zero power draw.
+Repeatability over different conditions remains to be established.
+
 Earlier integrated builds also returned from two USB-connected cycles.
 The power key and RTC runs recorded 82.190066 s and 74.999254 s of APSS
 residency respectively. Those builds used an earlier userspace writer.
 The dual-PHY peripheral connected at 480 Mbps in either orientation.
-Host mode and SuperSpeed operation still need separate hardware evidence.
+The [later Host test](#latest-integrated-daily-use-results-2026-12-24)
+established 5 Gbps mass-storage enumeration.
 
 ## Dual DSI display
 
@@ -175,26 +217,32 @@ reporting. A [later run](#battery-only-resume) recovered on battery. Reliability
 Neither successful screen-on nor a suspend counter alone can establish
 a deepest-state return. The optional SoCCP `0x0f` notification stayed off.
 
-## Open quality issues
+## Historical quality issues and remaining work
 
-- **Single-frame corruption.** The owner saw one bad frame while idle, one
-  during a volume change and one at the last frame before lock-screen blanking.
-  A similar symptom predates this build. There is no matching frame-level
-  record to pinpoint composition, scanout or backlight timing.
+- **Single-frame corruption (historical).** Earlier runs saw isolated
+  artifacts during idle, volume adjustment and screen blanking. The
+  subsequent timing, pipe-ownership and peak-bandwidth fixes improved the
+  situation; no further artifact was reported in the latest daily observation.
+  The exact cause and long-term reliability are not proven.
 - **Microphone level.** Two six-second recordings produced the expected byte
   count. Speech remained quiet or unclear. The next comparison is routing,
   gain and channel mapping. The sample count alone cannot establish voice
-  quality. Recordings were discarded.
+  quality. Third-microphone routing and spatial noise reduction remain open.
+  Recordings were discarded.
 
 ## Other limits
 
 Normal stop and cleanup are separate from forced device removal. Forced
 teardown of active USB, display, GPU and video paths remains unsupported
 when shutdown cannot be confirmed. The early CPU restore error path lacks a
-validated fallback. There was no destructive error injection, extended
-soak, overnight standby or battery-life measurement.
+validated fallback. There was no destructive error injection or extended
+stress soak. The overnight battery observation above is separate from
+the historical fifth-run measurements.
 
 The current integration does not provide a camera pipeline, independent
 pen pressure or hover, automatic desktop rotation, a general analog headset
-route, Linux-controlled fast charging or DisplayPort Alt Mode.
+route, DisplayPort Alt Mode or a complete Linux-controlled fast-charge policy.
+The owner observed different charging power using different chargers at
+roughly 80% charge; peak fast-charge capability has not been characterized.
+Content-adaptive backlight remains a future optimization.
 Iris handles memory-to-memory video and does not establish camera support.

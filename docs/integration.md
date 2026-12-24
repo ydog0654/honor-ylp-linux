@@ -56,7 +56,10 @@ The board graph selects which clients actually bind.
 [The wiring check](../tools/check-dtb.sh) builds these combinations in a
 temporary directory. It also composes the dual-PHY and MCQ sources with
 the RTC overlay. The complete integrated tablet tree includes additional
-display, radio and audio dependencies.
+display, radio and audio dependencies. A later integrated dual-PHY OTG
+build demonstrated USB Host mass storage at a negotiated 5 Gbps. See
+[hardware results](hardware.md#latest-integrated-daily-use-results-2026-12-24)
+for the remaining USB test boundaries. DisplayPort Alt Mode is not enabled.
 
 ## NixOS boundaries
 

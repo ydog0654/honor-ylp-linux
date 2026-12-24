@@ -104,7 +104,8 @@ The helper indexes in-tree modules and prints the dependency chains without
 loading anything. On the target, verify `SHA256SUMS` and compare `notes.bin`
 with `/sys/kernel/notes` before using the directory with `modprobe -d`.
 Mount helpers and desktop automount policy belong to userspace.
-Hardware mounts and the complete network module bundle still need validation.
+An integrated USB 3.0 storage mount has been reported; the full filesystem
+and network module matrix still needs validation.
 
 ### Droidloom on ARM64
 
@@ -123,10 +124,11 @@ The combined profile runs [check-droidloom.sh](../tools/check-droidloom.sh)
 after Kconfig resolution. It checks the kernel side of the
 [host requirements](https://github.com/denialwm/droidloom/blob/d2ceea0fa630261c8dfeb95ca2d2813c90ba8593/runtime/droidloom-doctor/src/lib.rs)
 and [runtime](https://github.com/denialwm/droidloom/tree/d2ceea0fa630261c8dfeb95ca2d2813c90ba8593/runtime/droidloom-supervisor/src).
-Device permissions for the render node and `/dev/dma_heap/system`,
-cgroup delegation, Android startup and media playback require target
-validation. Legacy cpuset and blkio profiles depend on host controller
-availability. This repository does not package the Droidloom userspace.
+The owner confirmed an on-device Droidloom test on the latest integrated
+daily build. The public preview still needs target validation of render
+node and DMA-BUF heap permissions, cgroup delegation, Android startup
+and media playback as a complete matrix. Legacy cpuset and blkio profiles
+depend on host controller availability. This repository does not package the Droidloom userspace.
 
 The ARM64 preview enables BPF JIT by default and retains the interpreter.
 Check `/proc/sys/net/core/bpf_jit_enable` after boot. With the filesystem
