@@ -128,6 +128,10 @@ cgroup delegation, Android startup and media playback require target
 validation. Legacy cpuset and blkio profiles depend on host controller
 availability. This repository does not package the Droidloom userspace.
 
+The ARM64 preview enables BPF JIT by default and retains the interpreter.
+Check `/proc/sys/net/core/bpf_jit_enable` after boot. With the filesystem
+profile, UDF and the Pogo relay share the in-tree CRC-ITU-T module.
+
 ## 3. Link the kernel and modules
 
 ```sh
