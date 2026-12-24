@@ -8,9 +8,9 @@ patch series, build and verification record.
 | Input | Revision |
 | --- | --- |
 | Linux v7.4 | `87b69755cfd30f028f8f8822a7f1ea88036f7d88` |
-| Linux port main | `ef34125ef65a6ac5d4367241b045206a2e424c7b` |
-| Integration main at export | `12d73a768b28ec129f8f0baef318049ee6f7e3f9` |
-| Previous public snapshot | [4d2c466](https://github.com/ydog0654/honor-ylp-linux/tree/4d2c466969810898c73fdfee294a3b8780c77118) |
+| Linux port main | `ff1641b3749ed293c8e3ea2a8724d67be632530b` |
+| Integration main at export | `9941786d28c9cbb24f7ab1af3b9b4d41a225a926` |
+| Previous public snapshot | `35e8537486acc4f53a4b5a75f4122093c0404045` |
 
 The two port hashes identify source snapshots in separate repositories.
 Only the [upstream commit](../kernel/upstream) is needed to build this
@@ -176,7 +176,21 @@ for kernel packages with a features attribute. Inspect the actual kernel
 configuration independently. No Android images or guest runtime are part
 of this preview.
 
+## Driver interfaces
+
+[0078](../kernel/0078-ylp-driver-interfaces.patch) shares the scanout
+geometry between DRM and the SMMU. DISPCC uses the existing board and
+panel check. The PMK8850 key handshake now has a provider header.
+Clock programming, panel timings and the watchdog sequence are unchanged.
+
 ## Public verification
+
+All 77 patches applied against Linux v7.4 and 471 source digests matched.
+The minimal NixOS evaluation retained its output path. With the same
+radio startup input, the six optional service and path units matched
+the integration build. These checks did not build or boot an image.
+
+### Dual-PHY snapshot
 
 All 76 patches applied and 470 file digests matched. The OTG check built
 the dual-PHY DTB with RTC and MCQ and compiled the ARM64 host, gadget,

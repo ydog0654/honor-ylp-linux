@@ -1,4 +1,4 @@
-{ lib, ... }:
+{ lib, pkgs, ... }:
 {
   nixpkgs.hostPlatform = lib.mkDefault "aarch64-linux";
   hardware.deviceTree.name = lib.mkDefault "qcom/kaanapali-honor-ylp-w00.dtb";
@@ -7,4 +7,11 @@
   boot.loader.grub.enable = lib.mkDefault false;
   boot.loader.systemd-boot.enable = lib.mkDefault false;
   boot.loader.efi.canTouchEfiVariables = lib.mkDefault false;
+  boot.kernel.enable = false;
+  boot.initrd.enable = false;
+  hardware.deviceTree.enable = false;
+  boot.loader.external = {
+    enable = true;
+    installHook = "${pkgs.coreutils}/bin/true";
+  };
 }

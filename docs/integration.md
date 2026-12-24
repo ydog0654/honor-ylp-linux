@@ -64,6 +64,20 @@ display, radio and audio dependencies.
 a particular desktop. The [readiness helpers](../nixos/readiness/) are
 standalone sources. They are neither imported nor enabled automatically.
 Their intended callers provide the matching device nodes and services.
+The [hardware module](../nixos/hardware/ylp-w00.nix) keeps the kernel,
+initramfs and device tree under the external loader.
+
+The optional [touch](../nixos/readiness/touch.nix), [USB](../nixos/readiness/usb.nix)
+and [radio](../nixos/readiness/radio.nix) modules share the
+[stage 1 contract](../nixos/readiness/handoff.nix). Use them only with a
+matching module bundle, release file, checksum manifest and handoff marker.
+Use the same NCM script in the initramfs and stage 2. The USB watcher
+also requires the compatibility module when the kernel does not own roles.
+
+Import the radio module with a caller-provided `radioStart` shell script
+string. The serial unit prepares PMIC GPIO and GENI UART first. The caller
+handles radio firmware, identity provisioning and module ordering. Keep
+device-specific data out of the Nix store.
 
 | Helper | Caller and completion condition |
 | --- | --- |

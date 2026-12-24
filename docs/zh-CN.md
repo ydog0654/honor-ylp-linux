@@ -14,6 +14,8 @@
 
 本次补齐[原生睡眠、RTC、USB 角色、UFS MCQ 及其依赖](sources.md#native-power-management)。双 PHY 外设正反插均测到 480 Mbps，USB3 高速和 Host 仍待实测。[可选桌面配置](../nixos/desktop/)保留标准 systemd 挂起服务和唯一 `freeze` 入口。最小 NixOS 示例默认不启用这些组件。[PCM40 睡眠回调与注册补丁](../kernel/pcm40/)单独提供，需要配套的外置声卡实现，不含扬声器保护数据。
 
+[0078](../kernel/0078-ylp-driver-interfaces.patch) 将面板扫描区、面板状态和看门狗按键接口从早期诊断中分离。最小系统共用[板级启动配置](../nixos/hardware/ylp-w00.nix)。[触控、USB、串口与无线服务](integration.md#nixos-boundaries)按需导入，需配套的启动件和模块。无线启动脚本由集成方提供。此版本仅做离线核对。
+
 ## 离线复核
 
 在安装 Git 和 Nix 的 x86-64 Linux 主机上，从仓库根目录运行。把 `/path/to/linux-git` 换成包含[指定提交](../kernel/upstream)的 Linux 仓库。没有本地仓库时可按[构建说明](build.md)获取上游源码。
@@ -27,7 +29,7 @@ tools/build.sh "$work/linux" "$work/obj" check
 tools/build.sh "$work/linux" "$work/obj" full
 ```
 
-- `prepare.sh` 按[清单](../kernel/series)重放 76 个补丁，复制板级 DTS，并核对 [470 个文件的摘要](../kernel/files.sha256)。
+- `prepare.sh` 按[清单](../kernel/series)重放 77 个补丁，复制板级 DTS，并核对 [471 个文件的摘要](../kernel/files.sha256)。
 - `test.sh` 在主机上用临时文件、模拟事件和本地套接字运行 8 个脚本，不连接平板。
 - `check` 编译 67 个内核对象和基础 DTB，另核对双无线、RTC、USB2 双角色、双 PHY 和 MCQ 接线。`full` 继续链接内核、树内模块和 2 个外部 Pogo 模块。
 - 离开内核构建环境后可用 `nix-instantiate nixos -A rootfs` 求值最小 NixOS。该示例不启动桌面、远程登录或平板专属服务。

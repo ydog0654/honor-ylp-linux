@@ -33,7 +33,7 @@ open. [Measurements and limits](docs/hardware.md#battery-only-resume).
 
 | Area | Status |
 | --- | --- |
-| Kernel and board | [76 patches](kernel/series) and [21 board files](board/). A clean replay matched [470 source digests](kernel/files.sha256). The [dual-PHY OTG option](docs/integration.md#native-usb-rtc-and-ufs) passed offline checks. Tablet validation remains open. |
+| Kernel and board | [77 patches](kernel/series) and [21 board files](board/). A clean replay matched [471 source digests](kernel/files.sha256). The [dual-PHY OTG option](docs/integration.md#native-usb-rtc-and-ufs) passed offline checks. Tablet validation remains open. |
 | USB and storage | [Optional device trees](docs/integration.md#native-usb-rtc-and-ufs) for PMIC RTC, UCSI data roles, dual-PHY USB and UFS multi-circular queues. The integrated peripheral enumerated at 480 Mbps in both orientations. SuperSpeed throughput and USB host operation await hardware tests. |
 | Desktop power management | [Optional NixOS sources](nixos/desktop/) use the standard systemd suspend service with a single `freeze` target. The separate [PCM40 sleep client](kernel/pcm40/) requires the integrated sound card driver. The minimal example leaves both disabled. |
 | Display and media | The integrated desktop switched 120 → 165 → 120 Hz, recorded and played audio and decoded video. [Display underruns, a playback stall and quiet capture](docs/hardware.md) remain under investigation. |

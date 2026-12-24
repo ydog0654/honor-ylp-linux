@@ -1,0 +1,356 @@
+diff --git a/drivers/clk/qcom/common.c b/drivers/clk/qcom/common.c
+index f00acec3ecda368d5e9e8ec4a114b393daa7042a..e385425fdc450f9529e09eba39409b246ceba7dd 100644
+--- a/drivers/clk/qcom/common.c
++++ b/drivers/clk/qcom/common.c
+@@ -13,7 +13,7 @@
+ #include <linux/reset-controller.h>
+ #include <linux/of.h>
+ #include <linux/ylp_dispcc.h>
+-#include <linux/ylp_stage.h>
++#include <linux/ylp-panel.h>
+ 
+ #include "common.h"
+ #include "clk-alpha-pll.h"
+@@ -359,7 +359,7 @@ int qcom_cc_really_probe(struct device *dev,
+ 	struct clk_hw **clk_hws = desc->clk_hws;
+ 	bool sample_rcg = IS_ENABLED(CONFIG_DRM_MSM_YLP_FIRST_SCANOUT) && desc->use_rpm &&
+ 			  of_device_is_compatible(dev->of_node, "qcom,kaanapali-dispcc") &&
+-			  of_machine_is_compatible("honor,ylp-w00") && ylp_native_panel_enabled();
++			  ylp_native_panel_enabled();
+ 
+ 	cc = devm_kzalloc_flex(dev, *cc, saved, size_add(num_clks, num_clk_hws));
+ 	if (!cc)
+diff --git a/drivers/clk/qcom/dispcc-kaanapali.c b/drivers/clk/qcom/dispcc-kaanapali.c
+index 97b879a8fb9012773a4f551146d44b1fddda04b0..73c993cc2259e0c72d4de4dd7503aaee6e2064d6 100644
+--- a/drivers/clk/qcom/dispcc-kaanapali.c
++++ b/drivers/clk/qcom/dispcc-kaanapali.c
+@@ -8,7 +8,7 @@
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/regmap.h>
+-#include <linux/ylp_stage.h>
++#include <linux/ylp-panel.h>
+ 
+ #include <dt-bindings/clock/qcom,kaanapali-dispcc.h>
+ 
+@@ -1945,8 +1945,7 @@ static int disp_cc_kaanapali_probe(struct platform_device *pdev)
+ 	 * Cache their CFG without parking them on XO. Native prepare, rate
+ 	 * changes and the eventual disable still use the shared RCG ops.
+ 	 */
+-	if (IS_ENABLED(CONFIG_DRM_MSM_YLP_FIRST_SCANOUT) &&
+-	    of_machine_is_compatible("honor,ylp-w00") && ylp_native_panel_enabled()) {
++	if (ylp_native_panel_enabled()) {
+ 		disp_cc_mdss_mdp_clk_src_init.ops = &clk_rcg2_shared_no_init_park_ops;
+ 		disp_cc_mdss_ahb_clk_src_init.ops = &clk_rcg2_shared_no_init_park_ops;
+ 	}
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
+index 5fce58d85a8d1ba6de150e91eb15cd8e440e55bb..0e5a1da052d475f379f724ddbce80640ec3154ae 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
+@@ -15,7 +15,7 @@
+ #include <linux/dma-buf.h>
+ #include <linux/of_irq.h>
+ #include <linux/pm_opp.h>
+-#include <linux/ylp_stage.h>
++#include <linux/ylp-panel.h>
+ 
+ #include <drm/drm_bridge.h>
+ #include <drm/drm_client.h>
+@@ -595,8 +595,8 @@ void ylp_dpu_gem(struct drm_framebuffer *fb, u32 run)
+ 	int pages = -EINVAL;
+ 	u32 cb = U32_MAX;
+ 
+-	if (vm && obj && obj->size >= YLP_BYTES && !fb->offsets[0] &&
+-	    fb->pitches[0] == YLP_PITCH && fb->format->format == DRM_FORMAT_XRGB8888) {
++	if (vm && obj && obj->size >= YLP_FB_BYTES && !fb->offsets[0] &&
++	    fb->pitches[0] == YLP_FB_PITCH && fb->format->format == DRM_FORMAT_XRGB8888) {
+ 		pages = -EBUSY;
+ 		if (msm_gem_trylock(obj)) {
+ 			struct iommu_domain *domain = ylp_kms_domain(to_msm_vm(vm)->mmu);
+@@ -924,7 +924,7 @@ static void ylp_block_write(struct ylp_misr *m, u32 side, u32 pixel)
+ 	u32 x, y;
+ 
+ 	for (y = YLP_BLOCK_Y; y < YLP_BLOCK_Y + YLP_BLOCK_H; y++) {
+-		u32 base = y * YLP_PITCH + (side * 1600 + YLP_BLOCK_X) * 4;
++		u32 base = y * YLP_FB_PITCH + (side * 1600 + YLP_BLOCK_X) * 4;
+ 
+ 		for (x = 0; x < YLP_BLOCK_W; x++)
+ 			iosys_map_wr(&m->map, base + x * 4, u32, pixel);
+@@ -939,7 +939,7 @@ static u32 ylp_block_errors(struct ylp_misr *m, const u32 *color)
+ 
+ 	for (side = 0; side < 2; side++) {
+ 		for (y = YLP_BLOCK_Y; y < YLP_BLOCK_Y + YLP_BLOCK_H; y++) {
+-			u32 base = y * YLP_PITCH + (side * 1600 + YLP_BLOCK_X) * 4;
++			u32 base = y * YLP_FB_PITCH + (side * 1600 + YLP_BLOCK_X) * 4;
+ 
+ 			for (x = 0; x < YLP_BLOCK_W; x++)
+ 				bad += iosys_map_rd(&m->map, base + x * 4, u32) != color[side];
+@@ -1019,7 +1019,7 @@ void ylp_dpu_misr(struct drm_crtc *crtc, struct drm_client_buffer *buffer, u32 r
+ 
+ 	if (kms->catalog != &dpu_kaanapali_cfg || ctl != CTL_0 ||
+ 	    fb->format->format != DRM_FORMAT_XRGB8888 || fb->width != 3200 ||
+-	    fb->height != 2136 || fb->pitches[0] != YLP_PITCH || fb->offsets[0])
++	    fb->height != 2136 || fb->pitches[0] != YLP_FB_PITCH || fb->offsets[0])
+ 		goto report;
+ 
+ 	ret = drm_client_buffer_vmap(buffer, &m.map);
+diff --git a/drivers/gpu/drm/msm/msm_kms.c b/drivers/gpu/drm/msm/msm_kms.c
+index 9c07dba0a77e3dcea508908cb7f31c4e771c0c5d..b84b9d8909db0dc6132e1eaaea78726fcbc9d3fc 100644
+--- a/drivers/gpu/drm/msm/msm_kms.c
++++ b/drivers/gpu/drm/msm/msm_kms.c
+@@ -10,7 +10,7 @@
+ #include <linux/of.h>
+ #include <linux/sched/mm.h>
+ #include <linux/ylp_sleep.h>
+-#include <linux/ylp_stage.h>
++#include <linux/ylp-panel.h>
+ #include <uapi/linux/sched/types.h>
+ 
+ #include <drm/drm_drv.h>
+diff --git a/drivers/gpu/drm/msm/ylp_first.c b/drivers/gpu/drm/msm/ylp_first.c
+index 800d10b3d3cae70408d3727c4b46b7152c94159c..eedec8da8edc91fffb96a39e2d88df137fffea04 100644
+--- a/drivers/gpu/drm/msm/ylp_first.c
++++ b/drivers/gpu/drm/msm/ylp_first.c
+@@ -582,7 +582,6 @@ int ylp_mdss_reset(struct device *dev, struct clk *bus, struct ylp_frame *frame)
+ 	int ret;
+ 
+ 	/* The display DMA domain must already exclude the saved scanout. */
+-	BUILD_BUG_ON(YLP_BYTES != YLP_FB_BYTES);
+ 	if (!domain || !iommu_is_dma_domain(domain) ||
+ 	    domain->geometry.aperture_end != YLP_FB_IOVA - 1)
+ 		return -ENXIO;
+@@ -598,7 +597,7 @@ int ylp_mdss_reset(struct device *dev, struct clk *bus, struct ylp_frame *frame)
+ 	if (IS_ERR(reset))
+ 		return PTR_ERR(reset);
+ 
+-	frame->pixels = vmalloc(YLP_BYTES);
++	frame->pixels = vmalloc(YLP_FB_BYTES);
+ 	if (!frame->pixels) {
+ 		ret = -ENOMEM;
+ 		goto put;
+@@ -618,7 +617,7 @@ int ylp_mdss_reset(struct device *dev, struct clk *bus, struct ylp_frame *frame)
+ #ifndef CONFIG_DRM_MSM_YLP_DAILYUSE
+ 	if (ylp_stage_enabled())
+ 		pr_info("ylpcf %08x stage_copy=1\n", frame->run);
+-	pr_info("ylpr %08x saved bytes=%u hf_axi=held\n", frame->run, YLP_BYTES);
++	pr_info("ylpr %08x saved bytes=%lu hf_axi=held\n", frame->run, YLP_FB_BYTES);
+ 	if (ylp_stage_enabled()) {
+ 		ylp_stage_check_pixels(frame->run, frame->pixels);
+ 		ylp_observe_inherited(dev, frame->run);
+@@ -734,7 +733,7 @@ static int ylp_paint(struct drm_client_buffer *buffer, u32 tag, const u32 *pixel
+ 	int ret;
+ 	unsigned int x, y;
+ 
+-	if (buffer->fb->pitches[0] < YLP_PITCH)
++	if (buffer->fb->pitches[0] < YLP_FB_PITCH)
+ 		return -EINVAL;
+ 	if (!diagnostics) {
+ 		ret = drm_client_buffer_vmap_local(buffer, &map);
+@@ -742,7 +741,7 @@ static int ylp_paint(struct drm_client_buffer *buffer, u32 tag, const u32 *pixel
+ 			return ret;
+ 		for (y = 0; y < 2136; y++)
+ 			iosys_map_memcpy_to(&map, y * buffer->fb->pitches[0],
+-					    pixels + y * 3200, YLP_PITCH);
++					    pixels + y * 3200, YLP_FB_PITCH);
+ 		/* Publish the saved console before enabling the two scanout paths. */
+ 		wmb();
+ 		drm_client_buffer_vunmap_local(buffer);
+@@ -754,7 +753,7 @@ static int ylp_paint(struct drm_client_buffer *buffer, u32 tag, const u32 *pixel
+ 	ret = drm_client_buffer_vmap_local(buffer, &map);
+ 	if (!ret) {
+ 		for (y = 0; y < 2136; y++) {
+-			memcpy(row, pixels + y * 3200, YLP_PITCH);
++			memcpy(row, pixels + y * 3200, YLP_FB_PITCH);
+ 			for (x = 0; x < 3200; x++) {
+ 				unsigned int u = x % 1600;
+ 
+diff --git a/drivers/gpu/drm/msm/ylp_first.h b/drivers/gpu/drm/msm/ylp_first.h
+index d278718281b584b4917be2f3d02e82c5fa77566e..2d58b6a136bc3d48bb79fe35078a43c3fee97477 100644
+--- a/drivers/gpu/drm/msm/ylp_first.h
++++ b/drivers/gpu/drm/msm/ylp_first.h
+@@ -92,9 +92,6 @@ void ylp_dpu_gem(struct drm_framebuffer *fb, u32 run);
+ void ylp_dpu_scan(struct drm_device *dev, u32 run, unsigned int n, int ctl);
+ void ylp_dsi_scan(struct msm_dsi *dsi, u32 run, unsigned int n, unsigned int id);
+ 
+-#define YLP_PITCH	(3200 * 4)
+-#define YLP_BYTES	(YLP_PITCH * 2136)
+-
+ #define YLP_BLOCK_X	672
+ #define YLP_BLOCK_Y	1952
+ #define YLP_BLOCK_W	256
+diff --git a/drivers/gpu/drm/sysfb/simpledrm.c b/drivers/gpu/drm/sysfb/simpledrm.c
+index 49c827f381dc588a83a42c6db3ab9126da60949c..e1692e8ec674ad941d66186b1fec83bba951d333 100644
+--- a/drivers/gpu/drm/sysfb/simpledrm.c
++++ b/drivers/gpu/drm/sysfb/simpledrm.c
+@@ -12,6 +12,7 @@
+ #include <linux/pm.h>
+ #include <linux/pm_domain.h>
+ #include <linux/regulator/consumer.h>
++#include <linux/ylp-panel.h>
+ #include <linux/ylp_stage.h>
+ 
+ #include <drm/clients/drm_client_setup.h>
+@@ -1020,9 +1021,9 @@ int simpledrm_ylp_copy(struct device *dev, struct clk *bus, u32 *dest)
+ 
+ 	sysfb = &sdev->sysfb;
+ 	res = platform_get_resource(to_platform_device(dev), IORESOURCE_MEM, 0);
+-	if (!res || res->start != 0xfc800000 || resource_size(res) != YLP_BYTES ||
++	if (!res || res->start != 0xfc800000 || resource_size(res) != YLP_FB_BYTES ||
+ 	    of_property_present(dev->of_node, "memory-region") ||
+-	    !sysfb->fb_addr.is_iomem || sysfb->fb_pitch != YLP_PITCH ||
++	    !sysfb->fb_addr.is_iomem || sysfb->fb_pitch != YLP_FB_PITCH ||
+ 	    sysfb->fb_mode.hdisplay != 3200 || sysfb->fb_mode.vdisplay != 2136 ||
+ 	    sysfb->fb_format->format != DRM_FORMAT_XRGB8888 ||
+ 	    sdev->clk_count != 1 || !sdev->clks[0] || !clk_is_match(sdev->clks[0], bus))
+@@ -1036,12 +1037,12 @@ int simpledrm_ylp_copy(struct device *dev, struct clk *bus, u32 *dest)
+ 		if (commit && !wait_for_completion_timeout(&commit->hw_done, 10 * HZ)) {
+ 			ret = -ETIMEDOUT;
+ 		} else if (ylp_stage_enabled()) {
+-			if (!ylp_stage_copy(sysfb, dest, YLP_BYTES))
++			if (!ylp_stage_copy(sysfb, dest, YLP_FB_BYTES))
+ 				ret = -ENODEV;
+ 		} else {
+ 			/* Order the WC aperture read after prior plane writes. */
+ 			mb();
+-			iosys_map_memcpy_from(dest, &sysfb->fb_addr, 0, YLP_BYTES);
++			iosys_map_memcpy_from(dest, &sysfb->fb_addr, 0, YLP_FB_BYTES);
+ 		}
+ 		drm_modeset_unlock(&sdev->primary_plane.mutex);
+ 	}
+diff --git a/drivers/input/misc/pm8941-pwrkey.c b/drivers/input/misc/pm8941-pwrkey.c
+index 3a0c7f5264908cc6d530d60ec803d9600ba5adbd..771471c3f574e2432bab5580e864e0677e3cda5d 100644
+--- a/drivers/input/misc/pm8941-pwrkey.c
++++ b/drivers/input/misc/pm8941-pwrkey.c
+@@ -21,7 +21,7 @@
+ #include <linux/suspend.h>
+ #include <linux/ylp-panel.h>
+ #include <linux/ylp_sleep.h>
+-#include <linux/ylp_stage.h>
++#include <soc/qcom/pmk8850-boot-wdt.h>
+ #include <soc/qcom/qcom-spmi-pmic.h>
+ 
+ #define PON_REV2			0x01
+diff --git a/drivers/iommu/arm/arm-smmu/arm-smmu.c b/drivers/iommu/arm/arm-smmu/arm-smmu.c
+index 0bb1b4ba0e02e35e08006880913b60924984847c..9a080ad9eb6d2c18c3af8bc560a8ecebae050ee7 100644
+--- a/drivers/iommu/arm/arm-smmu/arm-smmu.c
++++ b/drivers/iommu/arm/arm-smmu/arm-smmu.c
+@@ -35,6 +35,7 @@
+ #include <linux/ratelimit.h>
+ #include <linux/slab.h>
+ #include <linux/string_choices.h>
++#include <linux/ylp-panel.h>
+ #include <linux/ylp_stage.h>
+ 
+ #include <linux/fsl/mc.h>
+diff --git a/drivers/watchdog/pmk8850-boot-wdt.c b/drivers/watchdog/pmk8850-boot-wdt.c
+index 5ad1066ef1dc85bff5c757737b9351bbb72b4299..4ced66a0d8cab5a56e8ff4d26b1f645139b79061 100644
+--- a/drivers/watchdog/pmk8850-boot-wdt.c
++++ b/drivers/watchdog/pmk8850-boot-wdt.c
+@@ -16,6 +16,7 @@
+ #include <linux/workqueue.h>
+ #include <linux/ylp_sleep.h>
+ #include <linux/ylp_stage.h>
++#include <soc/qcom/pmk8850-boot-wdt.h>
+ #include <soc/qcom/qcom-spmi-pmic.h>
+ 
+ #define PMK_WDT_BASE		0x1500
+diff --git a/include/linux/ylp-panel.h b/include/linux/ylp-panel.h
+index eb63dbfd9c51c69296fa2768eecbb0597873fd76..43dc0e7959c2f307da8b677710542405f3ca6213 100644
+--- a/include/linux/ylp-panel.h
++++ b/include/linux/ylp-panel.h
+@@ -2,8 +2,14 @@
+ #ifndef _LINUX_YLP_PANEL_H
+ #define _LINUX_YLP_PANEL_H
+ 
++#include <linux/kconfig.h>
+ #include <linux/types.h>
+ 
++/* Active XRGB8888 scanout shared by the display and SMMU drivers. */
++#define YLP_FB_IOVA	0xfc800000UL
++#define YLP_FB_PITCH	(3200 * 4)
++#define YLP_FB_BYTES	(YLP_FB_PITCH * 2136UL)
++
+ /*
+  * One board-local consumer. Callbacks may sleep. A client attaching
+  * while dark gets its first online edge instead of synchronous start.
+@@ -21,8 +27,16 @@ void ylp_panel_detach(struct ylp_panel_client *client);
+ bool ylp_w00_wait_for_panel(unsigned long timeout);
+ 
+ #if IS_ENABLED(CONFIG_DRM_MSM_YLP_FIRST_SCANOUT)
++struct iommu_domain;
++struct page;
++
++/* Includes the board match and the panel's DT availability check. */
++bool ylp_native_panel_enabled(void);
++int ylp_check_scanout_pages(struct iommu_domain *domain, u32 iova,
++			    struct page **pages, u32 *cb);
+ bool ylp_w00_panel_blanked(void);
+ #else
++static inline bool ylp_native_panel_enabled(void) { return false; }
+ static inline bool ylp_w00_panel_blanked(void) { return false; }
+ #endif
+ 
+diff --git a/include/linux/ylp_stage.h b/include/linux/ylp_stage.h
+index cedbfa251bb56473b4e6cf530c34b8c62039541a..7fd1c08a35bc7a61a7fe33809c199668fe4f92ed 100644
+--- a/include/linux/ylp_stage.h
++++ b/include/linux/ylp_stage.h
+@@ -7,34 +7,6 @@
+ #include <linux/types.h>
+ 
+ struct device;
+-struct regmap;
+-
+-#ifdef CONFIG_PMK8850_BOOT_WATCHDOG
+-int pmk8850_boot_wdt_key(struct regmap *map, bool armed);
+-#else
+-static inline int pmk8850_boot_wdt_key(struct regmap *map, bool armed)
+-{
+-	return -ENODEV;
+-}
+-#endif
+-
+-#ifdef CONFIG_DRM_MSM_YLP_FIRST_SCANOUT
+-bool ylp_native_panel_enabled(void);
+-#else
+-static inline bool ylp_native_panel_enabled(void) { return false; }
+-#endif
+-
+-#ifdef CONFIG_DRM_MSM_YLP_FIRST_SCANOUT
+-struct iommu_domain;
+-struct page;
+-
+-int ylp_check_scanout_pages(struct iommu_domain *domain, u32 iova,
+-			    struct page **pages, u32 *cb);
+-#endif
+-
+-/* VB diagnostic. Reserve the active XRGB8888 surface, not all of splash. */
+-#define YLP_FB_IOVA	0xfc800000UL
+-#define YLP_FB_BYTES	(3200UL * 4 * 2136)
+ 
+ enum ylp_stage {
+ 	YLP_STAGE_PSCI_GENPD_READY,
+diff --git a/include/soc/qcom/pmk8850-boot-wdt.h b/include/soc/qcom/pmk8850-boot-wdt.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..b48146cc435006dfaaaf00dcda72a651b946649b
+--- /dev/null
++++ b/include/soc/qcom/pmk8850-boot-wdt.h
+@@ -0,0 +1,19 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __QCOM_PMK8850_BOOT_WDT_H
++#define __QCOM_PMK8850_BOOT_WDT_H
++
++#include <linux/errno.h>
++#include <linux/types.h>
++
++struct regmap;
++
++#ifdef CONFIG_PMK8850_BOOT_WATCHDOG
++int pmk8850_boot_wdt_key(struct regmap *map, bool armed);
++#else
++static inline int pmk8850_boot_wdt_key(struct regmap *map, bool armed)
++{
++	return -ENODEV;
++}
++#endif
++
++#endif
