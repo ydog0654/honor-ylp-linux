@@ -106,6 +106,28 @@ with `/sys/kernel/notes` before using the directory with `modprobe -d`.
 Mount helpers and desktop automount policy belong to userspace.
 Hardware mounts and the complete network module bundle still need validation.
 
+### Droidloom on ARM64
+
+Use the Android and filesystem options together for the native MSM DRM
+backend and standard EROFS partitions. Start in a fresh shell with an
+ASCII-only output path.
+
+```sh
+export work YLP_WAYDROID=1
+nix-shell --pure --keep YLP_WAYDROID --keep work
+YLP_FILESYSTEMS=1 tools/build.sh "$work/linux" "$work/droidloom" check
+```
+
+The Android option includes the system DMA-BUF heap used by Codec2.
+The combined profile runs [check-droidloom.sh](../tools/check-droidloom.sh)
+after Kconfig resolution. It checks the kernel side of the
+[host requirements](https://github.com/denialwm/droidloom/blob/d2ceea0fa630261c8dfeb95ca2d2813c90ba8593/runtime/droidloom-doctor/src/lib.rs)
+and [runtime](https://github.com/denialwm/droidloom/tree/d2ceea0fa630261c8dfeb95ca2d2813c90ba8593/runtime/droidloom-supervisor/src).
+Device permissions for the render node and `/dev/dma_heap/system`,
+cgroup delegation, Android startup and media playback require target
+validation. Legacy cpuset and blkio profiles depend on host controller
+availability. This repository does not package the Droidloom userspace.
+
 ## 3. Link the kernel and modules
 
 ```sh

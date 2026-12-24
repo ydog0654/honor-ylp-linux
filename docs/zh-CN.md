@@ -44,6 +44,10 @@ tools/build.sh "$work/linux" "$work/obj" full
 
 [构建说明](build.md#2-run-the-short-checks)中的 `YLP_WAYDROID=1` 启用 Linux 7.4 Rust Binder、BinderFS、PSI、回环设备及容器网络。未包含 Android 镜像，用户态须另行配置。
 
+## Droidloom 内核选项
+
+[ARM64 构建](build.md#droidloom-on-arm64)同时启用 `YLP_WAYDROID=1` 和 `YLP_FILESYSTEMS=1`。Android 配置内建 DMA-BUF System Heap，组合配置检查 Binder、EROFS、网络、图形及媒体缓冲区依赖。用户空间需另行适配，设备权限和音视频解码待实机验证。
+
 ## 文件系统内核选项
 
 [文件系统选项](build.md#optional-storage-and-network-filesystems)使用 `YLP_FILESYSTEMS=1`，支持 MBR、exFAT、NTFS3、UTF-8、CP936 及常用 Linux 文件系统。接 USB 存储时一起启用 `YLP_USB=otg` 并使用对应设备树。NFS、SMB 模块按同次内核配对，自动挂载由用户空间管理。实机挂载待验证。
