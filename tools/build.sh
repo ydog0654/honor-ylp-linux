@@ -69,7 +69,8 @@ if [[ ${YLP_WAYDROID:-0} == 1 ]]; then
     fi
 fi
 test "$("$src/scripts/config" --file "$out/.config" -s YLP_SLEEP_TRACE)" = "$trace"
-for required in BPF_JIT BPF_JIT_DEFAULT_ON ENERGY_MODEL NO_HZ_IDLE CPU_IDLE_GOV_TEO QCOM_ICC_BWMON \
+for required in IP_ADVANCED_ROUTER IP_MULTIPLE_TABLES IPV6_MULTIPLE_TABLES FIB_RULES \
+    BPF_JIT BPF_JIT_DEFAULT_ON ENERGY_MODEL NO_HZ_IDLE CPU_IDLE_GOV_TEO QCOM_ICC_BWMON \
     PCIEASPM_POWER_SUPERSAVE DRM_MSM_YLP_DAILYUSE ZONE_DMA32 QCOM_SPMI_ADC5_GEN3 \
     QCOM_SPMI_TEMP_ALARM YLP_UFS_S2IDLE_H8 QCOM_RPMHPD PHY_QCOM_M31_EUSB \
     PHY_QCOM_QMP_UFS VIDEO_QCOM_IRIS SND_SOC_QDSP6_APM \
@@ -84,6 +85,7 @@ grep -qx 'CONFIG_EXTRA_FIRMWARE=""' "$out/.config"
 if grep -Eq '^CONFIG_(DEBUG_FS|DYNAMIC_DEBUG|YLP_STAGE_DISPLAY|DRM_MSM_GPU_STATE)=y' "$out/.config"; then exit 1; fi
 dtb=qcom/kaanapali-honor-ylp-w00.dtb
 objects=(
+    net/core/fib_rules.o net/ipv4/fib_rules.o net/ipv6/fib6_rules.o
     arch/arm64/net/ kernel/bpf/core.o
     drivers/base/core.o
     drivers/clk/clk.o
