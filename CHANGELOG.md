@@ -8,8 +8,12 @@ results are identified separately in the hardware document.
 
 ## Unreleased
 
+- Update [Iris Gen2 decoding](docs/sources.md#iris-gen2-decoding) for stream
+  changes, reference buffer lifetime, seek and firmware error recovery.
+
 - Preserve DSPP ownership and add paired content-adaptive backlight control.
-  The [GNOME brightness module](nixos/desktop/brightness.nix) defaults to Medium.
+  The [example configuration](nixos/configuration.nix) enables Medium
+  automatically with GNOME. Set `services.ylp-cabl.enable = false;` to opt out.
 
 - Organize first-time reader guidance, contribution instructions and
   current hardware evidence; retain the historical Chinese test records.

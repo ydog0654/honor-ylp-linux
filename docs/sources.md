@@ -8,9 +8,9 @@ patch series, build and verification record.
 | Input | Revision |
 | --- | --- |
 | Linux v7.4 | `87b69755cfd30f028f8f8822a7f1ea88036f7d88` |
-| Linux port main | `06bcd7c650ca8c92f11f6cfc74229f6c5692ee62` |
-| Integration main at export | `1db80cc35201df4d75ac67b02cc70b2a87828249` |
-| Previous public snapshot | `b1e42f9fd6c4943bbf7e6b1610670edc30986747` |
+| Linux port main | `2805268106e182336a7f592a09961f3051d4b2aa` |
+| Integration main at export | `7e24d3a2c5781b3a5f3fd1179e143a4feaa13409` |
+| Previous public snapshot | `cce1bbedc2e03386ea8d3844a0fe2d0262495be0` |
 
 The two port hashes identify source snapshots in separate repositories.
 Only the [upstream commit](../kernel/upstream) is needed to build this
@@ -158,6 +158,20 @@ preserves details of earlier tests and their original limits.
 | [0080](../kernel/0080-dpu-dspp-ownership.patch) | Preserve another mixer's DSPP ownership and clear released references. |
 | [0081](../kernel/0081-ylp-cabl.patch) | Sample paired histograms, commit both compensation tables and scale the two backlight controllers. [Desktop policy](integration.md#optional-desktop-sources). |
 
+## Iris Gen2 decoding
+
+[0082](../kernel/0082-iris-gen2-decode.patch) adapts the Qualcomm
+[decoder fixes](https://lore.kernel.org/r/20261218-iris-gen1-fixes-v2-0-5eaaf1d8b652@oss.qualcomm.com/)
+and [seek series](https://lore.kernel.org/r/20261218-fix_dec_seek-v4-0-e05542fc5440@oss.qualcomm.com/)
+to the Gen2 firmware and existing session recovery code. It defers CAPTURE
+setup until sequence parameters arrive, keeps retired reference buffers
+mapped until safe release and separates resolution changes from end of
+stream. An explicit OUTPUT format change resends the input properties.
+
+On the integrated tablet, FFmpeg selected Iris through V4L2 M2M for H.264,
+HEVC, VP9 and AV1. All four 24-frame NV12 hashes matched the reference
+outputs. App transitions and sustained playback remain unverified.
+
 ## Dual-PHY USB role switching
 
 [0077](../kernel/0077-ylp-dual-phy-otg.patch) extends managed YLP sessions
@@ -188,7 +202,7 @@ Clock programming, panel timings and the watchdog sequence are unchanged.
 
 ## Public verification
 
-All 80 patches applied against Linux v7.4 and 475 source digests matched.
+All 81 patches applied against Linux v7.4 and 477 source digests matched.
 The ARM64 preview check compiled dpu_core_perf.o and verified USB, RTC and MCQ device tree wiring.
 
 ### Driver interface snapshot (0078)

@@ -41,7 +41,7 @@ observation.
 
 | Area | Status |
 | --- | --- |
-| Kernel and board | [80 patches](kernel/series) and [21 board files](board/). A clean replay matched [475 source digests](kernel/files.sha256). |
+| Kernel and board | [81 patches](kernel/series) and [21 board files](board/). A clean replay matched [477 source digests](kernel/files.sha256). |
 | USB and storage | [Optional device trees](docs/integration.md#native-usb-rtc-and-ufs) for PMIC RTC, UCSI, dual-PHY OTG and UFS MCQ. Use the corresponding kernel and tree together. |
 | Desktop power management | [Optional NixOS sources](nixos/desktop/) use standard systemd suspend with a single `freeze` target. The separate [PCM40 sleep client](kernel/pcm40/) requires the integrated sound card driver. The minimal example leaves both disabled. |
 | Android container prerequisites | The [optional ARM64 profile](docs/build.md#droidloom-on-arm64) includes Binder, PSI, DMA-BUF heaps, filesystem and network prerequisites. |

@@ -1,9 +1,13 @@
-{ modulesPath, ... }:
+{ config, lib, modulesPath, ... }:
 {
   imports = [
     ./hardware/ylp-w00.nix
+    ./desktop/brightness.nix
     "${modulesPath}/profiles/image-based-appliance.nix"
   ];
+
+  # Keep the appliance headless; a GNOME configuration gets Medium automatically.
+  services.ylp-cabl.enable = lib.mkDefault config.services.desktopManager.gnome.enable;
 
   networking.hostName = "ylp-w00";
   networking.useDHCP = false;

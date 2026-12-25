@@ -165,7 +165,9 @@ EDID strings on the built-in DSI panel through a Shell 51.1 overlay.
 It also imports [content-adaptive backlight control](../nixos/desktop/cabl.nix)
 with `Medium` enabled by default. Use `services.ylp-cabl.enable = false;`
 to keep manual brightness alone. This desktop module requires the integrated
-native panel and the paired backlight driver. The minimal preview omits it.
+native panel and the paired backlight driver. The [example configuration](../nixos/configuration.nix)
+enables the service automatically when `services.desktopManager.gnome.enable`
+is true. The headless preview starts neither brightness service.
 The controller uses `/dev/ylp-cabl` only during an unlocked graphical user
 session. Closing it restores the manual request on a lit panel.
 

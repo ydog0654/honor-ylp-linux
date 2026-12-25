@@ -1,0 +1,655 @@
+diff --git a/drivers/media/platform/qcom/iris/iris_buffer.c b/drivers/media/platform/qcom/iris/iris_buffer.c
+index 428a3deb453513a8639fdc02d550f56329a8b465..81f39af144bc7611fcbf2bca6db4624682a452a7 100644
+--- a/drivers/media/platform/qcom/iris/iris_buffer.c
++++ b/drivers/media/platform/qcom/iris/iris_buffer.c
+@@ -11,6 +11,8 @@
+ #include "iris_power.h"
+ #include "iris_vpu_buffer.h"
+ 
++#define IRIS_MAX_RETIRED_DPBS		(2 * VIDEO_MAX_FRAME)
++
+ #define PIXELS_4K 4096
+ #define MAX_WIDTH 4096
+ #define MAX_HEIGHT 2304
+@@ -641,6 +643,25 @@ void iris_destroy_internal_buffer(struct iris_inst *inst, struct iris_buffer *bu
+ 	kfree(buffer);
+ }
+ 
++void iris_retire_dpb(struct iris_inst *inst, struct iris_buffer *buffer)
++{
++	list_move_tail(&buffer->list, &inst->retired_dpbs);
++
++	/* Bound repeated restarts without evicting a live DMA reference. */
++	if (list_count_nodes(&inst->retired_dpbs) > IRIS_MAX_RETIRED_DPBS) {
++		iris_inst_change_state(inst, IRIS_INST_ERROR);
++		iris_vb2_queue_error(inst);
++	}
++}
++
++void iris_free_retired_dpbs(struct iris_inst *inst)
++{
++	struct iris_buffer *buf, *next;
++
++	list_for_each_entry_safe(buf, next, &inst->retired_dpbs, list)
++		iris_destroy_internal_buffer(inst, buf);
++}
++
+ static int iris_destroy_internal_buffers(struct iris_inst *inst, u32 plane, bool force)
+ {
+ 	struct iris_buffer *buf, *next;
+@@ -673,6 +694,8 @@ static int iris_destroy_internal_buffers(struct iris_inst *inst, u32 plane, bool
+ 
+ 		list_for_each_entry_safe(buf, next, &buffers->list, list)
+ 			iris_destroy_internal_buffer(inst, buf);
++
++		iris_free_retired_dpbs(inst);
+ 	}
+ 
+ 	return 0;
+@@ -901,7 +924,8 @@ int iris_vb2_buffer_done(struct iris_inst *inst, struct iris_buffer *buf)
+ 	}
+ 
+ 	if (vbuf->flags & V4L2_BUF_FLAG_LAST) {
+-		if (!v4l2_m2m_has_stopped(m2m_ctx)) {
++		if (!(inst->sub_state & IRIS_INST_SUB_DRC_LAST) &&
++		    !v4l2_m2m_has_stopped(m2m_ctx)) {
+ 			const struct v4l2_event ev = { .type = V4L2_EVENT_EOS };
+ 
+ 			v4l2_event_queue_fh(&inst->fh, &ev);
+diff --git a/drivers/media/platform/qcom/iris/iris_buffer.h b/drivers/media/platform/qcom/iris/iris_buffer.h
+index 09f516420d23c2a2916daea8ef088e4208037223..2c91809928428f66be4e4f2fa1e9432d6eaec08d 100644
+--- a/drivers/media/platform/qcom/iris/iris_buffer.h
++++ b/drivers/media/platform/qcom/iris/iris_buffer.h
+@@ -114,6 +114,8 @@ int iris_create_internal_buffers(struct iris_inst *inst, u32 plane);
+ int iris_queue_internal_buffers(struct iris_inst *inst, u32 plane);
+ int iris_queue_internal_deferred_buffers(struct iris_inst *inst, enum iris_buffer_type buffer_type);
+ void iris_destroy_internal_buffer(struct iris_inst *inst, struct iris_buffer *buffer);
++void iris_retire_dpb(struct iris_inst *inst, struct iris_buffer *buffer);
++void iris_free_retired_dpbs(struct iris_inst *inst);
+ int iris_destroy_all_internal_buffers(struct iris_inst *inst, u32 plane);
+ int iris_destroy_dequeued_internal_buffers(struct iris_inst *inst, u32 plane);
+ int iris_alloc_and_queue_persist_bufs(struct iris_inst *inst, enum iris_buffer_type buf_type);
+diff --git a/drivers/media/platform/qcom/iris/iris_hfi_common.c b/drivers/media/platform/qcom/iris/iris_hfi_common.c
+index b9d8fad644029f71245dd9589d9407fbca2ce9d8..7ae37bea0f0f43bda66f406e3b3f2f59b00f18b6 100644
+--- a/drivers/media/platform/qcom/iris/iris_hfi_common.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_common.c
+@@ -176,7 +176,6 @@ int iris_hfi_pm_suspend(struct iris_core *core)
+ int iris_hfi_pm_resume(struct iris_core *core)
+ {
+ 	const struct vpu_ops *vpu_ops = core->iris_platform_data->vpu_ops;
+-	const struct iris_hfi_sys_ops *ops = core->hfi_sys_ops;
+ 	int ret, err;
+ 
+ 	ret = iris_vpu_power_on(core);
+@@ -198,10 +197,6 @@ int iris_hfi_pm_resume(struct iris_core *core)
+ 	if (vpu_ops->disable_arp)
+ 		vpu_ops->disable_arp(core);
+ 
+-	ret = ops->sys_interframe_powercollapse(core);
+-	if (ret)
+-		goto err_suspend_hw;
+-
+ 	iris_vpu4x_arm_irq(core);
+ 	return 0;
+ 
+diff --git a/drivers/media/platform/qcom/iris/iris_hfi_gen1_response.c b/drivers/media/platform/qcom/iris/iris_hfi_gen1_response.c
+index d9d92a28f91874c1a3388104c75791840d120c14..f57cd6bee965559033a48a57b2f4569355d4a6e4 100644
+--- a/drivers/media/platform/qcom/iris/iris_hfi_gen1_response.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_gen1_response.c
+@@ -167,6 +167,7 @@ static void iris_hfi_gen1_read_changed_params(struct iris_inst *inst,
+ 		dev_err(core->dev, "unsupported content, bit depth: %x, pic_struct = %x\n",
+ 			event.bit_depth, event.pic_struct);
+ 		iris_inst_change_state(inst, IRIS_INST_ERROR);
++		iris_vb2_queue_error(inst);
+ 	}
+ }
+ 
+diff --git a/drivers/media/platform/qcom/iris/iris_hfi_gen2.c b/drivers/media/platform/qcom/iris/iris_hfi_gen2.c
+index 79bbd06ef8d2be11582a6b81da3104b6273f7250..3990e656261721c93e42261a4eb1115cec201a21 100644
+--- a/drivers/media/platform/qcom/iris/iris_hfi_gen2.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_gen2.c
+@@ -999,16 +999,6 @@ static const struct platform_inst_fw_cap inst_fw_cap_sm8550_dec[] = {
+ 		.flags = CAP_FLAG_OUTPUT_PORT | CAP_FLAG_MENU,
+ 		.set = iris_set_u32_enum,
+ 	},
+-	{
+-		.cap_id = TIER_AV1,
+-		.min = 0,
+-		.max = 1,
+-		.step_or_mask = 1,
+-		.value = 0,
+-		.hfi_id = HFI_PROP_TIER,
+-		.flags = CAP_FLAG_INPUT_PORT,
+-		.set = iris_set_u32,
+-	},
+ 	{
+ 		.cap_id = DRAP,
+ 		.min = 0,
+@@ -1856,7 +1846,6 @@ static const u32 sm8550_vdec_input_config_param_av1[] = {
+ 	HFI_PROP_BUFFER_FW_MIN_OUTPUT_COUNT,
+ 	HFI_PROP_PROFILE,
+ 	HFI_PROP_LEVEL,
+-	HFI_PROP_TIER,
+ 	HFI_PROP_AV1_FILM_GRAIN_PRESENT,
+ 	HFI_PROP_AV1_SUPER_BLOCK_ENABLED,
+ 	HFI_PROP_SIGNAL_COLOR_INFO,
+diff --git a/drivers/media/platform/qcom/iris/iris_hfi_gen2.h b/drivers/media/platform/qcom/iris/iris_hfi_gen2.h
+index b637621f290d04299fab5381e62a2416fb082101..5e98a2073684c3949c97e376a4c732956b1b6210 100644
+--- a/drivers/media/platform/qcom/iris/iris_hfi_gen2.h
++++ b/drivers/media/platform/qcom/iris/iris_hfi_gen2.h
+@@ -21,7 +21,8 @@ struct iris_core;
+  * @ipsc_properties_set: boolean to set ipsc properties to fw
+  * @opsc_properties_set: boolean to set opsc properties to fw
+  * @open_id: packet number of an outstanding system-level OPEN
+- * @output_stopping: capture STOP command is awaiting its response
++ * @output_stopping: a port STOP is pending, suppress RAW recycling
++ * @src_change_pending: streaming sequence change awaits PSC_LAST or STOP
+  * @hfi_frame_info: structure of frame info
+  * @src_subcr_params: subscription params to fw on input port
+  * @dst_subcr_params: subscription params to fw on output port
+@@ -33,6 +34,7 @@ struct iris_inst_hfi_gen2 {
+ 	bool				opsc_properties_set;
+ 	u32				open_id;
+ 	bool				output_stopping;
++	bool				src_change_pending;
+ 	struct iris_hfi_frame_info	hfi_frame_info;
+ 	struct hfi_subscription_params	src_subcr_params;
+ 	struct hfi_subscription_params	dst_subcr_params;
+diff --git a/drivers/media/platform/qcom/iris/iris_hfi_gen2_command.c b/drivers/media/platform/qcom/iris/iris_hfi_gen2_command.c
+index ddf5760e5a53c2312566f7ce83eee304ad4b0432..0e70a2fb3e5ae6bd38b648386484bf5e6501af74 100644
+--- a/drivers/media/platform/qcom/iris/iris_hfi_gen2_command.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_gen2_command.c
+@@ -6,6 +6,7 @@
+ #include <linux/bitfield.h>
+ 
+ #include "iris_hfi_gen2.h"
++#include "iris_vdec.h"
+ #include "iris_hfi_gen2_packet.h"
+ #include "iris_resources.h"
+ 
+@@ -580,8 +581,7 @@ static int iris_hfi_gen2_set_tier(struct iris_inst *inst, u32 plane)
+ {
+ 	u32 port = iris_hfi_gen2_get_port(inst, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+ 	struct iris_inst_hfi_gen2 *inst_hfi_gen2 = to_iris_inst_hfi_gen2(inst);
+-	u32 tier_cap = (inst->codec == V4L2_PIX_FMT_AV1) ? TIER_AV1 : TIER;
+-	u32 tier = inst->fw_caps[tier_cap].value;
++	u32 tier = inst->fw_caps[TIER].value;
+ 
+ 	inst_hfi_gen2->src_subcr_params.tier = tier;
+ 
+@@ -646,6 +646,7 @@ static int iris_hfi_gen2_session_set_config_params(struct iris_inst *inst, u32 p
+ {
+ 	const struct iris_firmware_data *fdata = inst->core->iris_firmware_data;
+ 	u32 config_params_size = 0, i, j;
++	bool input = inst->domain == DECODER && V4L2_TYPE_IS_OUTPUT(plane);
+ 	const u32 *config_params = NULL;
+ 	int ret;
+ 
+@@ -670,6 +671,11 @@ static int iris_hfi_gen2_session_set_config_params(struct iris_inst *inst, u32 p
+ 		{HFI_PROP_AV1_SUPER_BLOCK_ENABLED,    iris_hfi_gen2_set_super_block            },
+ 	};
+ 
++	/* A seek retains parsed properties. S_FMT can replace them between GOPs. */
++	if (input && to_iris_inst_hfi_gen2(inst)->ipsc_properties_set &&
++	    !inst->input_format_dirty)
++		return 0;
++
+ 	if (inst->domain == DECODER) {
+ 		if (V4L2_TYPE_IS_OUTPUT(plane)) {
+ 			if (inst->codec == V4L2_PIX_FMT_H264) {
+@@ -715,6 +721,9 @@ static int iris_hfi_gen2_session_set_config_params(struct iris_inst *inst, u32 p
+ 		}
+ 	}
+ 
++	if (input)
++		inst->input_format_dirty = false;
++
+ 	return 0;
+ }
+ 
+@@ -1148,13 +1157,23 @@ static int iris_hfi_gen2_session_stop(struct iris_inst *inst, u32 plane)
+ 		return ret;
+ 
+ 	/* The response wait drops inst->lock, allowing buffers to be returned. */
+-	if (plane == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+-		inst_hfi_gen2->output_stopping = true;
+-
++	inst_hfi_gen2->output_stopping = true;
+ 	ret = iris_wait_for_session_response(inst, false);
++	inst_hfi_gen2->output_stopping = false;
++	if (ret || inst->state == IRIS_INST_ERROR)
++		return ret;
++
++	if (V4L2_TYPE_IS_OUTPUT(plane) || inst->state == IRIS_INST_OUTPUT_STREAMING)
++		iris_free_retired_dpbs(inst);
+ 
+-	if (plane == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+-		inst_hfi_gen2->output_stopping = false;
++	/* RAW STOP can replace PSC_LAST when userspace seeks during DRC. */
++	if (V4L2_TYPE_IS_CAPTURE(plane) && (inst->sub_state & IRIS_INST_SUB_DRC) &&
++	    !(inst->sub_state & IRIS_INST_SUB_DRC_LAST))
++		ret = iris_inst_sub_state_change_drc_last(inst);
++	if (!ret && inst_hfi_gen2->src_change_pending) {
++		inst_hfi_gen2->src_change_pending = false;
++		iris_vdec_src_change(inst);
++	}
+ 
+ 	return ret;
+ }
+@@ -1397,6 +1416,7 @@ static struct iris_inst *iris_hfi_gen2_get_instance(void)
+ 		return NULL;
+ 
+ 	out->inst.hfi_session_ops = &iris_hfi_gen2_session_ops;
++	out->inst.defer_capture_setup = true;
+ 
+ 	return &out->inst;
+ }
+diff --git a/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c b/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c
+index 11a7b0ebed8f6777945ff440ac999dc269a9bf30..544e8bcc507748dfb3aa2f28ecef9f2af141e297 100644
+--- a/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c
+@@ -447,6 +447,11 @@ static int iris_hfi_gen2_handle_output_buffer(struct iris_inst *inst,
+ 
+ 	buf->flags = iris_hfi_gen2_get_driver_buffer_flags(inst, hfi_buffer->flags);
+ 
++	if (inst->domain == DECODER && !(buf->flags & V4L2_BUF_FLAG_ERROR) &&
++	    (inst_hfi_gen2->hfi_frame_info.picture_type &
++	     (HFI_GEN2_PICTURE_IDR | HFI_GEN2_PICTURE_CRA | HFI_GEN2_PICTURE_BLA)))
++		iris_free_retired_dpbs(inst);
++
+ 	if (inst->domain == DECODER &&
+ 	    inst_hfi_gen2->hfi_frame_info.picture_type & HFI_GEN2_PICTURE_NOSHOW) {
+ 		/* A hidden reference picture is neither a display frame nor an error. */
+@@ -459,6 +464,8 @@ static int iris_hfi_gen2_handle_output_buffer(struct iris_inst *inst,
+ 
+ 	if (!buf->data_size && inst->state == IRIS_INST_STREAMING &&
+ 	    !(buf->flags & V4L2_BUF_FLAG_LAST)) {
++		if (inst->domain == DECODER && !(buf->flags & V4L2_BUF_FLAG_ERROR))
++			return iris_hfi_gen2_requeue_output_buffer(inst, buf);
+ 		buf->flags |= V4L2_BUF_FLAG_ERROR;
+ 	}
+ 
+@@ -521,6 +528,15 @@ static int iris_hfi_gen2_handle_release_internal_buffer(struct iris_inst *inst,
+ 
+ 	buf->attr &= ~BUF_ATTR_QUEUED;
+ 
++	/* A RAW port return is not a release fence. Inter frames may still
++	 * reference the old layout across a resize.
++	 */
++	if (buf_type == BUF_DPB && inst->domain == DECODER &&
++	    !(buffer->flags & HFI_BUF_FW_FLAG_RELEASE_DONE)) {
++		iris_retire_dpb(inst, buf);
++		return 0;
++	}
++
+ 	iris_destroy_internal_buffer(inst, buf);
+ 
+ 	return 0;
+@@ -563,10 +579,8 @@ static int iris_hfi_gen2_handle_session_buffer(struct iris_inst *inst,
+ 	if (pkt->payload_info == HFI_PAYLOAD_NONE)
+ 		return 0;
+ 
+-	if (!iris_hfi_gen2_validate_packet_payload(pkt)) {
+-		iris_inst_change_state(inst, IRIS_INST_ERROR);
+-		return 0;
+-	}
++	if (!iris_hfi_gen2_validate_packet_payload(pkt))
++		return -EINVAL;
+ 
+ 	buffer = (struct iris_hfi_buffer *)((u8 *)pkt + sizeof(*pkt));
+ 	if (!iris_hfi_gen2_is_valid_hfi_buffer_type(buffer->type))
+@@ -602,10 +616,8 @@ static int iris_hfi_gen2_handle_session_drain(struct iris_inst *inst,
+ {
+ 	int ret = 0;
+ 
+-	if (!(pkt->flags & HFI_FW_FLAGS_SUCCESS)) {
+-		iris_inst_change_state(inst, IRIS_INST_ERROR);
+-		return 0;
+-	}
++	if (!(pkt->flags & HFI_FW_FLAGS_SUCCESS))
++		return -EIO;
+ 
+ 	if (inst->sub_state & IRIS_INST_SUB_DRAIN)
+ 		ret = iris_inst_change_sub_state(inst, 0, IRIS_INST_SUB_INPUT_PAUSE);
+@@ -719,6 +731,7 @@ static void iris_hfi_gen2_read_input_subcr_params(struct iris_inst *inst)
+ 		dev_err(core->dev, "unsupported content, bit depth: %x, pic_struct = %x\n",
+ 			subsc_params.bit_depth, subsc_params.coded_frames);
+ 		iris_inst_change_state(inst, IRIS_INST_ERROR);
++		iris_vb2_queue_error(inst);
+ 	}
+ 
+ 	if (inst->codec == V4L2_PIX_FMT_AV1) {
+@@ -736,19 +749,62 @@ static void iris_hfi_gen2_read_input_subcr_params(struct iris_inst *inst)
+ 	dst_q->min_reqbufs_allocation = inst->buffers[BUF_OUTPUT].min_count;
+ }
+ 
++static bool iris_hfi_gen2_capture_fits(struct iris_inst *inst,
++				       const struct v4l2_pix_format_mplane *old_ip,
++				       const struct v4l2_pix_format_mplane *old_op,
++				       const struct iris_hfi_rect_desc *old_crop)
++{
++	const struct v4l2_pix_format_mplane *ip = &inst->fmt_src->fmt.pix_mp;
++	const struct v4l2_pix_format_mplane *op = &inst->fmt_dst->fmt.pix_mp;
++	struct vb2_queue *dst_q = v4l2_m2m_get_dst_vq(inst->m2m_ctx);
++	u32 align = inst->codec == V4L2_PIX_FMT_HEVC ? 32 : 16;
++
++	return inst->state != IRIS_INST_ERROR &&
++		ALIGN(ip->width, align) == ALIGN(old_ip->width, align) &&
++		ALIGN(ip->height, align) == ALIGN(old_ip->height, align) &&
++		op->pixelformat == old_op->pixelformat &&
++		op->width == old_op->width && op->height == old_op->height &&
++		op->plane_fmt[0].bytesperline == old_op->plane_fmt[0].bytesperline &&
++		op->plane_fmt[0].sizeimage <= old_op->plane_fmt[0].sizeimage &&
++		op->colorspace == old_op->colorspace &&
++		op->xfer_func == old_op->xfer_func &&
++		op->ycbcr_enc == old_op->ycbcr_enc &&
++		op->quantization == old_op->quantization &&
++		inst->crop.left == old_crop->left && inst->crop.top == old_crop->top &&
++		inst->crop.width == old_crop->width && inst->crop.height == old_crop->height &&
++		vb2_get_num_buffers(dst_q) >= inst->buffers[BUF_OUTPUT].min_count;
++}
++
+ static int iris_hfi_gen2_handle_src_change(struct iris_inst *inst,
+ 					   struct iris_hfi_packet *pkt)
+ {
++	struct v4l2_pix_format_mplane old_ip = inst->fmt_src->fmt.pix_mp;
++	struct v4l2_pix_format_mplane old_op = inst->fmt_dst->fmt.pix_mp;
++	struct iris_hfi_rect_desc old_crop = inst->crop;
+ 	int ret;
+ 
+ 	if (pkt->port != HFI_PORT_BITSTREAM)
+ 		return 0;
+ 
++	inst->first_ipsc_received = true;
++
+ 	ret = iris_inst_sub_state_change_drc(inst);
+ 	if (ret)
+ 		return ret;
+ 
+ 	iris_hfi_gen2_read_input_subcr_params(inst);
++	if (inst->state == IRIS_INST_ERROR)
++		return -EINVAL;
++
++	if (inst->capture_setup_pending &&
++	    iris_hfi_gen2_capture_fits(inst, &old_ip, &old_op, &old_crop))
++		return iris_vdec_setup_pending_capture(inst);
++
++	if ((inst->sub_state & IRIS_INST_SUB_DRC) && inst->state == IRIS_INST_STREAMING) {
++		to_iris_inst_hfi_gen2(inst)->src_change_pending = true;
++		return 0;
++	}
++
+ 	iris_vdec_src_change(inst);
+ 
+ 	return 0;
+@@ -1043,6 +1099,9 @@ static int iris_hfi_gen2_handle_session_response(struct iris_core *core,
+ 			err = range[i].handle(inst, packet);
+ 			if (err) {
+ 				ret = ret ?: err;
++				/* STOP/CLOSE and session errors already woke the queues. */
++				if (!reply && inst->state != IRIS_INST_ERROR)
++					iris_vb2_queue_error(inst);
+ 				iris_inst_change_state(inst, IRIS_INST_ERROR);
+ 			}
+ 		}
+@@ -1051,6 +1110,13 @@ static int iris_hfi_gen2_handle_session_response(struct iris_core *core,
+ 	if (dequeue)
+ 		iris_hfi_gen2_handle_dequeue_buffers(inst);
+ 
++	/* Both the INFO and BUFFER forms of PSC_LAST end the old sequence. */
++	if (!ret && inst_hfi_gen2->src_change_pending &&
++	    (inst->sub_state & IRIS_INST_SUB_DRC_LAST)) {
++		inst_hfi_gen2->src_change_pending = false;
++		iris_vdec_src_change(inst);
++	}
++
+ 	mutex_unlock(&inst->lock);
+ 	iris_inst_put(inst);
+ 
+diff --git a/drivers/media/platform/qcom/iris/iris_instance.h b/drivers/media/platform/qcom/iris/iris_instance.h
+index 37972e82b9248256fbdfac99f3fda1365f02360d..9d5ce89d7787613502a4c899afd6b2f2a823102a 100644
+--- a/drivers/media/platform/qcom/iris/iris_instance.h
++++ b/drivers/media/platform/qcom/iris/iris_instance.h
+@@ -47,6 +47,11 @@ struct iris_hfi_session_ops;
+  * @flush_responses_pending: counter to track number of pending flush responses
+  * @fw_caps: array of supported instance firmware capabilities
+  * @buffers: array of different iris buffers
++ * @retired_dpbs: DPBs returned by the firmware that it may still read as references
++ * @defer_capture_setup: firmware requires parsed headers before RAW setup
++ * @first_ipsc_received: input sequence parameters are available
++ * @capture_setup_pending: VB2 started CAPTURE before the first sequence
++ * @input_format_dirty: client replaced the decoder bitstream format
+  * @fw_min_count: minimnum count of buffers needed by fw
+  * @state: instance state
+  * @sub_state: instance sub state
+@@ -109,6 +114,11 @@ struct iris_inst {
+ 	u32				flush_responses_pending;
+ 	struct platform_inst_fw_cap	fw_caps[INST_FW_CAP_MAX];
+ 	struct iris_buffers		buffers[BUF_TYPE_MAX];
++	struct list_head		retired_dpbs;
++	bool				defer_capture_setup;
++	bool				first_ipsc_received;
++	bool				capture_setup_pending;
++	bool				input_format_dirty;
+ 	u32				fw_min_count;
+ 	enum iris_inst_state		state;
+ 	enum iris_inst_sub_state	sub_state;
+diff --git a/drivers/media/platform/qcom/iris/iris_platform_common.h b/drivers/media/platform/qcom/iris/iris_platform_common.h
+index 9f5e7925b35d6e3ac39d9cef1555a01e5f872268..45d51c2a07cfd0836f4dfe8c88a0d9d0bc479414 100644
+--- a/drivers/media/platform/qcom/iris/iris_platform_common.h
++++ b/drivers/media/platform/qcom/iris/iris_platform_common.h
+@@ -139,7 +139,6 @@ enum platform_inst_fw_cap_type {
+ 	LEVEL_VP9,
+ 	PROFILE_AV1,
+ 	LEVEL_AV1,
+-	TIER_AV1,
+ 	DRAP,
+ 	FILM_GRAIN,
+ 	SUPER_BLOCK,
+diff --git a/drivers/media/platform/qcom/iris/iris_state.c b/drivers/media/platform/qcom/iris/iris_state.c
+index 5552725c614ea2e336e254898270302fafa646c3..9df7e210e01d9a016ef5a72c4ef201bfeb36115c 100644
+--- a/drivers/media/platform/qcom/iris/iris_state.c
++++ b/drivers/media/platform/qcom/iris/iris_state.c
+@@ -230,6 +230,14 @@ int iris_inst_sub_state_change_pause(struct iris_inst *inst, u32 plane)
+ 	enum iris_inst_sub_state set_sub_state;
+ 
+ 	if (V4L2_TYPE_IS_OUTPUT(plane)) {
++		/* A confirmed decoder bitstream STOP cancels a drain. RAW may
++		 * still return the last picture of a pending resolution change.
++		 */
++		if (inst->domain == DECODER)
++			return iris_inst_change_sub_state(inst, IRIS_INST_SUB_DRAIN |
++							  IRIS_INST_SUB_DRAIN_LAST,
++							  IRIS_INST_SUB_INPUT_PAUSE);
++
+ 		if (inst->sub_state & IRIS_INST_SUB_DRC &&
+ 		    !(inst->sub_state & IRIS_INST_SUB_DRC_LAST))
+ 			return -EINVAL;
+@@ -263,6 +271,10 @@ bool iris_allow_cmd(struct iris_inst *inst, u32 cmd)
+ 	struct vb2_queue *src_q = v4l2_m2m_get_src_vq(inst->m2m_ctx);
+ 	struct vb2_queue *dst_q = v4l2_m2m_get_dst_vq(inst->m2m_ctx);
+ 
++	if (inst->state == IRIS_INST_ERROR || READ_ONCE(inst->core_error) ||
++	    inst->session_closing || !inst->session_active)
++		return false;
++
+ 	if (cmd == V4L2_DEC_CMD_START || cmd == V4L2_ENC_CMD_START) {
+ 		if (vb2_is_streaming(src_q) || vb2_is_streaming(dst_q))
+ 			if (iris_drc_pending(inst) || iris_drain_pending(inst))
+diff --git a/drivers/media/platform/qcom/iris/iris_utils.c b/drivers/media/platform/qcom/iris/iris_utils.c
+index 253eae3567e0062fbf357a7569d9ded67dd1c7bc..25ab7889c989d01342e039ea0009e2dc44c58a62 100644
+--- a/drivers/media/platform/qcom/iris/iris_utils.c
++++ b/drivers/media/platform/qcom/iris/iris_utils.c
+@@ -84,7 +84,15 @@ int iris_wait_for_session_response(struct iris_inst *inst, bool is_flush)
+ 
+ 	/* A matching reply may have won the lock after the timer expired. */
+ 	if (!ret && !try_wait_for_completion(done)) {
++		struct iris_core *core = inst->core;
++
+ 		iris_inst_change_state(inst, IRIS_INST_ERROR);
++		guard(mutex)(&core->lock);
++		/* Recovery invalidates every old session under this same lock. */
++		if (core->state == IRIS_CORE_INIT && !inst->core_error) {
++			dev_err(core->dev, "session %u response timed out\n", inst->session_id);
++			iris_core_error_locked(core);
++		}
+ 		return -ETIMEDOUT;
+ 	}
+ 
+diff --git a/drivers/media/platform/qcom/iris/iris_vb2.c b/drivers/media/platform/qcom/iris/iris_vb2.c
+index ea2b604d3a80ba17406c4cd76adeef6107f42c28..a576746851a81758ea18e7ca5d3320feedf170a1 100644
+--- a/drivers/media/platform/qcom/iris/iris_vb2.c
++++ b/drivers/media/platform/qcom/iris/iris_vb2.c
+@@ -163,6 +163,32 @@ int iris_vb2_queue_setup(struct vb2_queue *q,
+ 	return ret;
+ }
+ 
++/* Called from the threaded IRQ with inst->lock held. Never wait for STOP
++ * here. Keep any active port owned until streamoff/close confirms quiescence.
++ */
++int iris_vdec_setup_pending_capture(struct iris_inst *inst)
++{
++	struct v4l2_m2m_buffer *buffer;
++	int ret;
++
++	v4l2_m2m_for_each_dst_buf(inst->m2m_ctx, buffer)
++		if (vb2_plane_size(&buffer->vb.vb2_buf, 0) < inst->buffers[BUF_OUTPUT].size)
++			return -EINVAL;
++
++	inst->capture_setup_pending = false;
++	ret = iris_check_session_supported(inst);
++	if (!ret)
++		ret = iris_set_properties(inst, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
++	if (!ret)
++		ret = iris_vdec_streamon_output(inst);
++	if (!ret)
++		ret = iris_queue_internal_deferred_buffers(inst, BUF_DPB);
++	if (!ret)
++		ret = iris_queue_deferred_buffers(inst, BUF_OUTPUT);
++
++	return ret;
++}
++
+ int iris_vb2_start_streaming(struct vb2_queue *q, unsigned int count)
+ {
+ 	enum iris_buffer_type buf_type;
+@@ -191,6 +217,13 @@ int iris_vb2_start_streaming(struct vb2_queue *q, unsigned int count)
+ 	if (ret)
+ 		goto return_buffers;
+ 
++	if (inst->domain == DECODER && V4L2_TYPE_IS_CAPTURE(q->type) &&
++	    inst->defer_capture_setup && !inst->first_ipsc_received) {
++		inst->capture_setup_pending = true;
++		mutex_unlock(&inst->lock);
++		return 0;
++	}
++
+ 	/* A rejected property precedes ownership of buffers on this port.
+ 	 * Keep the other port alive and let a new STREAMON configure this one.
+ 	 */
+@@ -320,7 +353,10 @@ void iris_vb2_buf_queue(struct vb2_buffer *vb2)
+ 
+ 	mutex_lock(&inst->lock);
+ 	if (inst->state == IRIS_INST_ERROR || READ_ONCE(inst->core_error)) {
+-		ret = -EBUSY;
++		if (vb2_start_streaming_called(vb2->vb2_queue))
++			ret = -EBUSY;
++		else
++			v4l2_m2m_buf_queue(inst->m2m_ctx, vbuf);
+ 		goto exit;
+ 	}
+ 
+@@ -334,7 +370,8 @@ void iris_vb2_buf_queue(struct vb2_buffer *vb2)
+ 		goto exit;
+ 	}
+ 
+-	if (!inst->last_buffer_dequeued && V4L2_TYPE_IS_CAPTURE(vb2->vb2_queue->type)) {
++	if (!inst->last_buffer_dequeued && V4L2_TYPE_IS_CAPTURE(vb2->vb2_queue->type) &&
++	    vb2_is_streaming(vb2->vb2_queue)) {
+ 		if ((inst->sub_state & IRIS_INST_SUB_DRC &&
+ 		     inst->sub_state & IRIS_INST_SUB_DRC_LAST) ||
+ 		    (inst->sub_state & IRIS_INST_SUB_DRAIN &&
+@@ -344,7 +381,8 @@ void iris_vb2_buf_queue(struct vb2_buffer *vb2)
+ 			vbuf->field = V4L2_FIELD_NONE;
+ 			vb2_set_plane_payload(vb2, 0, 0);
+ 			v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_DONE);
+-			if (!v4l2_m2m_has_stopped(m2m_ctx)) {
++			if (!(inst->sub_state & IRIS_INST_SUB_DRC_LAST) &&
++			    !v4l2_m2m_has_stopped(m2m_ctx)) {
+ 				v4l2_event_queue_fh(&inst->fh, &eos);
+ 				v4l2_m2m_mark_stopped(m2m_ctx);
+ 			}
+diff --git a/drivers/media/platform/qcom/iris/iris_vdec.c b/drivers/media/platform/qcom/iris/iris_vdec.c
+index db129dbf3012729391edd7c5fd73da32dd676308..0ed0a639c8a6de46702e94f470661fc27bfdb6f3 100644
+--- a/drivers/media/platform/qcom/iris/iris_vdec.c
++++ b/drivers/media/platform/qcom/iris/iris_vdec.c
+@@ -260,6 +260,7 @@ int iris_vdec_s_fmt(struct iris_inst *inst, struct v4l2_format *f)
+ 			return -EINVAL;
+ 
+ 		fmt = inst->fmt_src;
++		inst->input_format_dirty = true;
+ 		fmt->type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+ 		fmt->fmt.pix_mp.pixelformat = f->fmt.pix_mp.pixelformat;
+ 		inst->codec = fmt->fmt.pix_mp.pixelformat;
+@@ -448,7 +449,8 @@ int iris_vdec_qbuf(struct iris_inst *inst, struct vb2_v4l2_buffer *vbuf)
+ 		iris_set_ts_metadata(inst, vbuf);
+ 
+ 	q = v4l2_m2m_get_vq(inst->m2m_ctx, vb2->type);
+-	if (!vb2_is_streaming(q)) {
++	if (!vb2_is_streaming(q) ||
++	    (buf->type == BUF_OUTPUT && inst->capture_setup_pending)) {
+ 		buf->attr |= BUF_ATTR_DEFERRED;
+ 		return 0;
+ 	}
+@@ -523,6 +525,7 @@ int iris_vdec_start_cmd(struct iris_inst *inst)
+ 		return -EBUSY;
+ 	}
+ 
++	inst->last_buffer_dequeued = false;
+ 	return iris_inst_change_sub_state(inst, clear_sub_state, 0);
+ }
+ 
+diff --git a/drivers/media/platform/qcom/iris/iris_vdec.h b/drivers/media/platform/qcom/iris/iris_vdec.h
+index 4dfc98e2db95bde90efdc97dbfce637cb64cb7bc..43b702c6b292e0e7f370d24e93b1f231da53df4e 100644
+--- a/drivers/media/platform/qcom/iris/iris_vdec.h
++++ b/drivers/media/platform/qcom/iris/iris_vdec.h
+@@ -19,6 +19,7 @@ void iris_vdec_src_change(struct iris_inst *inst);
+ int iris_vdec_streamon_input(struct iris_inst *inst);
+ int iris_vdec_streamon_output(struct iris_inst *inst);
+ int iris_vdec_qbuf(struct iris_inst *inst, struct vb2_v4l2_buffer *vbuf);
++int iris_vdec_setup_pending_capture(struct iris_inst *inst);
+ int iris_vdec_start_cmd(struct iris_inst *inst);
+ int iris_vdec_stop_cmd(struct iris_inst *inst);
+ 
+diff --git a/drivers/media/platform/qcom/iris/iris_vidc.c b/drivers/media/platform/qcom/iris/iris_vidc.c
+index a0d118ef4caf2c084d6e47426345f25cd04ffb60..5811b886554dfd7ad46bdb5f3e54add9eaef592e 100644
+--- a/drivers/media/platform/qcom/iris/iris_vidc.c
++++ b/drivers/media/platform/qcom/iris/iris_vidc.c
+@@ -217,6 +217,7 @@ int iris_open(struct file *filp)
+ 	INIT_LIST_HEAD(&inst->buffers[BUF_SCRATCH_2].list);
+ 	INIT_LIST_HEAD(&inst->buffers[BUF_VPSS].list);
+ 	INIT_LIST_HEAD(&inst->buffers[BUF_PARTIAL].list);
++	INIT_LIST_HEAD(&inst->retired_dpbs);
+ 	init_completion(&inst->completion);
+ 	init_completion(&inst->flush_completion);
+ 
+@@ -343,6 +344,7 @@ int iris_close(struct file *filp)
+ 	int ret;
+ 
+ 	mutex_lock(&inst->lock);
++	inst->capture_setup_pending = false;
+ 	ret = iris_session_streamoff(inst, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+ 	if (!ret)
+ 		ret = iris_session_streamoff(inst, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+@@ -390,6 +392,11 @@ static int iris_streamoff(struct file *filp, void *fh, enum v4l2_buf_type type)
+ 	/* VB2 unconditionally takes the buffers back after stop_streaming. */
+ 	if (vb2_start_streaming_called(q)) {
+ 		guard(mutex)(&inst->lock);
++		/* Cancel before dropping the lock for VB2 streamoff: a late
++		 * sequence response must not acquire these buffers for DMA.
++		 */
++		if (V4L2_TYPE_IS_CAPTURE(type))
++			inst->capture_setup_pending = false;
+ 		ret = iris_session_streamoff(inst, type);
+ 		if (ret && !READ_ONCE(inst->remote_stopped) &&
+ 		    (inst->active_ports & BIT(iris_v4l2_type_to_driver(type))))

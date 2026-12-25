@@ -22,7 +22,7 @@ tools/prepare.sh "$work/upstream" "$work/linux"
 An existing Linux Git repository with [the required commit](../kernel/upstream)
 works in place of `"$work/upstream"`. The script archives that commit
 without changing the input checkout. It applies the [series](../kernel/series)
-in file order, copies [the board sources](../board/) and checks all 475
+in file order, copies [the board sources](../board/) and checks all 477
 listed files. Look for `Verified Linux sources`. A missing commit, patch
 error or hash mismatch stops preparation. Use a fresh destination outside
 any Git checkout for each replay.
@@ -192,4 +192,5 @@ with simulated display, audio and power state.
 
 ```sh
 nix-build nixos/tests/gnome-brightness.nix --no-out-link
+nix-instantiate --eval --strict -E 'import ./nixos/tests/cabl-default.nix {}'
 ```

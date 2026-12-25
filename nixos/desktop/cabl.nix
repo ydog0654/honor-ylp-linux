@@ -1,7 +1,8 @@
-{ ... }:
+{ config, lib, ... }:
 {
   imports = [ ./ylp-cabl.nix ];
-  systemd.services.ylp-brightness = {
+  systemd.services.ylp-brightness = lib.mkIf
+    (config.services.desktopManager.gnome.enable || config.services.ylp-cabl.enable) {
     description = "Allow desktop brightness changes on the active YLP panel";
     wantedBy = [ "display-manager.service" ];
     before = [ "display-manager.service" "systemd-backlight@backlight:ylp-panel.service" "sysinit.target" "shutdown.target" ];
