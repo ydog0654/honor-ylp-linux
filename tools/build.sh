@@ -14,10 +14,13 @@ export KBUILD_BUILD_TIMESTAMP='2026-12-15 00:00:00 UTC'
 export LD_LIBRARY_PATH=$(pkg-config --variable=libdir libcrypto)
 args=(-C "$src" O="$out" ARCH=arm64 LLVM=1 CC="$TARGET_CLANG" HOSTCC=cc LOCALVERSION= -j"$(nproc)")
 cp "$root/kernel/preview.config" "$out/.config"
+trace=n
+stats=n
 case "${YLP_TRACE:-0}" in
-  0) trace=n ;;
-  1) trace=y; "$src/scripts/config" --file "$out/.config" -e YLP_SLEEP_TRACE ;;
-  *) echo "YLP_TRACE must be 0 or 1" >&2; exit 2 ;;
+  0) ;;
+  stats) stats=y; "$src/scripts/config" --file "$out/.config" -e YLP_SLEEP_DIAGNOSTICS ;;
+  1) trace=y; stats=y; "$src/scripts/config" --file "$out/.config" -e YLP_SLEEP_TRACE ;;
+  *) echo "YLP_TRACE must be 0, stats or 1" >&2; exit 2 ;;
 esac
 usb=(USB_DWC3_GADGET PHY_QCOM_QMP_COMBO)
 extra=()
@@ -69,6 +72,7 @@ if [[ ${YLP_WAYDROID:-0} == 1 ]]; then
     fi
 fi
 test "$("$src/scripts/config" --file "$out/.config" -s YLP_SLEEP_TRACE)" = "$trace"
+test "$("$src/scripts/config" --file "$out/.config" -s YLP_SLEEP_DIAGNOSTICS)" = "$stats"
 for required in IP_ADVANCED_ROUTER IP_MULTIPLE_TABLES IPV6_MULTIPLE_TABLES FIB_RULES \
     INET_DIAG INET_UDP_DIAG INET_DIAG_DESTROY NET_SCHED NET_CLS_ACT NET_SCH_INGRESS NET_CLS_BPF NET_ACT_BPF \
     BPF_JIT BPF_JIT_DEFAULT_ON ENERGY_MODEL NO_HZ_IDLE CPU_IDLE_GOV_TEO QCOM_ICC_BWMON \

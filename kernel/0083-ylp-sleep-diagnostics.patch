@@ -1,0 +1,481 @@
+diff --git a/drivers/base/power/main.c b/drivers/base/power/main.c
+index 23de39185ddb63730d9724dc7824d91a975fa431..64acae9175c5d23da344a3ef38292531a066575d 100644
+--- a/drivers/base/power/main.c
++++ b/drivers/base/power/main.c
+@@ -914,7 +914,8 @@ static void device_resume_noirq(struct device *dev, pm_message_t state, bool asy
+ 
+ Run:
+ 	error = dpm_run_callback(callback, dev, state, info);
+-	if (ylp_sleep_active() && callback && (error || (dev->driver &&
++	if (ylp_sleep_active() && callback && (error || (IS_ENABLED(CONFIG_YLP_SLEEP_DIAGNOSTICS) &&
++	    dev->driver &&
+ 	    (strstr(dev->driver->name, "soundwire") || strstr(dev->driver->name, "macro") ||
+ 	     strstr(dev->driver->name, "prm") || strstr(dev->driver->name, "wcd")))))
+ 		dev_info(dev, "YLP noirq resume %ps rc=%d\n", callback, error);
+diff --git a/drivers/clk/clk.c b/drivers/clk/clk.c
+index 3fb28b596294a9c9d4281de1313271e52162b4ea..abe96af974e30789dd92d08b1187cf8ddbd32650 100644
+--- a/drivers/clk/clk.c
++++ b/drivers/clk/clk.c
+@@ -474,7 +474,7 @@ static struct clk_core *clk_core_lookup(const char *name)
+ 	return NULL;
+ }
+ 
+-#ifdef CONFIG_YLP_SOC_SLEEP
++#ifdef CONFIG_YLP_SLEEP_DIAGNOSTICS
+ /* Copy CCF references only. Skip a busy sample without waking providers. */
+ void ylp_clk_sample(const char * const *names, struct ylp_clk_count *out, size_t nr)
+ {
+diff --git a/drivers/cpufreq/scmi-cpufreq.c b/drivers/cpufreq/scmi-cpufreq.c
+index 203819b451314ff39dfa7838139c29e67b80383a..dbc162060769bcfcf15507c91fdcb7ef454619b5 100644
+--- a/drivers/cpufreq/scmi-cpufreq.c
++++ b/drivers/cpufreq/scmi-cpufreq.c
+@@ -89,8 +89,9 @@ static int scmi_cpufreq_resume(struct cpufreq_policy *policy)
+ 	}
+ 	atomic_set(&priv->ylp_retry, 1);
+ 	mod_delayed_work(system_freezable_wq, &priv->ylp_work, 0);
+-	pr_info("YLP domain %d resume floor=%u max=%u guard_rc=%d\n",
+-		priv->domain_id, priv->floor_khz, policy->max, ret);
++	if (ret || IS_ENABLED(CONFIG_YLP_SLEEP_DIAGNOSTICS))
++		pr_info("YLP domain %d resume floor=%u max=%u guard_rc=%d\n",
++			priv->domain_id, priv->floor_khz, policy->max, ret);
+ 	/*
+ 	 * Report guard failure to system PM. The SCMI transport needs no
+ 	 * restart. Keep the governor running for recovery: target_index
+diff --git a/drivers/cpuidle/Kconfig.arm b/drivers/cpuidle/Kconfig.arm
+index 308a22b9f9cc3862bb8eb6655f21700d8a4241e4..e4f29a73aa9476252ab8a7c07f531a930ec93eab 100644
+--- a/drivers/cpuidle/Kconfig.arm
++++ b/drivers/cpuidle/Kconfig.arm
+@@ -51,9 +51,18 @@ config YLP_SOC_SLEEP
+ 	  Use WFI for ordinary idle around s2idle on Honor YLP-W00.
+ 	  Keep the dedicated PSCI path and coordinate sensor quiescence.
+ 
++config YLP_SLEEP_DIAGNOSTICS
++	bool "Collect Honor YLP-W00 sleep transition statistics"
++	depends on YLP_SOC_SLEEP
++	help
++	  Collect CPU, clock, RPMh, rail and residency snapshots for board
++	  bring-up. The idle guard, error propagation and /proc/ylp_sleep_result
++	  remain available without these snapshots.
++
+ config YLP_SLEEP_TRACE
+ 	bool "Trace Honor YLP-W00 s2idle transitions"
+ 	depends on YLP_SOC_SLEEP
++	select YLP_SLEEP_DIAGNOSTICS
+ 	help
+ 	  Enable per-CPU event buffers, APSS reports, PCI state probes and
+ 	  sensor stream sampling windows. Leave off for daily use.
+diff --git a/drivers/cpuidle/cpuidle-psci.c b/drivers/cpuidle/cpuidle-psci.c
+index 5c0a4c36ae23c975c89201800deaeb5db9b0d8f4..2ad4c13da66e94b50137c5fab0b1cd6efe02f890 100644
+--- a/drivers/cpuidle/cpuidle-psci.c
++++ b/drivers/cpuidle/cpuidle-psci.c
+@@ -50,6 +50,7 @@ struct psci_cpuidle_domain_state {
+ #ifdef CONFIG_YLP_SOC_SLEEP
+ struct ylp_psci_sample {
+ 	bool rd_failed;
++#ifdef CONFIG_YLP_SLEEP_DIAGNOSTICS
+ 	u64 in, out, sys_in, sys_out;
+ 	u64 first_out, first_sys_in, first_sys_out;
+ 	u64 first_domain, first_cpu;
+@@ -58,6 +59,7 @@ struct ylp_psci_sample {
+ 	u32 state, count, first_failed_state;
+ 	u32 cluster_ok, sys_ok, sys_fail;
+ 	int rc, first_error, sys_error;
++#endif
+ };
+ 
+ static DEFINE_PER_CPU(struct ylp_psci_sample, ylp_psci);
+@@ -68,6 +70,7 @@ void ylp_psci_rd_failed(void)
+ 	__this_cpu_write(ylp_psci.rd_failed, true);
+ }
+ 
++#ifdef CONFIG_YLP_SLEEP_DIAGNOSTICS
+ void ylp_psci_report(void)
+ {
+ 	int cpu;
+@@ -95,6 +98,7 @@ void ylp_psci_report(void)
+ 	}
+ }
+ #endif
++#endif
+ 
+ static DEFINE_PER_CPU_READ_MOSTLY(struct psci_cpuidle_data, psci_cpuidle_data);
+ static DEFINE_PER_CPU(struct psci_cpuidle_domain_state, psci_domain_state);
+@@ -126,7 +130,7 @@ static __cpuidle int __psci_enter_domain_idle_state(struct cpuidle_device *dev,
+ 	u32 state = states[idx];
+ 	bool direct, rejected;
+ 	int ret, domain_rc = 0, cpu_rc;
+-#ifdef CONFIG_YLP_SOC_SLEEP
++#ifdef CONFIG_YLP_SLEEP_DIAGNOSTICS
+ 	struct ylp_psci_sample *first = NULL;
+ #endif
+ 
+@@ -162,7 +166,7 @@ static __cpuidle int __psci_enter_domain_idle_state(struct cpuidle_device *dev,
+ 	trace_psci_domain_idle_enter(dev->cpu, state, s2idle);
+ 	if (s2idle)
+ 		ylp_mark(YLP_IN, state);
+-#ifdef CONFIG_YLP_SOC_SLEEP
++#ifdef CONFIG_YLP_SLEEP_DIAGNOSTICS
+ 	if (s2idle && ylp_sleep_active()) {
+ 		this_cpu_inc(ylp_psci.count);
+ 		this_cpu_write(ylp_psci.state, state);
+@@ -172,7 +176,7 @@ static __cpuidle int __psci_enter_domain_idle_state(struct cpuidle_device *dev,
+ #endif
+ 	ret = psci_cpu_suspend_enter(state);
+ 	rejected = ret != 0;
+-#ifdef CONFIG_YLP_SOC_SLEEP
++#ifdef CONFIG_YLP_SLEEP_DIAGNOSTICS
+ 	if (s2idle && ylp_sleep_active()) {
+ 		struct ylp_psci_sample *s = this_cpu_ptr(&ylp_psci);
+ 
+@@ -231,17 +235,21 @@ static __cpuidle int __psci_enter_domain_idle_state(struct cpuidle_device *dev,
+ 	if (s2idle && !domain_rc)
+ 		ylp_mark(YLP_DOMAIN_UP, state);
+ 	ylp_sleep_count(YLP_DOMAIN_RETURN);
+-#ifdef CONFIG_YLP_SOC_SLEEP
++#ifdef CONFIG_YLP_SLEEP_DIAGNOSTICS
+ 	if (first) {
+ 		first->first_domain = arch_timer_read_counter();
+ 		first->domain_rc = domain_rc;
+ 	}
++#endif
++#ifdef CONFIG_YLP_SOC_SLEEP
+ 	__this_cpu_write(ylp_psci.rd_failed, false);
+ #endif
+ 	cpu_rc = cpu_pm_exit();
+ #ifdef CONFIG_YLP_SOC_SLEEP
+ 	if (!cpu_rc && __this_cpu_read(ylp_psci.rd_failed))
+ 		cpu_rc = -ETIMEDOUT;
++#endif
++#ifdef CONFIG_YLP_SLEEP_DIAGNOSTICS
+ 	if (first) {
+ 		first->first_cpu = arch_timer_read_counter();
+ 		first->cpu_rc = cpu_rc;
+diff --git a/drivers/cpuidle/ylp-sleep.c b/drivers/cpuidle/ylp-sleep.c
+index ec67aa947ddf555ff933da26d0d7ce968942286b..4ae7bb9b5b46bd84d9e8ee00fdbb8e9a83dd69b0 100644
+--- a/drivers/cpuidle/ylp-sleep.c
++++ b/drivers/cpuidle/ylp-sleep.c
+@@ -39,6 +39,7 @@ static int __init ylp_result_init(void)
+ }
+ late_initcall(ylp_result_init);
+ 
++#ifdef CONFIG_YLP_SLEEP_DIAGNOSTICS
+ /* Software users of the enabled USB2, UFS, PCIe and XO paths. */
+ static const char * const ylp_clocks[] = {
+ 	"gcc_cfg_noc_usb3_prim_axi_clk", "gcc_usb30_prim_master_clk",
+@@ -80,6 +81,8 @@ static void ylp_report_clocks(void)
+ 			after[i].prepare, after[i].enable);
+ }
+ 
++#endif
++
+ static atomic_t suspend_error = ATOMIC_INIT(0);
+ static atomic_t resume_error = ATOMIC_INIT(0);
+ 
+@@ -215,6 +218,7 @@ late_initcall(ylp_trace_init);
+ 
+ #endif
+ 
++#ifdef CONFIG_YLP_SLEEP_DIAGNOSTICS
+ struct ylp_apss {
+ 	u32 type, count;
+ 	u64 entered, exited, ticks;
+@@ -352,13 +356,16 @@ struct ylp_counts {
+ };
+ 
+ static DEFINE_PER_CPU(struct ylp_counts, ylp_counts);
++#endif
+ 
+ enum ylp_sleep_phase ylp_phase;
+ 
+ /* Serialized by system_transition_mutex. Drain preselected idle before late. */
+ void ylp_sleep_begin(void)
+ {
++#ifdef CONFIG_YLP_SLEEP_DIAGNOSTICS
+ 	int cpu;
++#endif
+ 
+ 	if (!of_machine_is_compatible("honor,ylp-w00"))
+ 		return;
+@@ -379,6 +386,7 @@ void ylp_sleep_begin(void)
+ 	loop_entries = 0;
+ 	atomic_set(&suspend_error, 0);
+ 	atomic_set(&resume_error, 0);
++#ifdef CONFIG_YLP_SLEEP_DIAGNOSTICS
+ 	for_each_possible_cpu(cpu)
+ 		memset(per_cpu_ptr(&ylp_counts, cpu), 0, sizeof(struct ylp_counts));
+ 	/* Missing, skipped or contended snapshots stay unknown. */
+@@ -387,6 +395,7 @@ void ylp_sleep_begin(void)
+ 	ylp_read_clocks(before);
+ 	ylp_soc_sample("before");
+ 	ylp_apss_sample("before");
++#endif
+ 	WRITE_ONCE(ylp_phase, YLP_PREPARE);
+ 	kick_all_cpus_sync();
+ 	if (IS_ENABLED(CONFIG_YLP_SLEEP_TRACE))
+@@ -398,7 +407,7 @@ void ylp_sleep_stage(enum ylp_sleep_phase phase)
+ 	if (ylp_sleep_active()) {
+ 		if (phase == YLP_LOOP)
+ 			loop_entries++;
+-		if (phase == YLP_RESUME)
++		if (IS_ENABLED(CONFIG_YLP_SLEEP_DIAGNOSTICS) && phase == YLP_RESUME)
+ 			pr_info("YLP restore cycle=%llu loops=%u noirq_start=%llu resume_rc=%d\n",
+ 				ylp_cycle, loop_entries, arch_timer_read_counter(),
+ 				ylp_resume_status());
+@@ -407,6 +416,7 @@ void ylp_sleep_stage(enum ylp_sleep_phase phase)
+ }
+ 
+ /* Called on the local CPU with IRQs disabled. Never print from idle. */
++#ifdef CONFIG_YLP_SLEEP_DIAGNOSTICS
+ void ylp_sleep_count(enum ylp_sleep_event event)
+ {
+ 	enum ylp_sleep_phase phase = READ_ONCE(ylp_phase);
+@@ -473,27 +483,34 @@ static void ylp_report(int error)
+ 		pr_info("YLP sleep ordinary WFI guard released rc=%d\n", error);
+ }
+ 
++#endif
++
+ int ylp_sleep_end(int error)
+ {
+ 	if (!ylp_sleep_active())
+ 		return error;
++#ifdef CONFIG_YLP_SLEEP_DIAGNOSTICS
+ 	ylp_apss_sample("after");
+ 	ylp_soc_sample("after");
++#endif
+ 	error = error ?: ylp_sleep_status();
+ 	WRITE_ONCE(ylp_phase, YLP_OFF);
+ 	kick_all_cpus_sync();
++#ifdef CONFIG_YLP_SLEEP_DIAGNOSTICS
+ 	ylp_psci_report();
+ 	ylp_report_clocks();
+ 	ylp_rpmh_report(ylp_cycle);
+ 	ylp_noirq_report(ylp_cycle);
+ 	ylp_report(error);
++#endif
+ 	mutex_lock(&result_lock);
+ 	last_result.cycle = ylp_cycle;
+ 	last_result.loops = loop_entries;
+ 	last_result.rc = error;
+ 	last_result.resume = atomic_read(&resume_error);
+ 	mutex_unlock(&result_lock);
+-	pr_info("YLP cycle=%llu rc=%d resume_rc=%d\n", ylp_cycle, error,
+-		atomic_read(&resume_error));
++	if (error || IS_ENABLED(CONFIG_YLP_SLEEP_DIAGNOSTICS))
++		pr_info("YLP cycle=%llu rc=%d resume_rc=%d\n", ylp_cycle, error,
++			atomic_read(&resume_error));
+ 	return error;
+ }
+diff --git a/drivers/input/misc/pm8941-pwrkey.c b/drivers/input/misc/pm8941-pwrkey.c
+index 771471c3f574e2432bab5580e864e0677e3cda5d..730a18875e359e9acf47db7e0cde3fe284c63f6e 100644
+--- a/drivers/input/misc/pm8941-pwrkey.c
++++ b/drivers/input/misc/pm8941-pwrkey.c
+@@ -415,7 +415,7 @@ static int ylp_kpdpwr_put_wake(struct pm8941_pwrkey *key)
+ 		key->wake_held = false;
+ 	else
+ 		ylp_resume_error(ret);
+-	if (key->ylp_kpdpwr)
++	if (key->ylp_kpdpwr && (ret || IS_ENABLED(CONFIG_YLP_SLEEP_DIAGNOSTICS)))
+ 		dev_info(key->dev, "YLP pwrkey disable irq=%d rc=%d\n", key->irq, ret);
+ 	return ret;
+ }
+@@ -431,7 +431,7 @@ static int pm8941_pwrkey_suspend(struct device *dev)
+ 		return 0;
+ 
+ 	ret = enable_irq_wake(key->irq);
+-	if (key->ylp_kpdpwr)
++	if (key->ylp_kpdpwr && (ret || IS_ENABLED(CONFIG_YLP_SLEEP_DIAGNOSTICS)))
+ 		dev_info(dev, "YLP pwrkey enable irq=%d rc=%d\n", key->irq, ret);
+ 	if (ret)
+ 		return ret;
+diff --git a/drivers/pmdomain/qcom/rpmhpd.c b/drivers/pmdomain/qcom/rpmhpd.c
+index 61b322b747aa78ddf9eed135b62f9b15ed7273de..58150376c5df6b90b57e70698538fadd85119f82 100644
+--- a/drivers/pmdomain/qcom/rpmhpd.c
++++ b/drivers/pmdomain/qcom/rpmhpd.c
+@@ -1128,6 +1128,7 @@ static int rpmhpd_aggregate_corner(struct rpmhpd *pd, unsigned int corner)
+ }
+ 
+ #if defined(CONFIG_YLP_SOC_SLEEP) && defined(CONFIG_QCOM_RPMHPD)
++#ifdef CONFIG_YLP_SLEEP_DIAGNOSTICS
+ /* One bounded slot per site. Concurrent DPM callbacks can overlap. */
+ struct ylp_noirq_slot {
+ 	atomic_t hits;
+@@ -1216,6 +1217,7 @@ void ylp_noirq_report(u64 cycle)
+ 	}
+ 	memset(ylp_slots, 0, sizeof(ylp_slots));
+ }
++#endif
+ 
+ /*
+  * A failed noirq release can leave the old CX request in genpd while
+diff --git a/drivers/soc/qcom/rpmh-rsc.c b/drivers/soc/qcom/rpmh-rsc.c
+index 6f241072ca073f32c5a8a01d862be5301d8df84e..e96c10b97995d6c31c405038957ba50cc7b2e552 100644
+--- a/drivers/soc/qcom/rpmh-rsc.c
++++ b/drivers/soc/qcom/rpmh-rsc.c
+@@ -497,7 +497,7 @@ static irqreturn_t tcs_tx_done(int irq, void *p)
+ 		/* An uncleared AMC is unsafe for reuse or system collapse. */
+ 		if (!ret)
+ 			clear_bit(i, drv->tcs_in_use);
+-#ifdef CONFIG_YLP_SOC_SLEEP
++#ifdef CONFIG_YLP_SLEEP_DIAGNOSTICS
+ 		if (drv->ylp_observe)
+ 			ylp_rpmh_done(&drv->claims[idx], ret ? NULL : req);
+ #endif
+diff --git a/drivers/soc/qcom/rpmh.c b/drivers/soc/qcom/rpmh.c
+index cdce3935feb54deb8a9621a316dd5997780b2873..8ce2c436c783a1c38711fef6db5676741fbc0ba3 100644
+--- a/drivers/soc/qcom/rpmh.c
++++ b/drivers/soc/qcom/rpmh.c
+@@ -471,8 +471,12 @@ static int is_req_valid(struct cache_req *req)
+  * enable offset.
+  */
+ static const char * const ylp_names[] = {
++#ifdef CONFIG_YLP_SLEEP_DIAGNOSTICS
+ 	"cx.lvl", "mx.lvl", "xo.lvl", "C8A_E0",
+ 	"MC0", "MC4", "SH0", "SH5", "SN0", "SN2", "CN0", "ACV", "SH1",
++#else
++	"MC0", "SH0", "SN0",
++#endif
+ };
+ 
+ struct ylp_vote {
+@@ -484,10 +488,12 @@ struct ylp_vote {
+ };
+ 
+ static struct ylp_vote ylp_live[ARRAY_SIZE(ylp_names)];
++#ifdef CONFIG_YLP_SLEEP_DIAGNOSTICS
+ static struct ylp_vote ylp_saved[ARRAY_SIZE(ylp_names)];
+ static unsigned int ylp_flushes;
+ static int ylp_cpu;
+ static bool ylp_reload;
++#endif
+ static bool ylp_floor_loaded;
+ 
+ void ylp_rpmh_start(struct rsc_drv *drv)
+@@ -520,6 +526,7 @@ static struct ylp_vote *ylp_find_vote(struct ylp_vote *votes, u32 addr)
+ }
+ 
+ /* Under drv->lock, before completion releases the request. */
++#ifdef CONFIG_YLP_SLEEP_DIAGNOSTICS
+ void ylp_rpmh_done(const struct rpmh_rsc_claim *claim, const struct tcs_request *req)
+ {
+ 	int i;
+@@ -557,8 +564,10 @@ static void ylp_batch(const struct tcs_request *msg)
+ 	}
+ }
+ 
++#endif
++
+ /*
+- * Diagnostic for the shared tail of the two SoCCP battery paths. During
++ * Keep the shared tail of the two SoCCP battery paths powered. During
+  * s2idle only, replace an existing zero withdrawal with X=1, Y=0. Keep
+  * the VCD commit and wait bits. The caller restores the cache under the
+  * same lock after capturing the actual words passed to the RSC.
+@@ -591,6 +600,7 @@ static int ylp_sleep_floor(struct rpmh_ctrlr *ctrlr, struct tcs_cmd **held)
+ 	return count;
+ }
+ 
++#ifdef CONFIG_YLP_SLEEP_DIAGNOSTICS
+ /* PRE_OFF owns both locks. Keep the first success, count extra flushes. */
+ static void ylp_capture(struct rpmh_ctrlr *ctrlr, bool reload)
+ {
+@@ -640,9 +650,12 @@ void ylp_rpmh_report(u64 cycle)
+ 	}
+ 	ylp_flushes = 0;
+ }
++#else
++static inline void ylp_capture(struct rpmh_ctrlr *ctrlr, bool reload) { }
++#endif
+ #endif
+ 
+-#if defined(CONFIG_YLP_SOC_SLEEP) && defined(CONFIG_QCOM_RPMHPD)
++#if defined(CONFIG_YLP_SLEEP_DIAGNOSTICS) && defined(CONFIG_QCOM_RPMHPD)
+ /* Only the two scalar ARC addresses. A detached timeout can still own a TCS. */
+ static int ylp_peek_rail(struct rsc_drv *drv, struct ylp_rail *rail)
+ {
+diff --git a/include/linux/ylp_sleep.h b/include/linux/ylp_sleep.h
+index f9d994b24fab431341acd69bc4c7cf4a288f9bbb..84a9b78a3c4f45ab811cecb2256f9de3e125cad6 100644
+--- a/include/linux/ylp_sleep.h
++++ b/include/linux/ylp_sleep.h
+@@ -34,7 +34,7 @@ enum ylp_noirq_step {
+ 
+ struct device;
+ struct generic_pm_domain;
+-#if defined(CONFIG_YLP_SOC_SLEEP) && defined(CONFIG_QCOM_RPMHPD)
++#if defined(CONFIG_YLP_SLEEP_DIAGNOSTICS) && defined(CONFIG_QCOM_RPMHPD)
+ struct ylp_rail {
+ 	u32 addr, request, active, sleep, wake;
+ 	bool valid, needs_sync, known, pending;
+@@ -44,12 +44,16 @@ int ylp_rpmh_peek(struct device *dev, struct ylp_rail *cx, struct ylp_rail *mx,
+ void ylp_noirq_gate(struct generic_pm_domain *pd);
+ void ylp_noirq_mark(enum ylp_noirq_step step, struct device *dev, int rc);
+ void ylp_noirq_report(u64 cycle);
+-int ylp_pcie_sync_cx(void);
+-int ylp_usb_master_mx(bool on);
+ #else
+ static inline void ylp_noirq_gate(struct generic_pm_domain *pd) { }
+ static inline void ylp_noirq_mark(enum ylp_noirq_step step, struct device *dev, int rc) { }
+ static inline void ylp_noirq_report(u64 cycle) { }
++#endif
++
++#if defined(CONFIG_YLP_SOC_SLEEP) && defined(CONFIG_QCOM_RPMHPD)
++int ylp_pcie_sync_cx(void);
++int ylp_usb_master_mx(bool on);
++#else
+ static inline int ylp_pcie_sync_cx(void) { return 0; }
+ static inline int ylp_usb_master_mx(bool on) { return 0; }
+ #endif
+@@ -69,16 +73,7 @@ static __always_inline bool ylp_sleep_active(void)
+ int ylp_ufs_sync_mx(struct device *dev);
+ #endif
+ int ylp_supplier_check(struct device *dev);
+-void ylp_psci_report(void);
+ void ylp_psci_rd_failed(void);
+-struct ylp_clk_count {
+-	int prepare;
+-	int enable;
+-};
+-
+-void ylp_clk_sample(const char * const *names, struct ylp_clk_count *out, size_t nr);
+-void ylp_clk_edge(bool entering);
+-void ylp_rpmh_report(u64 cycle);
+ void ylp_sleep_begin(void);
+ void ylp_sleep_stage(enum ylp_sleep_phase phase);
+ int ylp_sleep_end(int error);
+@@ -86,13 +81,10 @@ void ylp_suspend_error(int error);
+ int ylp_sleep_status(void);
+ void ylp_resume_error(int error);
+ int ylp_resume_status(void);
+-void ylp_sleep_count(enum ylp_sleep_event event);
+-void ylp_sleep_request(u32 state, bool s2idle);
+ #else
+ static inline int ylp_supplier_check(struct device *dev) { return 0; }
+ static inline bool ylp_sleep_active(void) { return false; }
+ static inline void ylp_psci_rd_failed(void) { }
+-static inline void ylp_clk_edge(bool entering) { }
+ static inline void ylp_sleep_begin(void) { }
+ static inline void ylp_sleep_stage(enum ylp_sleep_phase phase) { }
+ static inline int ylp_sleep_end(int error) { return error; }
+@@ -100,6 +92,22 @@ static inline void ylp_suspend_error(int error) { }
+ static inline int ylp_sleep_status(void) { return 0; }
+ static inline void ylp_resume_error(int error) { }
+ static inline int ylp_resume_status(void) { return 0; }
++#endif
++
++#ifdef CONFIG_YLP_SLEEP_DIAGNOSTICS
++void ylp_psci_report(void);
++struct ylp_clk_count {
++	int prepare;
++	int enable;
++};
++
++void ylp_clk_sample(const char * const *names, struct ylp_clk_count *out, size_t nr);
++void ylp_clk_edge(bool entering);
++void ylp_rpmh_report(u64 cycle);
++void ylp_sleep_count(enum ylp_sleep_event event);
++void ylp_sleep_request(u32 state, bool s2idle);
++#else
++static inline void ylp_clk_edge(bool entering) { }
+ static inline void ylp_sleep_count(enum ylp_sleep_event event) { }
+ static inline void ylp_sleep_request(u32 state, bool s2idle) { }
+ #endif

@@ -58,7 +58,7 @@ temporary directory. It also composes the dual-PHY and MCQ sources with
 the RTC overlay. The complete integrated tablet tree includes additional
 display, radio and audio dependencies. A later integrated dual-PHY OTG
 build demonstrated USB Host mass storage at a negotiated 5 Gbps. See
-[hardware results](hardware.md#latest-integrated-daily-use-results-2026-12-24)
+[hardware results](hardware.md#latest-integrated-daily-use-results-2026-12-25)
 for the remaining USB test boundaries. DisplayPort Alt Mode is not enabled.
 
 ## NixOS boundaries
@@ -84,7 +84,7 @@ device-specific data out of the Nix store.
 
 | Helper | Caller and completion condition |
 | --- | --- |
-| [Touch](../nixos/readiness/touch-ready.py) | After a T174 bind, wait for the expected input device and a live stream on the same SPI instance. Report stopped or faulted state. |
+| [Touch](../nixos/readiness/touch-ready.py) | The display manager pulls in `ylp-touch`. It runs after the display manager and SSH without waiting for `graphical.target`. After T174 binds, wait for input registration and a live stream on the same SPI instance. Report stopped or faulted state. |
 | [Refresh](../nixos/readiness/ylp-refresh.py) | A separate optional task can offer 165 Hz to the compositor on a ready 120 Hz panel. An absent or busy mode gate does not change the touch result. |
 | [Sensors](../nixos/readiness/sensor-ready.py) | The integrator supplies event, module setup and readiness callbacks. Check the running ADSP, RPMSG channel identity and a matching compute bank bind before proceeding. |
 | [Capture](../nixos/readiness/mic-ready.sh) | Trigger on the capture PCM device, including coldplug. Wait for the corresponding ALSA status file. Missing capture hardware fails the check. Speaker preflight is a separate step. |
@@ -161,7 +161,14 @@ private. Separate the diagnostic build from timing measurements.
 ## Optional desktop sources
 
 The [GNOME brightness module](../nixos/desktop/brightness.nix) handles missing
-EDID strings on the built-in DSI panel through a Shell 51.1 overlay.
+EDID strings on the built-in DSI panel. It extracts `brightnessManager.js`
+from the GNOME Shell 51.1 binary and supplies fallback strings for missing
+monitor identifiers on save and reload. A literal `org.gnome.Shell@.service`
+drop-in sets only `G_RESOURCE_OVERLAYS`. Preserve the inherited `PATH`:
+the default service tool path hides applications with unqualified `Exec`
+commands. Other Shell versions skip the override; check the upstream
+monitor ID handling before extending it.
+
 It also imports [content-adaptive backlight control](../nixos/desktop/cabl.nix)
 with `Medium` enabled by default. Use `services.ylp-cabl.enable = false;`
 to keep manual brightness alone. This desktop module requires the integrated

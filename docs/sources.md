@@ -8,9 +8,9 @@ patch series, build and verification record.
 | Input | Revision |
 | --- | --- |
 | Linux v7.4 | `87b69755cfd30f028f8f8822a7f1ea88036f7d88` |
-| Linux port main | `2805268106e182336a7f592a09961f3051d4b2aa` |
-| Integration main at export | `7e24d3a2c5781b3a5f3fd1179e143a4feaa13409` |
-| Previous public snapshot | `cce1bbedc2e03386ea8d3844a0fe2d0262495be0` |
+| Linux port main | `d9832d7e89c8a592426983c74147b07fadb66975` |
+| Integration main at export | `093993541cfcb34454ae5cccb7b2b098ed715654` |
+| Previous public snapshot | `d66189d61f3025127b9cd5477b6e8d60dcfbd093` |
 
 The two port hashes identify source snapshots in separate repositories.
 Only the [upstream commit](../kernel/upstream) is needed to build this
@@ -200,10 +200,22 @@ geometry between DRM and the SMMU. DISPCC uses the existing board and
 panel check. The PMK8850 key handshake now has a provider header.
 Clock programming, panel timings and the watchdog sequence are unchanged.
 
+## Optional sleep diagnostics
+
+[0083](../kernel/0083-ylp-sleep-diagnostics.patch) separates detailed CPU,
+clock and RPMh sampling from the suspend path. The default retains the
+idle guard, GIC redistributor failure propagation, shared memory power
+floor and per-cycle result. See [build profiles](build.md#sleep-diagnostics).
+
 ## Public verification
 
-All 81 patches applied against Linux v7.4 and 477 source digests matched.
-The ARM64 preview check compiled dpu_core_perf.o and verified USB, RTC and MCQ device tree wiring.
+All 82 patches applied against Linux v7.4 and 477 source digests matched.
+The default, statistics and tracing ARM64 `check` builds passed the USB,
+RTC and MCQ wiring checks. The PSCI statistics string appeared only in
+the two diagnostic builds. Host tests, minimal NixOS evaluation, desktop
+unit checks and the GJS resource replay passed. These checks cover the
+public preview; [tablet results](hardware.md#desktop-startup) use separate
+boot integration.
 
 ### Driver interface snapshot (0078)
 
@@ -219,7 +231,7 @@ storage and HID paths. Integration fixtures exercised 64 role cycles,
 runtime and system PM and transient UDC removal during NCM setup. Host
 power, data rates, network return and wake were not tested in this public
 snapshot. Later integrated-device results are recorded in
-[hardware status](hardware.md#latest-integrated-daily-use-results-2026-12-24).
+[hardware status](hardware.md#latest-integrated-daily-use-results-2026-12-25).
 
 ### Display snapshot (4d2c466)
 
@@ -239,7 +251,7 @@ index replay matched the entire Linux port tree except its local
 contributor instructions. The preview keeps its own release suffix
 and embeds no firmware.
 
-All three ARM64 `check` builds passed. The normal and tracing builds
+Before 0083, all three ARM64 `check` builds passed. The normal and tracing builds
 differed only in `YLP_SLEEP_TRACE`. The USB2 dual-role build also compiled
 the host, role-switch and xHCI platform paths. The checks covered the
 base and radio supply graph, the RTC overlay, both USB2 roles, the

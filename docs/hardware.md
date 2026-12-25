@@ -2,7 +2,7 @@
 
 [Overview](../README.md) · [Getting started](getting-started.md) · [Build scope](build.md) · [Integration](integration.md) · [Patch guide](sources.md) · [中文历史回执](history.zh-CN.md)
 
-## Latest integrated daily-use results (2026-12-24)
+## Latest integrated daily-use results (2026-12-25)
 
 This is the current hardware-status reference for the integrated
 YLP-W00 VB system. The public source preview has offline verification only.
@@ -20,14 +20,32 @@ boot integration, device tree, firmware, modules and userspace.
 | Power and suspend | [Battery-only wake](#battery-only-resume) and overnight suspend succeeded; about 135 mW average estimated from the battery gauge. | Exact wake failure mechanism, deep-resource state and repeatability remain open. Peak charge negotiation not characterized. |
 | Android apps | Owner confirmed an integrated Droidloom test passed. | Android userspace not packaged here; GPU/media coverage and resident power not independently measured. |
 | Cameras | No working capture pipeline established. | Front/rear/macro cameras and flash remain development work. |
-| Backlight efficiency | Manual brightness supported. | Host content-adaptive backlight (CABL) is not implemented. |
+| Backlight efficiency | Manual brightness and [Medium CABL](integration.md#optional-desktop-sources) demonstrated. | Savings vary with content. Brightness restoration across different saved levels needs further testing. |
 
 The latest recorded daily kernel is Linux 7.4, port revision
-`06bcd7c65`, with the 165 Hz peak-bandwidth change and matching board
+`d9832d7e8`, with the 165 Hz peak-bandwidth change and matching board
 tree and modules. It also includes ARM64 BPF JIT, IPv4/IPv6 policy
 routing, socket diagnostics and BPF traffic control. The USB number above
 is the negotiated link rate, not measured transfer throughput; no Gen 2
 test device was available.
+
+### Desktop startup
+
+On 2026-12-25 the integrated kernel booted with detailed sleep statistics
+disabled. The image readback, kernel configuration and 37 modules matched
+the build. The earlier overnight power measurement used a different build.
+
+An unrelated network service delayed the graphical target on a previous
+boot. Touch started streaming at 17.46 s. With the revised dependencies,
+T174 streamed at 5.94 s and the login shell started at 6.50 s, even as the
+network service retried. These times describe two boots on the same tablet.
+
+Both the greeter and desktop loaded the brightness resource. An early
+service override also replaced `PATH`. Restoring the session path in a
+GIO comparison increased visible launchers from 11 to 31, including
+Settings. The published drop-in only sets the resource override. The
+corrected system generation passed configuration and resource checks;
+the desktop launcher count after reboot was not independently verified.
 
 ### PCM40 sampling update
 
@@ -108,7 +126,7 @@ Earlier integrated builds also returned from two USB-connected cycles.
 The power key and RTC runs recorded 82.190066 s and 74.999254 s of APSS
 residency respectively. Those builds used an earlier userspace writer.
 The dual-PHY peripheral connected at 480 Mbps in either orientation.
-The [later Host test](#latest-integrated-daily-use-results-2026-12-24)
+The [later Host test](#latest-integrated-daily-use-results-2026-12-25)
 established 5 Gbps mass-storage enumeration.
 
 ## Dual DSI display

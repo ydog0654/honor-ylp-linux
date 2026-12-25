@@ -2,12 +2,12 @@
 let
   handoff = import ./handoff.nix;
 in {
-  # A panel can stay dark indefinitely. Wait after graphical.target and
-  # reuse the original module instance on a deferred SPI bind.
+  # Start alongside the greeter without waiting for unrelated multi-user jobs.
+  # A dark panel can defer SPI indefinitely; never hold up the greeter or target.
   systemd.services.ylp-touch = {
     description = "Confirm T174 input on the ready bonded panel";
-    wantedBy = [ "graphical.target" ];
-    after = [ "graphical.target" "display-manager.service" "sshd.service" ];
+    wantedBy = [ "display-manager.service" ];
+    after = [ "display-manager.service" "sshd.service" ];
     unitConfig.ConditionPathExists = handoff.marker;
     serviceConfig = {
       Type = "oneshot";

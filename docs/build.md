@@ -152,16 +152,23 @@ wc -l "$work/obj/modules.order"
 | `modules.order` | Build order for the selected in-tree modules |
 | `relay/ylp-oem.ko` and `relay/crc-itu-t.ko` | External Pogo relay and CRC modules |
 
-The preview leaves sleep tracing, stage display, debugfs and dynamic
-debug off. To compile with sleep tracing, use a separate object directory.
+### Sleep diagnostics
+
+Use the same source tree with a separate output directory per profile.
+The default (`YLP_TRACE=0`) skips detailed suspend sampling. It keeps
+`/proc/ylp_sleep_result`, error propagation and shared memory power votes.
+Stage display, debugfs and dynamic debug remain disabled.
 
 ```sh
+YLP_TRACE=stats tools/build.sh "$work/linux" "$work/stats" check
 YLP_TRACE=1 tools/build.sh "$work/linux" "$work/trace" check
 ```
 
-The same variable works with `full`. Tracing allocates per-CPU buffers
-and can affect timing. Preserve the original output directory if comparing
-the two configurations.
+`stats` enables `CONFIG_YLP_SLEEP_DIAGNOSTICS` for CPU, clock, residency
+and RPMh reports. `1` also enables `CONFIG_YLP_SLEEP_TRACE`, which allocates
+per-CPU event buffers and can affect timing. Both modes work with `full`.
+Rebuild matching modules when changing profiles: the statistics build
+exports `ylp_sleep_count` and the default build omits it.
 
 ## 4. Evaluate the NixOS example
 
@@ -186,8 +193,9 @@ services. The example does not turn the kernel outputs into a boot image.
 ## Optional desktop replay
 
 Outside the build shell, run the GNOME Shell 51.1 brightness test with the
-pinned Nixpkgs. It exercises the original and patched code with GJS and
-real GLib variants. The Python suspend tests run under `tools/test.sh`
+pinned Nixpkgs. It extracts the original module from the binary package
+and reads the replacement through its resource URI. GJS exercises both
+versions with real GLib variants. The Python suspend tests run under `tools/test.sh`
 with simulated display, audio and power state.
 
 ```sh

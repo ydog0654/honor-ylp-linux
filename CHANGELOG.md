@@ -8,6 +8,14 @@ results are identified separately in the hardware document.
 
 ## Unreleased
 
+- Use one kernel source tree for normal use, sleep statistics and full
+  tracing. Keep suspend results and recovery checks in all three builds.
+- Start T174 input after the display manager and SSH, independently of
+  unrelated network startup jobs.
+- Reuse the GNOME Shell 51.1 binary and override only the brightness
+  resource. Preserve the session `PATH` so Settings and other launchers
+  can find their executables. See [desktop startup](docs/hardware.md#desktop-startup).
+
 - Update [Iris Gen2 decoding](docs/sources.md#iris-gen2-decoding) for stream
   changes, reference buffer lifetime, seek and firmware error recovery.
 

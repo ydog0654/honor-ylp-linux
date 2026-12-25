@@ -15,7 +15,7 @@ and personal desktop. There is no flashable image. Keep the base DTB off
 a working tablet. See [boot and partition formats](docs/boot-layout.md)
 for the integrated system and how the artifacts relate to one another.
 
-## Current hardware status (2026-12-24)
+## Current hardware status (2026-12-25)
 
 The integrated NixOS system on one YLP-W00 VB supports daily desktop use.
 Highlights include:
@@ -24,6 +24,8 @@ Highlights include:
   120/165 Hz.
 - Touch, Pogo keyboard and touchpad, wireless, speaker playback,
   stereo recording and hardware video decoding.
+- [Earlier touchscreen startup and adaptive backlight](docs/hardware.md#desktop-startup).
+  On the latest measured boot, touch input was ready before the login shell.
 - USB-C dual role, including 480 Mbps NCM peripheral and 5 Gbps Host
   mass storage (negotiated USB link rate, not disk throughput).
 - Battery-only s2idle wake, including an overnight 7 h 15 min run with
@@ -41,7 +43,7 @@ observation.
 
 | Area | Status |
 | --- | --- |
-| Kernel and board | [81 patches](kernel/series) and [21 board files](board/). A clean replay matched [477 source digests](kernel/files.sha256). |
+| Kernel and board | [82 patches](kernel/series) and [21 board files](board/). A clean replay matched [477 source digests](kernel/files.sha256). [Sleep diagnostics](docs/build.md#sleep-diagnostics) are optional. |
 | USB and storage | [Optional device trees](docs/integration.md#native-usb-rtc-and-ufs) for PMIC RTC, UCSI, dual-PHY OTG and UFS MCQ. Use the corresponding kernel and tree together. |
 | Desktop power management | [Optional NixOS sources](nixos/desktop/) use standard systemd suspend with a single `freeze` target. The separate [PCM40 sleep client](kernel/pcm40/) requires the integrated sound card driver. The minimal example leaves both disabled. |
 | Android container prerequisites | The [optional ARM64 profile](docs/build.md#droidloom-on-arm64) includes Binder, PSI, DMA-BUF heaps, filesystem and network prerequisites. |
