@@ -1,10 +1,10 @@
 # 荣耀 MagicPad 3 Pro 主线 Linux 适配
 
-[English](../README.md) · [构建步骤](build.md) · [U-Boot](../u-boot/README.md) · [实机回执](hardware.md) · [板级接线与服务](integration.md) · [补丁与版本](sources.md)
+[English](../README.md) · [构建步骤](build.md) · [启动链与分区格式](boot-layout.zh-CN.md) · [U-Boot](../u-boot/README.md) · [实机回执](hardware.md) · [板级接线与服务](integration.md) · [补丁与版本](sources.md)
 
 本项目面向 YLP-W00 VB（SM8850P），基于 Linux v7.4，提供 ARM64 内核补丁、设备树、独立 U-Boot 移植、Pogo 键盘与触板支持，以及最小 NixOS 第二阶段示例。项目由社区独立维护。
 
-**当前交付的是源码预览版。** 公开基础设备树保留启动时的帧缓冲，默认关闭原生显示、PCIe0 和 ADSP。平板实测另外使用了组合设备树、早期用户空间、固件、校准、保护组件及桌面配置。仓库没有可刷镜像，请勿用基础 DTB 替换平板现有配置。
+**当前交付的是源码预览版。** 公开基础设备树保留启动时的帧缓冲，默认关闭原生显示、PCIe0 和 ADSP。平板实测另外使用了组合设备树、早期用户空间、固件、校准、保护组件及桌面配置。仓库没有可刷镜像，请勿用基础 DTB 替换平板现有配置。首次接触项目请先阅读[启动链与分区格式](boot-layout.zh-CN.md)，了解每个镜像和分区的作用。
 
 ## 当前功能状态（2026-12-24）
 

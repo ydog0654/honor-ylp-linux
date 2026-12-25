@@ -2,7 +2,7 @@
 
 **YLP-W00 VB · SM8850P · Linux v7.4 · ARM64 · source preview**
 
-[中文导览](docs/zh-CN.md) · [Build](docs/build.md) · [U-Boot](u-boot/README.md) · [Hardware results](docs/hardware.md) · [Integration](docs/integration.md) · [Patch guide](docs/sources.md)
+[中文导览](docs/zh-CN.md) · [Build](docs/build.md) · [Boot and partitions](docs/boot-layout.md) · [U-Boot](u-boot/README.md) · [Hardware results](docs/hardware.md) · [Integration](docs/integration.md) · [Patch guide](docs/sources.md)
 
 This independent port contains Linux patches, device trees, a U-Boot port,
 Pogo keyboard and touchpad support, and a minimal NixOS stage 2 example.
@@ -12,7 +12,8 @@ upstream Linux.
 **Start with an offline build.** The public target uses an inherited display
 framebuffer and omits the tablet's boot integration, firmware, calibration
 and personal desktop. There is no flashable image. Keep the base DTB off
-a working tablet.
+a working tablet. See [boot and partition formats](docs/boot-layout.md)
+for the integrated system and how the artifacts relate to one another.
 
 ## Current hardware status (2026-12-24)
 

@@ -1,6 +1,6 @@
 # U-Boot for YLP-W00 VB
 
-[Linux and NixOS overview](../README.md) · [中文导览](../docs/zh-CN.md) · [Licensing](../LICENSE.md)
+[Linux and NixOS overview](../README.md) · [中文导览](../docs/zh-CN.md) · [Boot and partition formats](../docs/boot-layout.md) · [Licensing](../LICENSE.md)
 
 This directory contains the **source port** for the HONOR MagicPad 3 Pro
 (SM8850P). It builds an AArch64 U-Boot ELF for the tablet's EL1 handoff.

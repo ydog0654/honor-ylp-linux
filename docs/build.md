@@ -1,6 +1,6 @@
 # Reproduce the public build
 
-[Overview](../README.md) · [Source revisions](sources.md) · [Hardware scope](hardware.md)
+[Overview](../README.md) · [Boot and partition formats](boot-layout.md) · [Source revisions](sources.md) · [Hardware scope](hardware.md)
 
 Use an x86-64 Linux host with Git and Nix. No tablet or proprietary
 firmware is needed. The [shell](../shell.nix) pins Nixpkgs and LLVM 21.

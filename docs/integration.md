@@ -1,6 +1,6 @@
 # Board and service integration
 
-[Overview](../README.md) · [Offline build](build.md) · [Tablet results](hardware.md) · [Patch guide](sources.md)
+[Overview](../README.md) · [Offline build](build.md) · [Boot and partitions](boot-layout.md) · [Tablet results](hardware.md) · [Patch guide](sources.md)
 
 ## Device trees and firmware
 
