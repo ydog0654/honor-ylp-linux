@@ -1,32 +1,48 @@
 # What ran on the tablet
 
-[Overview](../README.md) · [Build scope](build.md) · [Integration](integration.md) · [Patch guide](sources.md)
+[Overview](../README.md) · [Getting started](getting-started.md) · [Build scope](build.md) · [Integration](integration.md) · [Patch guide](sources.md) · [中文历史回执](history.zh-CN.md)
 
 ## Latest integrated daily-use results (2026-12-24)
 
-The owner confirmed normal use on the integrated YLP-W00 VB. The latest
-recorded daily kernel is Linux 7.4, port revision `06bcd7c65`, with the
-165 Hz peak-bandwidth change and matching device tree and modules.
-The daily configuration also includes ARM64 BPF JIT, IPv4/IPv6 policy
-routing, socket diagnostics and BPF traffic control.
+This is the current hardware-status reference for the integrated
+YLP-W00 VB system. The public source preview has offline verification only.
+Results below refer to one device, with the appropriate private
+boot integration, device tree, firmware, modules and userspace.
 
-- **USB Host:** The owner reported a USB 3.0 flash drive enumerating at
-  5000 Mbps, with partitions, capacity and volume label visible and the
-  drive mounted. This confirms SuperSpeed Host and mass-storage operation,
-  not a measured transfer throughput. An error was observed on the USB 2
-  path at insertion; USB 2-only Host compatibility, both orientations,
-  reconnects and 10 Gbps are still to be validated. No Gen 2 test device
-  was available. DisplayPort Alt Mode is not enabled.
-- **Droidloom:** The owner confirmed the integrated daily build passed
-  an on-device Droidloom test after the kernel configuration additions.
-  No independent application benchmark, GPU/media validation matrix or
-  resident power measurement is available. The public repository does
-  not package the Android userspace.
-- **Display:** Following the 165 Hz peak-bandwidth fix below, the owner
-  later reported no further single-frame corruption during normal use.
-  This is a favorable observation, not a definitive root-cause result.
-- **Pogo:** Keyboard and touchpad work; the owner reported that Escape
-  does not respond. The input mapping/transport has not yet been diagnosed.
+| Area | Observed on the integrated device | Remaining limits |
+| --- | --- | --- |
+| Boot and storage | NixOS from UFS; MCQ and post-suspend storage recovery. | Public preview is not a deployable boot image; separate public U-Boot ELF not boot-tested. |
+| Display and GPU | Native dual-DSI 3200 × 2136 at 120/165 Hz and hardware-accelerated Wayland. | [165 Hz fix](#165-hz-peak-bandwidth) followed by no further artifacts reported in daily use; root cause and long-term reliability not established. |
+| Touch and Pogo | Touchscreen, keyboard and touchpad function. | Escape does not respond; separate pen pressure/hover not supported. |
+| Wi-Fi, Bluetooth and sensors | Wireless traffic, Bluetooth and motion/light sensing demonstrated. | Reconnection and automatic brightness not fully validated; desktop auto-rotation not implemented. |
+| Audio and media | Speaker playback, stereo microphone capture and hardware video decode demonstrated on earlier integrated builds. | Capture level, third microphone, spatial noise reduction, general analog headset route, and latest PCM40 recovery behavior. |
+| USB-C | NCM peripheral at 480 Mbps; USB 3.0 storage enumerated at 5000 Mbps, partitions/labels visible and mounted. | USB 2 path error at insertion; USB 2-only Host, both orientations, reconnect/role changes and 10 Gbps not fully validated. No DP Alt Mode. |
+| Power and suspend | [Battery-only wake](#battery-only-resume) and overnight suspend succeeded; about 135 mW average estimated from the battery gauge. | Exact wake failure mechanism, deep-resource state and repeatability remain open. Peak charge negotiation not characterized. |
+| Android apps | Owner confirmed an integrated Droidloom test passed. | Android userspace not packaged here; GPU/media coverage and resident power not independently measured. |
+| Cameras | No working capture pipeline established. | Front/rear/macro cameras and flash remain development work. |
+| Backlight efficiency | Manual brightness supported. | Host content-adaptive backlight (CABL) is not implemented. |
+
+The latest recorded daily kernel is Linux 7.4, port revision
+`06bcd7c65`, with the 165 Hz peak-bandwidth change and matching board
+tree and modules. It also includes ARM64 BPF JIT, IPv4/IPv6 policy
+routing, socket diagnostics and BPF traffic control. The USB number above
+is the negotiated link rate, not measured transfer throughput; no Gen 2
+test device was available.
+
+### PCM40 sampling update
+
+A later daily-volume build on 2026-12-24 retained the same Image, DTB
+and command line, replacing only the PCM40 module and associated checksum
+manifest in the initramfs. The integrated system booted, the running module
+Build ID matched the supplied module, and the YLPSpk40 sound card registered
+with no latched fault. No playback or failure was deliberately triggered.
+The [sampling and recovery changes](integration.md#optional-desktop-sources)
+have offline coverage; the new build's actual speaker playback and response
+to a naturally occurring temperature-read rejection remain to be validated.
+
+The following sections retain individual historical test results. A limitation
+reported in an earlier snapshot should be read in the context of that build,
+not as a replacement for the current table.
 
 ## 165 Hz peak bandwidth
 

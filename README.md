@@ -2,7 +2,7 @@
 
 **YLP-W00 VB · SM8850P · Linux v7.4 · ARM64 · source preview**
 
-[中文导览](docs/zh-CN.md) · [Build](docs/build.md) · [Boot and partitions](docs/boot-layout.md) · [U-Boot](u-boot/README.md) · [Hardware results](docs/hardware.md) · [Integration](docs/integration.md) · [Patch guide](docs/sources.md)
+[中文导览](docs/zh-CN.md) · [Getting started](docs/getting-started.md) · [Hardware status](docs/hardware.md) · [Build](docs/build.md) · [Boot layout](docs/boot-layout.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
 
 This independent port contains Linux patches, device trees, a U-Boot port,
 Pogo keyboard and touchpad support, and a minimal NixOS stage 2 example.
@@ -17,31 +17,25 @@ for the integrated system and how the artifacts relate to one another.
 
 ## Current hardware status (2026-12-24)
 
-These results are from the integrated NixOS system on one YLP-W00 VB,
-not from flashing the public base device tree. The port now supports
-daily desktop use, while several features still need further work.
+The integrated NixOS system on one YLP-W00 VB supports daily desktop use.
+Highlights include:
 
-| Area | Integrated tablet status |
-| --- | --- |
-| Boot and storage | NixOS boots from UFS; MCQ, root filesystem access and wake recovery have been tested. |
-| Display and GPU | Native dual-DSI 3200 × 2136 display at 120/165 Hz and hardware-accelerated Wayland desktop. The [165 Hz peak-bandwidth fix](docs/hardware.md#165-hz-peak-bandwidth) passed short testing; the owner has since reported no further corrupt frames in normal use. Long-term reliability remains under observation. |
-| Touch and Pogo | Touchscreen, keyboard and touchpad work. Escape on the Pogo keyboard remains a known issue. |
-| Wi-Fi, Bluetooth and sensors | Wireless traffic, Bluetooth and motion/light sensors have been demonstrated; wake and reconnection remain subject to ongoing testing. |
-| Audio and media | Speaker playback, stereo microphone capture and hardware video decoding work. Capture level, the third microphone and noise reduction remain to be addressed. |
-| USB-C | Native dual-role USB, 480 Mbps peripheral NCM and **5 Gbps USB Host storage** have been demonstrated. 10 Gbps, USB 2-only Host compatibility and all role/orientation transitions are not fully validated. DP Alt Mode is not enabled. |
-| Suspend | Battery-only s2idle resume and [overnight standby](docs/hardware.md#battery-only-resume) passed on the integrated system. One 7 h 15 min run lost 2 percentage points of battery charge (about 135 mW estimated average). |
-| Android apps | The owner confirmed a Droidloom test passed on the updated integrated kernel. This repository contains kernel configuration support, not the Android userspace or a Droidloom NixOS package. |
-| Remaining feature work | Camera, third-microphone routing and spatial noise reduction, DisplayPort output, and peripheral/desktop refinements. See [hardware results and limits](docs/hardware.md). |
+- Native UFS boot, MCQ and hardware-accelerated Wayland at 3200 × 2136,
+  120/165 Hz.
+- Touch, Pogo keyboard and touchpad, wireless, speaker playback,
+  stereo recording and hardware video decoding.
+- USB-C dual role, including 480 Mbps NCM peripheral and 5 Gbps Host
+  mass storage (negotiated USB link rate, not disk throughput).
+- Battery-only s2idle wake, including an overnight 7 h 15 min run with
+  83% → 81% indicated charge (about **135 mW** estimated average).
+- An owner-reported successful Droidloom test on the integrated system.
 
-### Battery-only suspend on Linux 7.4
-
-The short unplugged test recorded CPU5 returning from SS3, CPU0 returning
-first, and 64.60 s of APSS residency. An RTC alarm and a PCIe wake event
-were recorded. The [sleep policy patch](kernel/0072-ylp-s2idle-shared-memory.patch)
-keeps minimum AP sleep bandwidth requests on SN0, SH0 and MC0. A preceding
-build stayed dark with USB unplugged. The subsequent overnight wake is
-encouraging, but the exact failure mechanism, CX/DDR residency and
-long-term repeatability are not established.
+These are integrated-device results, not tests of the public base DTB.
+The [current hardware status and evidence](docs/hardware.md) are the
+authoritative reference for working, partially validated and remaining
+features. Camera, three-microphone processing and external DisplayPort
+are not complete. Sleep reliability and display artifacts remain under
+observation.
 
 ## What the source includes
 
@@ -53,25 +47,17 @@ long-term repeatability are not established.
 | Android container prerequisites | The [optional ARM64 profile](docs/build.md#droidloom-on-arm64) includes Binder, PSI, DMA-BUF heaps, filesystem and network prerequisites. |
 | U-Boot | [Five patches](u-boot/README.md) reproduce 68 port files. The board ELF links and the in-memory read test passes. The tablet uses a separate integration. |
 
-## Try the source
+## Start here
 
-From this checkout on x86-64 Linux, use Nix and a Linux Git repository
-containing [the pinned commit](kernel/upstream). Create the workspace
-outside any Git checkout.
-
-```sh
-nix-shell --pure
-work=$(mktemp -d)
-tools/prepare.sh /path/to/linux-git "$work/linux"
-tools/test.sh
-tools/build.sh "$work/linux" "$work/obj" check
-tools/build.sh "$work/linux" "$work/obj" full
-```
-
-The [build guide](docs/build.md) includes a fresh clone, expected outputs,
-the optional tracing build and NixOS evaluation.
-
-For the independent U-Boot build, use its [own shell and instructions](u-boot/README.md#reproduce-the-build).
+| Goal | Read next |
+| --- | --- |
+| Understand the project and reproduce the public source | [Getting started](docs/getting-started.md) |
+| Build the kernel, DTBs and optional profiles | [Build guide](docs/build.md) |
+| Understand which image belongs to which layer | [Boot chain and partition formats](docs/boot-layout.md) |
+| Build the independent U-Boot source port | [U-Boot guide](u-boot/README.md) |
+| Integrate board services or review Linux patches | [Integration](docs/integration.md) · [Patch guide](docs/sources.md) |
+| Report a problem or submit a patch | [Contributing](CONTRIBUTING.md) |
+| See what changed | [Changelog](CHANGELOG.md) |
 
 ## Find the code
 

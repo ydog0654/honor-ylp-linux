@@ -201,7 +201,9 @@ All 76 patches applied and 470 file digests matched. The OTG check built
 the dual-PHY DTB with RTC and MCQ and compiled the ARM64 host, gadget,
 storage and HID paths. Integration fixtures exercised 64 role cycles,
 runtime and system PM and transient UDC removal during NCM setup. Host
-power, data rates, network return and wake remain untested on hardware.
+power, data rates, network return and wake were not tested in this public
+snapshot. Later integrated-device results are recorded in
+[hardware status](hardware.md#latest-integrated-daily-use-results-2026-12-24).
 
 ### Display snapshot (4d2c466)
 

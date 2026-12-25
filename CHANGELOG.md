@@ -1,0 +1,59 @@
+# Changelog
+
+[Overview](README.md) · [中文导览](docs/zh-CN.md) · [Hardware evidence](docs/hardware.md) · [Source and patch history](docs/sources.md)
+
+This log summarizes public source milestones, not installable-image
+releases. Dates refer to source publication history. Integrated-device
+results are identified separately in the hardware document.
+
+## Unreleased
+
+- Organize first-time reader guidance, contribution instructions and
+  current hardware evidence; retain the historical Chinese test records.
+- Document the later PCM40 daily-volume boot/module-registration result
+  without claiming that playback or rejection recovery was tested.
+
+## 2026-12-25
+
+- [Boot architecture and partition/image formats](docs/boot-layout.md)
+  documented in English and Chinese.
+  Source commit [4af3604](https://github.com/ydog0654/honor-ylp-linux/commit/4af36047986e714b98f30f4525cb78fec92af445).
+
+## 2026-12-24
+
+- Native s2idle, PMIC RTC, USB role management and UFS MCQ integration
+  ([80da415](https://github.com/ydog0654/honor-ylp-linux/commit/80da415)).
+- C-PHY timing alignment, scoped DSI diagnostics, SSPP ownership fix,
+  and 165 Hz peak-bandwidth floor ([4d2c466](https://github.com/ydog0654/honor-ylp-linux/commit/4d2c466),
+  [43a422c](https://github.com/ydog0654/honor-ylp-linux/commit/43a422c)).
+- Optional dual-PHY OTG, filesystem and network storage support,
+  driver-interface and NixOS handoff consolidation.
+- ARM64 Waydroid/Droidloom kernel prerequisites, BPF JIT, IPv4/IPv6 policy
+  routing, socket diagnostics and BPF traffic control.
+- PCM40 supply sampling and controlled recovery after temperature
+  rejection ([de4ac2d](https://github.com/ydog0654/honor-ylp-linux/commit/de4ac2dea0e1c8acba96209e3393d45d3cd92154)).
+  The PCM40 card implementation is a separate integration dependency.
+
+Integrated observations during this period: unplugged RTC wake and
+overnight standby, 5 Gbps USB storage, 165 Hz desktop and owner-reported
+Droidloom operation. Verification details and remaining work are in
+[hardware.md](docs/hardware.md).
+
+## 2026-12-22 to 23
+
+- Rebase the kernel source export to Linux v7.4 final.
+- Publish the independent U-Boot source port and offline verification.
+- Display bandwidth, QoS, scanout stop-ordering, shared CTL and
+  atomic-handoff fixes.
+- Sensor reconnect, NixOS readiness and ambient-light integration helpers.
+
+Earlier development and exact per-subsystem changes are recorded in
+[the patch guide](docs/sources.md) and Git history.
+
+## 中文索引
+
+- 12 月 25 日：补充中英文启动链、分区与镜像格式。
+- 12 月 24 日：原生 s2idle、RTC、双 PHY OTG、UFS MCQ、165 Hz 显示修正、Android 容器内核选项、文件系统及 PCM40 采样修正。
+- 12 月 22–23 日：7.4 正式版、独立 U-Boot 源码移植、显示管线与传感器集成。
+
+这里记录源码变更，不代表每个公开构建均已上板；实机状态以[硬件证据](docs/hardware.md)为准。

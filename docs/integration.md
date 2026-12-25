@@ -188,7 +188,10 @@ next four-period boundary. A rejected temperature read gets up to three
 attempts in total. After three failures playback stops. Following a clean
 shutdown, a new ALSA start request can retry after one second. Hardware
 faults and incomplete shutdown still block recovery. Offline tests covered
-these paths. Recovery on the tablet remains unverified.
+these paths. The later integrated daily volume booted with the updated
+module loaded and the sound card registered; actual playback and recovery
+from a naturally occurring rejection remain unverified. See
+[PCM40 sampling update](hardware.md#pcm40-sampling-update).
 
 The [optional USB watcher](../nixos/usb/) supports systems using the old
 peripheral graph. It stands down on a native data graph, even if an older
