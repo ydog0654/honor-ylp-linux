@@ -1,5 +1,6 @@
 { lib, ... }:
 {
+  imports = [ ./cabl.nix ];
   # The fixed DSI panel supplies no EDID. Shell 51.1 serializes the raw
   # nullable MetaMonitor fields as strings. Use Mutter's MetaMonitorSpec
   # fallback on both lookup and save, keeping the connector and color mode.

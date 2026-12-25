@@ -1,0 +1,821 @@
+diff --git a/drivers/gpu/drm/msm/Makefile b/drivers/gpu/drm/msm/Makefile
+index 4761dfcd2ee7ce5b8fc747ea66cefec7c1ad8916..5cee6228e594142059412dee1a7e3bd0fd1860ea 100644
+--- a/drivers/gpu/drm/msm/Makefile
++++ b/drivers/gpu/drm/msm/Makefile
+@@ -71,6 +71,9 @@ msm-display-$(CONFIG_DRM_MSM_MDP5) += \
+ 	disp/mdp5/mdp5_smp.o \
+ 
+ msm-display-$(CONFIG_DRM_MSM_YLP_FIRST_SCANOUT) += ylp_first.o
++ifeq ($(CONFIG_DRM_MSM_YLP_FIRST_SCANOUT)$(CONFIG_BACKLIGHT_YLP_SYR73758),yy)
++msm-display-$(CONFIG_DRM_MSM_YLP_DAILYUSE) += disp/dpu1/dpu_cabl.o
++endif
+ 
+ msm-display-$(CONFIG_DRM_MSM_DPU) += \
+ 	disp/dpu1/dpu_core_perf.o \
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_cabl.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_cabl.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..4ddaaf990bee835855b82281415f9eeaab94365f
+--- /dev/null
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_cabl.c
+@@ -0,0 +1,442 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* YLP-W00 bonded panel. Private development protocol, one privileged fd. */
++#include <linux/miscdevice.h>
++#include <linux/of.h>
++#include <linux/poll.h>
++#include <linux/pm_runtime.h>
++#include <linux/ylp-cabl.h>
++#include <drm/drm_atomic.h>
++#include <drm/drm_atomic_helper.h>
++#include "dpu_core_irq.h"
++#include "dpu_crtc.h"
++#include "dpu_hw_dspp.h"
++#include "dpu_cabl.h"
++#include "dsi/dsi.h"
++#include "ylp_first.h"
++
++#define PA_OP 0x800
++#define PA_LOCK 0x804
++#define PA_HIST 0xc00
++#define VLUT_DATA 0xa00
++#define VLUT_CTRL 0x84c
++#define VLUT_SWAP 0x818
++#define HIST_IRQ DPU_IRQ_IDX(MDP_SSPP_TOP0_HIST_INTR, 12)
++
++struct cabl_sample {
++	u64 timestamp;
++	u32 version, hz, pixels[2], bins[256];
++	struct ylp_level level;
++	u32 vlut;
++};
++
++struct cabl_command {
++	u64 timestamp;
++	u32 version, request, scale, floor;
++	u16 lut[256];
++};
++
++static u64 valid_sample;
++static u32 sampled_request;
++static struct cabl_command command;
++
++static DEFINE_MUTEX(control);
++static struct drm_device *display;
++static bool opened;
++static DECLARE_WAIT_QUEUE_HEAD(events);
++static atomic64_t changes;
++static u64 seen;
++static ktime_t last;
++
++/* Arm/reap under modeset locks. Pre-blank synchronizes against the same
++ * CRTC lock. No modeset or commit lock held while waiting for the frame.
++ */
++static struct {
++	struct drm_crtc *crtc;
++	struct dpu_kms *kms;
++	struct dpu_hw_dspp *side[2];
++	struct completion done;
++	u64 timestamp;
++} capture;
++
++void ylp_cabl_changed(void)
++{
++	if (READ_ONCE(opened)) {
++		atomic64_inc(&changes);
++		wake_up_interruptible(&events);
++	}
++}
++
++static void program_vlut(struct dpu_crtc_mixer *m, const u16 *lut)
++{
++	struct dpu_hw_dspp *d = m->hw_dspp;
++	int j;
++
++	if (lut) {
++		for (j = 0; j < 256; j += 2)
++			DPU_REG_WRITE(&d->hw, VLUT_DATA + 2 * j, lut[j] | lut[j + 1] << 16);
++		DPU_REG_WRITE(&d->hw, VLUT_CTRL, 1);
++		DPU_REG_WRITE(&d->hw, VLUT_SWAP, 1);
++	} else {
++		DPU_REG_WRITE(&d->hw, VLUT_CTRL, 0);
++	}
++	m->lm_ctl->ops.update_pending_flush_dspp(m->lm_ctl, d->idx, DPU_DSPP_VLUT);
++}
++
++void dpu_cabl_begin(struct dpu_crtc_state *s, struct dpu_crtc_state *old)
++{
++	int i;
++
++	if (s->base.planes_changed || s->base.color_mgmt_changed ||
++	    drm_atomic_crtc_needs_modeset(&s->base))
++		ylp_cabl_changed();
++	if (s->base.active && ((s->cabl_clear && s->cabl_bypass) ||
++			       s->cabl_seq != old->cabl_seq))
++		for (i = 0; i < s->num_mixers; i++)
++			program_vlut(&s->mixers[i], s->cabl_seq ? s->cabl_lut : NULL);
++	if (!s->base.active || (!s->cabl_clear && s->cabl == old->cabl))
++		return;
++
++	for (i = 0; i < s->num_mixers; i++) {
++		struct dpu_hw_ctl *ctl = s->mixers[i].lm_ctl;
++		struct dpu_hw_dspp *d = s->mixers[i].hw_dspp;
++		u32 op = DPU_REG_READ(&d->hw, PA_OP);
++
++		DPU_REG_WRITE(&d->hw, PA_LOCK, 0);
++		if (s->cabl)
++			op |= BIT(20) | BIT(16);
++		else {
++			op &= ~BIT(16);
++			if (op == BIT(20))
++				op = 0;
++		}
++		DPU_REG_WRITE(&d->hw, PA_OP, op);
++		ctl->ops.update_pending_flush_dspp(ctl, d->idx, DPU_DSPP_HIST);
++	}
++}
++
++/* Called under the DPU IRQ lock. Both halves latch on the master edge. */
++static void hist_irq(void *unused)
++{
++	if (capture.timestamp)
++		return;
++	DPU_REG_WRITE(&capture.side[0]->hw, PA_LOCK, 1);
++	DPU_REG_WRITE(&capture.side[1]->hw, PA_LOCK, 1);
++	capture.timestamp = ktime_get_ns();
++	complete(&capture.done);
++}
++
++static int finish(struct cabl_sample *out)
++{
++	int i, j, ret;
++
++	if (!capture.crtc)
++		return -EAGAIN;
++	ret = dpu_core_irq_unregister_callback(capture.kms, HIST_IRQ);
++	for (i = 0; i < 2; i++) {
++		struct dpu_hw_blk_reg_map *hw = &capture.side[i]->hw;
++
++		if (out && !ret && capture.timestamp) {
++			out->timestamp = capture.timestamp;
++			for (j = 0; j < 256; j++) {
++				u32 n = DPU_REG_READ(hw, PA_HIST + j * 4) & GENMASK(23, 0);
++
++				out->pixels[i] += n;
++				out->bins[j] += n;
++			}
++		}
++		DPU_REG_WRITE(hw, PA_LOCK, 0);
++	}
++	WRITE_ONCE(capture.crtc, NULL);
++	pm_runtime_put(&capture.kms->pdev->dev);
++	return ret;
++}
++
++void dpu_cabl_cancel(struct drm_crtc *crtc)
++{
++	if (READ_ONCE(capture.crtc) == crtc) {
++		finish(NULL);
++		complete(&capture.done);
++	}
++	ylp_cabl_changed();
++}
++
++static int arm(struct dpu_kms *kms, struct drm_crtc *crtc)
++{
++	struct dpu_crtc_state *s = to_dpu_crtc_state(crtc->state);
++	int ret;
++
++	ret = pm_runtime_resume_and_get(&kms->pdev->dev);
++	if (ret < 0)
++		return ret;
++	init_completion(&capture.done);
++	capture.kms = kms;
++	capture.timestamp = 0;
++	capture.side[0] = s->mixers[0].hw_dspp;
++	capture.side[1] = s->mixers[1].hw_dspp;
++	ret = dpu_core_irq_register_callback(kms, HIST_IRQ, hist_irq, NULL);
++	if (ret)
++		pm_runtime_put(&kms->pdev->dev);
++	else
++		WRITE_ONCE(capture.crtc, crtc);
++	return ret;
++}
++
++enum operation { SAMPLE, APPLY, STOP };
++
++static int commit(struct drm_crtc *crtc, struct drm_modeset_acquire_ctx *ctx,
++		  bool enable, bool clear, const struct cabl_command *cmd)
++{
++	struct drm_atomic_commit *state;
++	struct drm_crtc_state *cs;
++	struct dpu_crtc_state *s;
++	int ret;
++
++	state = drm_atomic_commit_alloc(crtc->dev);
++	if (!state)
++		return -ENOMEM;
++	state->acquire_ctx = ctx;
++	state->allow_modeset = false;
++	cs = drm_atomic_get_crtc_state(state, crtc);
++	if (IS_ERR(cs)) {
++		ret = PTR_ERR(cs);
++		goto out;
++	}
++	s = to_dpu_crtc_state(cs);
++	s->cabl = enable;
++	s->cabl_clear = clear;
++	s->cabl_bypass = clear && s->cabl_seq;
++	s->cabl_seq = cmd ? cmd->timestamp : 0;
++	if (cmd)
++		memcpy(s->cabl_lut, cmd->lut, sizeof(s->cabl_lut));
++	ret = drm_atomic_commit(state);
++	if (!ret)
++		ret = ylp_w00_commit_result(to_dpu_crtc(crtc)->panel_bridge,
++					    to_dpu_crtc(crtc)->flush_error);
++out:
++	drm_atomic_commit_put(state);
++	return ret;
++}
++
++static int update_locked(struct drm_modeset_acquire_ctx *ctx, enum operation op,
++			 struct cabl_sample *out)
++{
++	struct msm_drm_private *priv = display->dev_private;
++	struct msm_dsi *dsi = priv->kms->dsi[DSI_0];
++	struct drm_bridge *bridge = dsi ? dsi->next_bridge : NULL;
++	struct ylp_level level = { .request = command.request };
++	struct backlight_device *bd;
++	struct drm_crtc *crtc;
++	struct drm_crtc_state *cs;
++	struct dpu_crtc_state *s;
++	int ret;
++
++	if (!bridge || !bridge->encoder || !bridge->encoder->crtc)
++		return op == STOP ? 0 : -EAGAIN;
++	crtc = bridge->encoder->crtc;
++	cs = crtc->state;
++	s = to_dpu_crtc_state(cs);
++	if (!cs->active || cs->self_refresh_active)
++		return op == STOP ? 0 : -EAGAIN;
++	bd = ylp_w00_backlight(bridge);
++	if (op == STOP) {
++		int bl;
++
++		if (!s->cabl)
++			return 0;
++		/* Bypass while we still own both blocks, then release them. */
++		ret = commit(crtc, ctx, false, true, NULL);
++		bl = ylp_bl_cabl(bd, &level, 1024);
++		return ret ?: commit(crtc, ctx, false, false, NULL) ?: bl;
++	}
++	if (!ylp_w00_mode_hz(&cs->mode) || hweight32(cs->encoder_mask) != 1)
++		return -EOPNOTSUPP;
++	if (op == APPLY) {
++		if (!s->cabl)
++			return -ESTALE;
++		ret = ylp_bl_cabl(bd, &level, 0);
++		if (ret || level.request != command.request)
++			return ret ?: -ESTALE;
++		/* A blocking MSM commit waits for CTL before changing either IC.
++		 * The two bus transactions need not fit within that same vblank.
++		 */
++		ret = commit(crtc, ctx, true, false, command.floor ? &command : NULL);
++		if (ret)
++			return ret;
++		return ylp_bl_cabl(bd, &level, command.scale);
++	}
++	out->hz = ylp_w00_mode_hz(&cs->mode);
++	out->vlut = !!s->cabl_seq;
++	ret = ylp_bl_cabl(bd, &out->level, 0);
++	if (ret)
++		return ret;
++	if (!s->cabl) {
++		ret = commit(crtc, ctx, true, false, NULL);
++		if (ret)
++			return ret;
++		if (!to_dpu_crtc_state(crtc->state)->cabl)
++			return -EAGAIN;
++	}
++	return arm(to_dpu_kms(priv->kms), crtc);
++}
++
++static int update(enum operation op, struct cabl_sample *out)
++{
++	struct drm_modeset_acquire_ctx ctx;
++	int ret;
++
++	if (!display)
++		return -ENODEV;
++	DRM_MODESET_LOCK_ALL_BEGIN(display, ctx, 0, ret);
++	ret = update_locked(&ctx, op, out);
++	DRM_MODESET_LOCK_ALL_END(display, ctx, ret);
++	return ret;
++}
++
++static ssize_t cabl_read(struct file *file, char __user *buf, size_t len, loff_t *pos)
++{
++	struct cabl_sample sample = { .version = 1 };
++	struct drm_modeset_acquire_ctx ctx;
++	long done;
++	int ret;
++
++	guard(mutex)(&control);
++	if (len != sizeof(sample))
++		return -EINVAL;
++	if (ktime_ms_delta(ktime_get(), last) < 50)
++		return -EBUSY;
++	last = ktime_get();
++	valid_sample = 0;
++	WRITE_ONCE(seen, atomic64_read(&changes));
++	ret = update(SAMPLE, &sample);
++	if (ret)
++		return ret;
++	done = wait_for_completion_interruptible_timeout(&capture.done, msecs_to_jiffies(50));
++	DRM_MODESET_LOCK_ALL_BEGIN(display, ctx, 0, ret);
++	ret = finish(done > 0 ? &sample : NULL);
++	DRM_MODESET_LOCK_ALL_END(display, ctx, ret);
++	if (ret)
++		return ret;
++	if (done <= 0)
++		return done ?: -ETIMEDOUT;
++	if (copy_to_user(buf, &sample, sizeof(sample)))
++		return -EFAULT;
++	sampled_request = sample.level.request;
++	if (sample.pixels[0] == 1600 * 2136 && sample.pixels[1] == 1600 * 2136)
++		valid_sample = sample.timestamp;
++	return sizeof(sample);
++}
++
++static ssize_t cabl_write(struct file *file, const char __user *buf, size_t len, loff_t *pos)
++{
++	int i, ret;
++
++	guard(mutex)(&control);
++	if (len != sizeof(command))
++		return -EINVAL;
++	if (copy_from_user(&command, buf, len))
++		return -EFAULT;
++	if (command.version != 1)
++		return -EINVAL;
++	if (!valid_sample || command.request != sampled_request ||
++	    command.timestamp != valid_sample ||
++	    ktime_get_ns() - valid_sample > 250 * NSEC_PER_MSEC)
++		return -ESTALE;
++	valid_sample = 0;
++	switch (command.floor) {
++	case 0: /* explicit bypass */
++		if (command.scale != 1024)
++			return -EINVAL;
++		break;
++	case 972:
++	case 870:
++	case 716:
++		if (command.scale < command.floor || command.scale > 1024 ||
++		    (command.scale < 1024 &&
++		     (sampled_request * 1024 / 4095) * command.scale < 124 * 1024) ||
++		    command.lut[0] || command.lut[255] != 1023)
++			return -ERANGE;
++		for (i = 1; i < 256; i++)
++			if (command.lut[i] < command.lut[i - 1] ||
++			    command.lut[i] < 4 * i || command.lut[i] > 5 * i + 1)
++				return -ERANGE;
++		break;
++	default:
++		return -EINVAL;
++	}
++	ret = update(APPLY, NULL);
++	if (ret && ret != -ENODEV && update(STOP, NULL))
++		pr_err("ylp-cabl: failed to restore output\n");
++	return ret ? ret : sizeof(command);
++}
++
++static __poll_t cabl_poll(struct file *file, poll_table *pt)
++{
++	poll_wait(file, &events, pt);
++	if (!READ_ONCE(display))
++		return EPOLLHUP;
++	return READ_ONCE(seen) != atomic64_read(&changes) ? EPOLLIN : 0;
++}
++
++static int cabl_open(struct inode *inode, struct file *file)
++{
++	guard(mutex)(&control);
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++	if (!display || opened)
++		return -EBUSY;
++	valid_sample = 0;
++	last = 0;
++	WRITE_ONCE(opened, true);
++	ylp_cabl_changed();
++	return stream_open(inode, file);
++}
++
++static int cabl_close(struct inode *inode, struct file *file)
++{
++	guard(mutex)(&control);
++	if (display && update(STOP, NULL))
++		drm_err(display, "CABL teardown failed\n");
++	WRITE_ONCE(opened, false);
++	return 0;
++}
++
++static const struct file_operations cabl_ops = {
++	.owner = THIS_MODULE,
++	.open = cabl_open,
++	.release = cabl_close,
++	.read = cabl_read,
++	.write = cabl_write,
++	.poll = cabl_poll,
++};
++
++static struct miscdevice cabl = {
++	.minor = MISC_DYNAMIC_MINOR,
++	.name = "ylp-cabl",
++	.mode = 0600,
++	.fops = &cabl_ops,
++};
++
++void dpu_cabl_register(struct drm_device *dev)
++{
++	if (!of_machine_is_compatible("honor,ylp-w00"))
++		return;
++	/* A second display lifetime cannot inherit an open control file. */
++	if (READ_ONCE(opened) || misc_register(&cabl)) {
++		drm_warn(dev, "CABL unavailable\n");
++		return;
++	}
++	guard(mutex)(&control);
++	WRITE_ONCE(display, dev);
++}
++
++void dpu_cabl_unregister(struct drm_device *dev)
++{
++	if (READ_ONCE(display) != dev)
++		return;
++	misc_deregister(&cabl);
++	guard(mutex)(&control);
++	if (opened)
++		update(STOP, NULL);
++	WRITE_ONCE(display, NULL);
++	wake_up_interruptible(&events);
++}
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_cabl.h b/drivers/gpu/drm/msm/disp/dpu1/dpu_cabl.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..d83c052c4ad66d98fdc64ec0b16efa0ceff71809
+--- /dev/null
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_cabl.h
+@@ -0,0 +1,21 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef DPU_CABL_H
++#define DPU_CABL_H
++#include <linux/ylp-cabl.h>
++
++struct drm_device;
++struct drm_crtc;
++struct dpu_crtc_state;
++
++#ifdef YLP_CABL_AVAILABLE
++void dpu_cabl_register(struct drm_device *dev);
++void dpu_cabl_unregister(struct drm_device *dev);
++void dpu_cabl_cancel(struct drm_crtc *crtc);
++void dpu_cabl_begin(struct dpu_crtc_state *s, struct dpu_crtc_state *old);
++#else
++static inline void dpu_cabl_register(struct drm_device *dev) {}
++static inline void dpu_cabl_unregister(struct drm_device *dev) {}
++static inline void dpu_cabl_cancel(struct drm_crtc *crtc) {}
++static inline void dpu_cabl_begin(struct dpu_crtc_state *s, struct dpu_crtc_state *old) {}
++#endif
++#endif
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
+index 2d2d7f17b06aa94309ff597d1119c39755b45634..bbda9d9c0e5593dee098ceb5ea387f0d703ac3af 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
+@@ -30,6 +30,7 @@
+ #include "dpu_hw_ctl.h"
+ #include "dpu_hw_dspp.h"
+ #include "dpu_crtc.h"
++#include "dpu_cabl.h"
+ #include "dpu_plane.h"
+ #include "dpu_encoder.h"
+ #include "dpu_vbif.h"
+@@ -969,6 +970,7 @@ static void dpu_crtc_atomic_begin(struct drm_crtc *crtc,
+ 	_dpu_crtc_blend_setup(crtc);
+ 
+ 	_dpu_crtc_setup_cp_blocks(crtc);
++	dpu_cabl_begin(cstate, to_dpu_crtc_state(drm_atomic_get_old_crtc_state(state, crtc)));
+ 
+ 	/*
+ 	 * PP_DONE irq is only used by command mode for now.
+@@ -1506,7 +1508,9 @@ static struct msm_display_topology dpu_crtc_get_topology(
+ 	else
+ 		topology.num_lm = 1;
+ 
+-	if (crtc_state->ctm || crtc_state->gamma_lut)
++	if (crtc_state->ctm || crtc_state->gamma_lut ||
++	    to_dpu_crtc_state(crtc_state)->cabl ||
++	    (crtc_state->active && to_dpu_crtc_state(crtc_state)->cabl_clear))
+ 		topology.num_dspp = topology.num_lm;
+ 
+ 	return topology;
+@@ -1616,15 +1620,40 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
+ 	int rc = 0;
+ 
+ 	bool needs_dirtyfb = dpu_crtc_needs_dirtyfb(crtc_state);
++	struct dpu_crtc_state *old = to_dpu_crtc_state(drm_atomic_get_old_crtc_state(state, crtc));
++
++	/* Never restore a previous session's settings from a suspend snapshot.
++	 * Carry the bypass through blank until the next powered commit.
++	 */
++	if (cstate->cabl && (drm_atomic_crtc_needs_modeset(crtc_state) || state->duplicated)) {
++		cstate->cabl = false;
++		cstate->cabl_clear = true;
++#ifdef CONFIG_DRM_MSM_YLP_DAILYUSE
++		cstate->cabl_bypass = !!cstate->cabl_seq;
++		cstate->cabl_seq = 0;
++#endif
++	}
++	if (old->cabl_clear && old->base.active && !old->cabl)
++		cstate->cabl_clear = false;
+ 
+ 	/* don't reallocate resources if only ACTIVE has beeen changed */
+ 	if (crtc_state->mode_changed || crtc_state->connectors_changed ||
+-	    crtc_state->color_mgmt_changed) {
++	    crtc_state->color_mgmt_changed || cstate->cabl != old->cabl ||
++	    cstate->cabl_clear != old->cabl_clear ||
++	    (cstate->cabl_clear && crtc_state->active_changed)) {
+ 		rc = dpu_crtc_assign_resources(crtc, crtc_state);
+ 		if (rc < 0)
+ 			return rc;
+ 	}
+ 
++	if (cstate->cabl && (cstate->num_mixers != 2 ||
++	    !cstate->mixers[0].hw_dspp || !cstate->mixers[1].hw_dspp ||
++	    cstate->mixers[0].hw_dspp->idx != DSPP_0 ||
++	    cstate->mixers[1].hw_dspp->idx != DSPP_1 ||
++	    cstate->mixers[0].hw_lm != old->mixers[0].hw_lm ||
++	    cstate->mixers[1].hw_lm != old->mixers[1].hw_lm))
++		return -ENOSPC;
++
+ 	if (crtc_state->planes_changed || crtc_state->zpos_changed) {
+ 		if (dpu_use_virtual_planes)
+ 			rc = dpu_crtc_reassign_planes(crtc, crtc_state);
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.h b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.h
+index f5dd0b1f02f5a424e4317a35063c4d4b8f66d7b4..26063ce18ca4f92c1f99fa32f2c99a159815281a 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.h
+@@ -229,6 +229,12 @@ struct dpu_crtc {
+  */
+ struct dpu_crtc_state {
+ 	struct drm_crtc_state base;
++	bool cabl, cabl_clear;
++#ifdef CONFIG_DRM_MSM_YLP_DAILYUSE
++	u64 cabl_seq;
++	bool cabl_bypass;
++	u16 cabl_lut[256];
++#endif
+ 
+ 	bool bw_control;
+ 	bool bw_split_vote;
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_catalog.h b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_catalog.h
+index 699f29bcef1ee6f10dd33f89180f5dfdd76eb248..ba33a18f9aba70eff8aa5b96a2c0ed7fb5d06746 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_catalog.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_catalog.h
+@@ -82,6 +82,8 @@ enum {
+ enum {
+ 	DPU_DSPP_PCC = 0x1,
+ 	DPU_DSPP_GC,
++	DPU_DSPP_HIST,
++	DPU_DSPP_VLUT,
+ 	DPU_DSPP_MAX
+ };
+ 
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_ctl.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_ctl.c
+index 98a80919edc310f67e8a75b387c8677c53e96dfd..b3093c54417ddee8b28be8886a55d99abdf74336 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_ctl.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_ctl.c
+@@ -402,6 +402,12 @@ static void dpu_hw_ctl_update_pending_flush_dspp_sub_blocks(
+ 		return;
+ 
+ 	switch (dspp_sub_blk) {
++	case DPU_DSPP_HIST:
++		ctx->pending_dspp_flush_mask[dspp - DSPP_0] |= BIT(0);
++		break;
++	case DPU_DSPP_VLUT:
++		ctx->pending_dspp_flush_mask[dspp - DSPP_0] |= BIT(1);
++		break;
+ 	case DPU_DSPP_PCC:
+ 		ctx->pending_dspp_flush_mask[dspp - DSPP_0] |= BIT(4);
+ 		break;
+diff --git a/drivers/gpu/drm/msm/msm_kms.c b/drivers/gpu/drm/msm/msm_kms.c
+index b84b9d8909db0dc6132e1eaaea78726fcbc9d3fc..e17e06044cdab346719a5c0e90b0bec00a3daa12 100644
+--- a/drivers/gpu/drm/msm/msm_kms.c
++++ b/drivers/gpu/drm/msm/msm_kms.c
+@@ -24,6 +24,7 @@
+ #include "msm_kms.h"
+ #include "msm_mmu.h"
+ #include "ylp_first.h"
++#include "disp/dpu1/dpu_cabl.h"
+ #ifdef CONFIG_DRM_MSM_YLP_FIRST_SCANOUT
+ #include "dsi/dsi.h"
+ #endif
+@@ -90,6 +91,7 @@ static int msm_panel_pre_blank(struct drm_atomic_commit *state)
+ 	    !drm_atomic_crtc_needs_modeset(new))
+ 		return 0;
+ 
++	dpu_cabl_cancel(crtc);
+ 	return ylp_w00_pre_blank(bridge);
+ }
+ 
+@@ -319,6 +321,7 @@ void msm_drm_kms_unregister(struct device *dev)
+ 	struct msm_drm_private *priv = platform_get_drvdata(pdev);
+ 	struct drm_device *ddev = priv->dev;
+ 
++	dpu_cabl_unregister(ddev);
+ 	drm_atomic_helper_shutdown(ddev);
+ }
+ 
+@@ -555,6 +558,7 @@ void msm_drm_kms_post_init(struct device *dev)
+ 	struct drm_device *ddev = priv->dev;
+ 
+ 	drm_kms_helper_poll_init(ddev);
++	dpu_cabl_register(ddev);
+ 	if (msm_kms_keep_firmware_fb(dev) && ylp_first_setup(ddev))
+ 		return;
+ 	drm_client_setup(ddev, NULL);
+diff --git a/drivers/gpu/drm/panel/panel-ylp-w00.c b/drivers/gpu/drm/panel/panel-ylp-w00.c
+index 2be8bbce7c6acec5da7076dcf8f81dada0fe9859..c4e48f2432612df5f5e8b5d83ff48ea1cdbcbeb5 100644
+--- a/drivers/gpu/drm/panel/panel-ylp-w00.c
++++ b/drivers/gpu/drm/panel/panel-ylp-w00.c
+@@ -21,6 +21,7 @@
+ #include <linux/of_graph.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/ylp-panel.h>
++#include <linux/ylp-cabl.h>
+ #include <linux/ylp_stage.h>
+ 
+ #include <drm/display/drm_dsc.h>
+@@ -397,6 +398,13 @@ static struct ylp_w00_panel *ylp_from_bridge(struct drm_bridge *bridge)
+ 	return container_of(panel, struct ylp_w00_panel, panel);
+ }
+ 
++struct backlight_device *ylp_w00_backlight(struct drm_bridge *bridge)
++{
++	struct ylp_w00_panel *ctx = ylp_from_bridge(bridge);
++
++	return ctx ? ctx->bl : NULL;
++}
++
+ int ylp_w00_pre_blank(struct drm_bridge *bridge)
+ {
+ 	struct ylp_w00_panel *ctx = ylp_from_bridge(bridge);
+diff --git a/drivers/video/backlight/ylp-syr73758.c b/drivers/video/backlight/ylp-syr73758.c
+index a73936c8e5f85388a6e8c65c85482436713aad79..c0b1e8a955ec5e0d5231d0a8f0d1611765c01669 100644
+--- a/drivers/video/backlight/ylp-syr73758.c
++++ b/drivers/video/backlight/ylp-syr73758.c
+@@ -7,6 +7,7 @@
+ #include <linux/i2c.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
++#include <linux/ylp-cabl.h>
+ 
+ #ifdef CONFIG_DRM_MSM_YLP_DAILYUSE
+ #define ylp_trace dev_dbg
+@@ -30,6 +31,7 @@ struct ylp_bl {
+ 	int committed;
+ 	int requested;
+ 	int pending;
++	int scale, pending_scale;
+ 	struct gpio_desc *enable;
+ 	bool off, uncertain;
+ };
+@@ -76,7 +78,9 @@ static int ylp_reconcile(struct ylp_bl *pair)
+ 		return ret;
+ 	if (ret == max(pair->pending, YLP_MIN)) {
+ 		pair->committed = ret;
+-		pair->requested = pair->pending;
++		if (!pair->pending_scale)
++			pair->requested = pair->pending;
++		pair->scale = pair->pending_scale ?: 1024;
+ 	} else if (ret != pair->committed) {
+ 		return -EIO;
+ 	}
+@@ -171,6 +175,7 @@ static int ylp_set_pair(struct ylp_bl *pair, int level)
+ 
+ 	/* A gate or initialization failure cannot be verified by brightness. */
+ 	pair->pending = restart ? 0 : request;
++	pair->pending_scale = 0;
+ 	pair->uncertain = true;
+ 	if (restart) {
+ 		ret = ylp_gate(pair, true);
+@@ -236,9 +241,11 @@ static int ylp_update(struct backlight_device *bd)
+ 			ret = -EPERM;
+ 		else
+ 			ret = ylp_set_pair(pair, bd->props.brightness);
+-		if (!ret)
++		if (!ret) {
+ 			pair->requested = bd->props.brightness;
+-		else
++			pair->scale = 1024;
++			ylp_cabl_changed();
++		} else
+ 			bd->props.brightness = pair->requested;
+ 		return ret;
+ 	}
+@@ -248,6 +255,10 @@ static int ylp_update(struct backlight_device *bd)
+ 		return -EPERM;
+ 
+ 	ret = ylp_set_pair(pair, backlight_get_brightness(bd));
++	if (!ret) {
++		pair->scale = 1024;
++		ylp_cabl_changed();
++	}
+ 	if (ret && (bd->props.state & BL_CORE_FBBLANK) && !pair->uncertain && !pair->off) {
+ 		/* Blank failed at the read before the first write. */
+ 		bd->props.state &= ~BL_CORE_FBBLANK;
+@@ -268,6 +279,49 @@ static const struct backlight_ops ylp_ops = {
+ 	.controls_device = ylp_controls,
+ };
+ 
++/* 0 queries the most recent verified pair. Only the panel may toggle EN.
++ * A manual write wins even if it raced the preceding KMS flush.
++ */
++int ylp_bl_cabl(struct backlight_device *bd, struct ylp_level *level, u32 scale)
++{
++	struct ylp_bl *pair;
++	int ret;
++
++	if (!bd || bd->ops != &ylp_ops)
++		return -ENODEV;
++	pair = bl_get_data(bd);
++	guard(mutex)(&pair->lock);
++	if (pair->uncertain) {
++		ret = ylp_reconcile(pair);
++		if (ret)
++			return ret;
++	}
++	if (pair->off || backlight_is_blank(bd))
++		return -EAGAIN;
++	if (scale && scale != 1024) {
++		if (!READ_ONCE(allow_updates))
++			return -EPERM;
++		if (level->request != pair->requested)
++			return -ESTALE;
++		if (scale < 716 || scale > 1024 ||
++		    (pair->requested * 1024 / YLP_MAX) * scale < 124 * 1024)
++			return -ERANGE;
++	}
++	if (scale && scale != pair->scale) {
++		ret = ylp_set_pair(pair, DIV_ROUND_CLOSEST(pair->requested * scale, 1024));
++		if (ret) {
++			if (pair->uncertain)
++				pair->pending_scale = scale;
++			return ret;
++		}
++		pair->scale = scale;
++	}
++	level->request = pair->requested;
++	level->actual = pair->committed;
++	level->scale = pair->scale;
++	return 0;
++}
++
+ static void ylp_put_peer(void *data)
+ {
+ 	put_device(data);
+@@ -331,6 +385,7 @@ static int ylp_probe(struct i2c_client *client)
+ 		return dev_err_probe(dev, -ERANGE, "inherited brightness %d\n", ret);
+ 	pair->committed = ret;
+ 	pair->requested = ret;
++	pair->scale = 1024;
+ 	props.brightness = ret;
+ 	bd = devm_backlight_device_register(dev, "ylp-panel", dev, pair, &ylp_ops, &props);
+ 	if (IS_ERR(bd))
+diff --git a/include/linux/ylp-cabl.h b/include/linux/ylp-cabl.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..e84028b97f3a8f312e9500424d9d593489481702
+--- /dev/null
++++ b/include/linux/ylp-cabl.h
+@@ -0,0 +1,22 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _LINUX_YLP_CABL_H
++#define _LINUX_YLP_CABL_H
++#include <linux/types.h>
++
++struct drm_bridge;
++struct backlight_device;
++
++struct ylp_level {
++	u32 request, actual, scale;
++};
++
++struct backlight_device *ylp_w00_backlight(struct drm_bridge *bridge);
++int ylp_bl_cabl(struct backlight_device *bd, struct ylp_level *level, u32 scale);
++#if defined(CONFIG_DRM_MSM_YLP_DAILYUSE) && defined(CONFIG_DRM_MSM_YLP_FIRST_SCANOUT) && \
++	defined(CONFIG_BACKLIGHT_YLP_SYR73758)
++#define YLP_CABL_AVAILABLE
++void ylp_cabl_changed(void);
++#else
++static inline void ylp_cabl_changed(void) {}
++#endif
++#endif

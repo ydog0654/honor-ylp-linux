@@ -160,8 +160,22 @@ private. Separate the diagnostic build from timing measurements.
 
 ## Optional desktop sources
 
-The [GNOME Shell overlay](../nixos/desktop/brightness.nix) handles missing
-EDID strings on the built-in DSI panel. It applies only to Shell 51.1.
+The [GNOME brightness module](../nixos/desktop/brightness.nix) handles missing
+EDID strings on the built-in DSI panel through a Shell 51.1 overlay.
+It also imports [content-adaptive backlight control](../nixos/desktop/cabl.nix)
+with `Medium` enabled by default. Use `services.ylp-cabl.enable = false;`
+to keep manual brightness alone. This desktop module requires the integrated
+native panel and the paired backlight driver. The minimal preview omits it.
+The controller uses `/dev/ylp-cabl` only during an unlocked graphical user
+session. Closing it restores the manual request on a lit panel.
+
+On the integrated tablet at 165 Hz with a fixed desktop and a brightness
+request of 1052/4095, battery power averaged 4.567 W off, 4.223 W on and
+4.578 W off (45 samples per segment at 1 Hz after 8 seconds of settling).
+The reduction was 0.350 W (7.65%) for this scene. The owner reported no
+visible issues. Both 120 and 165 Hz, manual brightness and lock/unlock
+were exercised. The measurement used a temporary controller.
+
 The [sleep policy](../nixos/desktop/sleep.nix) and [guard](../nixos/desktop/sleep.py)
 are paired sources for the integrated GNOME system. They require a locked
 Wayland seat, the board panel, the PCM40 owner and the kernel result

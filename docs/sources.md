@@ -155,6 +155,8 @@ preserves details of earlier tests and their original limits.
 | [0075](../kernel/0075-ylp-video-fifo.patch) | Distinguish video FIFO underflow and overflow from occupancy and lane errors. |
 | [0076](../kernel/0076-ylp-sspp-ownership.patch) | Drop stale pipe bindings on invisible virtual planes before another plane reuses the SSPP. |
 | [0079](../kernel/0079-ylp-165-peak.patch) | Apply the core IB floor to the shared memory path during nonzero fetch demand in the exact YLP 165 Hz mode. [Tablet results](hardware.md#165-hz-peak-bandwidth). |
+| [0080](../kernel/0080-dpu-dspp-ownership.patch) | Preserve another mixer's DSPP ownership and clear released references. |
+| [0081](../kernel/0081-ylp-cabl.patch) | Sample paired histograms, commit both compensation tables and scale the two backlight controllers. [Desktop policy](integration.md#optional-desktop-sources). |
 
 ## Dual-PHY USB role switching
 
@@ -186,7 +188,7 @@ Clock programming, panel timings and the watchdog sequence are unchanged.
 
 ## Public verification
 
-All 78 patches applied against Linux v7.4 and 471 source digests matched.
+All 80 patches applied against Linux v7.4 and 475 source digests matched.
 The ARM64 preview check compiled dpu_core_perf.o and verified USB, RTC and MCQ device tree wiring.
 
 ### Driver interface snapshot (0078)

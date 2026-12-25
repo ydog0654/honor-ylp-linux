@@ -10,6 +10,8 @@
 
 ## 当前功能概览
 
+[GNOME 亮度模块](../nixos/desktop/brightness.nix)默认启用 Medium 内容自适应背光（CABL），可用 `services.ylp-cabl.enable = false;` 关闭。集成系统在 165 Hz、亮度请求 1052/4095 的静态桌面实测整机节电 0.350 W（7.65%），机主未发现画面异常。收益随内容和亮度变化。最小预览系统不加载该桌面模块。
+
 以下为 2026-12-24 同一台 YLP-W00 VB 集成系统的实机结果：
 
 - NixOS 已能从原生 UFS 启动，MCQ 和挂起恢复有实测。

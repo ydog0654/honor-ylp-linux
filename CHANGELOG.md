@@ -8,6 +8,9 @@ results are identified separately in the hardware document.
 
 ## Unreleased
 
+- Preserve DSPP ownership and add paired content-adaptive backlight control.
+  The [GNOME brightness module](nixos/desktop/brightness.nix) defaults to Medium.
+
 - Organize first-time reader guidance, contribution instructions and
   current hardware evidence; retain the historical Chinese test records.
 - Document the later PCM40 daily-volume boot/module-registration result
