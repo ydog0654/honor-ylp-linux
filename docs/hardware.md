@@ -43,9 +43,9 @@ network service retried. These times describe two boots on the same tablet.
 Both the greeter and desktop loaded the brightness resource. An early
 service override also replaced `PATH`. Restoring the session path in a
 GIO comparison increased visible launchers from 11 to 31, including
-Settings. The published drop-in only sets the resource override. The
-corrected system generation passed configuration and resource checks;
-the desktop launcher count after reboot was not independently verified.
+Settings. The published drop-in only sets the resource override. After
+rebooting into the corrected system, GIO enumerated 31 visible launchers
+in the running Shell environment, including Settings.
 
 ### PCM40 sampling update
 
