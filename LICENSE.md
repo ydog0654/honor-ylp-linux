@@ -29,9 +29,11 @@ notices, copyright lines and SPDX identifiers with each file.
 * **tools/** — The preparation, build, DT check and test scripts specify
   GPL-2.0-only. The diagnostic helper has no separate license declaration.
 * **nixos/media/** — The microphone array, PipeWire bridge and voice
-  engine use [MIT](LICENSES/MIT). The speaker filter and its C tests use
-  [LGPL-2.1-or-later](LICENSES/LGPL-2.1). The session control, RAW camera
-  utility and standalone build expression use GPL-2.0-only. AudioReach
+  engine and automatic routing test use [MIT](LICENSES/MIT). The speaker
+  and voice filters, their C tests and the voice filter's graph and package
+  use [LGPL-2.1-or-later](LICENSES/LGPL-2.1). The desktop module, test
+  shell, library build expression, session control, RAW camera utility and
+  standalone build expression use GPL-2.0-only. AudioReach
   topology input uses BSD-3-Clause. External dependencies, including
   the AudioReach macros, keep their own terms.
 * **Other nixos/ files** — The USB compatibility module, its mock and test script,

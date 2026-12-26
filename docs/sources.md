@@ -9,10 +9,11 @@ patch series, build and verification record.
 | --- | --- |
 | Linux v7.4 | `87b69755cfd30f028f8f8822a7f1ea88036f7d88` |
 | Linux port main | `5e924399eb31610b1fd94aea4043543c5c6fd8a8` |
-| Integration main at export | `977e0c7fa3632fd5cfc9d9ebf2df8da4bbe94023` |
-| Previous public snapshot | `de749ef512b1c437d2ea15ebb98530cb902c49a1` |
+| Joint boot volume integration | `977e0c7fa3632fd5cfc9d9ebf2df8da4bbe94023` |
+| Integration main at export | `0dbdc200a3573c68e715aacd66ac60e37c5152d4` |
+| Previous public snapshot | `3f14b04a64faf214775e7a44e61a14817bddef15` |
 
-The two port hashes identify source snapshots in separate repositories.
+The port and integration hashes identify snapshots in separate repositories.
 Only the [upstream commit](../kernel/upstream) is needed to build this
 export. The [series](../kernel/series) records the apply order, including
 the historical gap before 0004. The order matters. Use the complete series
@@ -222,11 +223,26 @@ and [DP](../board/kaanapali-honor-ylp-w00-dp.dts) trees plus the
 [three-microphone overlay](../board/kaanapali-honor-ylp-w00-mic-array.dtso).
 The [PCM40 cancellation fix](../kernel/pcm40/cancel-start.patch) applies to
 the separate speaker module. The [media components](../nixos/media/)
-include the camera utility, on-demand voice tools, V9 filter and AudioReach
+include the camera utility, voice tools and filter, V9 filter and AudioReach
 topology source. The integrated desktop configuration, modified camera
 stack, device-specific tuning and Droidloom Codec2 service are separate.
 
 ## Public verification
+
+### Desktop microphone update
+
+The [filter and graph](../nixos/media/auto/) and their tests come from the
+integration revision above. The public package wraps the existing MIT voice
+engine. Its NixOS module supplies the internal microphone rules separately
+from the private desktop and leaves speakers untouched. The [media manifest](../nixos/media/files.sha256)
+covers the public source files used in this profile. The host plugin and
+[synthetic recording replay](build.md#automatic-microphone-processing)
+passed with PipeWire 1.6.11 and WirePlumber 0.5.19. The integration team
+also ran this test with PipeWire 1.6.12 and WirePlumber 0.5.21. Automatic
+routing still awaits verification on the tablet. The Linux patches, device
+trees and kernel checksums are unchanged.
+
+### Joint kernel snapshot
 
 The full series of **86 patches** applied to Linux v7.4. All **595** source
 digests matched. The joint ARM64 object and DT checks, Pogo replay and host
@@ -234,7 +250,7 @@ media build passed. The dual topology reproduced three-channel capture
 and stereo playback. The [build guide](build.md#joint-camera-and-audio-checks)
 lists the optional inputs. These checks did not boot the preview.
 
-The integrated candidate at the revisions above passed offline checks for
+The joint boot candidate at `977e0c7f` passed offline checks for
 the combined device tree, 37 bundled modules, 66 stage 2 modules, two
 topologies and four boot payloads. The [hardware results](hardware.md)
 identify which individual builds ran on the device. No combined image,

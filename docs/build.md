@@ -172,6 +172,41 @@ adds two-channel DP playback. The compiler may report unresolved
 The matching DSP port driver supplies them at runtime. Device binding and
 external audio on the combined system remain untested.
 
+### Automatic microphone processing
+
+The [desktop module](../nixos/media/auto/module.nix) loads a passive
+PipeWire filter for `alsa_input.ylp_w00.mic3`. It expects the YLP-W00-Mic1
+UCM profile and the MM3 topology above, with AMIC3, AMIC1 and AMIC5 in
+that order. The public headless example does not load the module. On an
+already integrated NixOS desktop, add `./nixos/media/auto/module.nix` to
+the system's `imports`, adjusting the relative path to the checkout.
+The matching board UCM files and firmware are separate inputs.
+
+The filter processes three 48 kHz channels through the speech mask, RNNoise
+and automatic gain control. WirePlumber connects its mono output to clients
+recording the internal array. The last active recording stream
+controls processing. An application that only mutes its own output can
+keep recording. A passive connection can remain while idle. Direct ALSA
+hardware access bypasses this policy.
+The [manual capture utility](../nixos/media/array/capture.py) remains a
+separate diagnostic tool. It takes exclusive control of the ALSA route.
+Ordinary recording requires no command-line capture process.
+
+Run these commands from the repository root to check the source manifest,
+build just the filter and exercise the automatic path on the host.
+
+```sh
+sha256sum --strict --quiet -c nixos/media/files.sha256
+nix-build --no-out-link -E 'let pkgs = import (import ./shell.nix).nixpkgsSource {}; in (pkgs.callPackage ./nixos/media {}).voiceFilter'
+nix-shell --pure nixos/media/auto/test-shell.nix --run 'dbus-run-session -- python3 -IB nixos/media/auto/test.py'
+```
+
+The test uses a short-lived directory below `/tmp` for the Unix sockets.
+The [test environment](../nixos/media/auto/test-shell.nix) evaluates the
+public ARM64 profile with and without the module and runs the host plugin
+under a private PipeWire session. The test uses synthetic sources. It does
+not require a tablet or sample recordings.
+
 ## 3. Link the kernel and modules
 
 ```sh

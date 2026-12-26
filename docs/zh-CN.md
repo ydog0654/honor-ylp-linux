@@ -17,7 +17,8 @@
 **本次联合构建只做了离线检查，尚未试启。** [联合内核与项目提交](sources.md)配对制卷，开发线和 main 的 64 MiB 卷逐字节一致，四项载荷与模拟队列通过。[公开构建](build.md#joint-camera-and-audio-checks)可选 `YLP_JOINT=1`，另提供[媒体组件源码](../nixos/media/)。 下列实测来自同一台平板上的不同专项版本。集成桌面用到的固件、校准和完整用户配置不随源码分发。
 
 - [三摄](hardware.md#cameras)均通过 RAW10 采集、CPU SoftISP 和 PipeWire 输出。主摄完成对比度自动对焦扫描，GNOME Snapshot 以前摄预览。未保存照片，软件 ISP 仍用未校准配置，闪光灯禁用。
-- [三麦与六扬声器](hardware.md#audio)分别通过 48 kHz 三路录音及弱声增益对照、低音量试听及一次插线休眠恢复。语音处理按需运行，未验证物理同步与阵列几何。集成桌面默认开启 V9，保留原有保护。默认开启后的首次实体输出仍待核验。
+- [三麦](hardware.md#audio)此前在平板上手动完成 48 kHz 三路录音及弱声增益对照。新版集成桌面在应用录制内置麦克风时自动开启三麦降噪和增益，输出单声道。最后一个录音流暂停或关闭后停止处理，空闲 250 毫秒后挂起采集。主机已用合成音源验证自动启停，平板应用选路、硬件释放和语音质量仍待实测。公开仓提供[可选模块和验证入口](build.md#automatic-microphone-processing)，手动工具保留供诊断。物理同步与阵列几何未验证。
+- [六扬声器](hardware.md#audio)通过低音量试听及一次插线休眠恢复。集成桌面默认开启 V9，保留原有保护。默认开启后的首次实体输出仍待核验。
 - [亮屏与视频](hardware.md#screen-on-power-and-video)保留 165 Hz、CABL Medium 和原休眠策略。三段静态测量不足以证明净节电。Droidloom 0.1.0-73 临时 Codec2 修复通过 HEVC 8/10 位 ByteBuffer 逐样本比对，验收后恢复原服务。Surface 和 HDR 待验。
 - [USB-C DP Alt Mode](hardware.md#displayport-alt-mode)已实现并完成离线检查，外屏协商、画面、双声道音频、USB 共存、热插拔和休眠恢复均待实机验收。
 

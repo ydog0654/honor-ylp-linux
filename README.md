@@ -27,9 +27,12 @@ These results come from several NixOS builds on one YLP-W00 VB.
   ISP output and PipeWire video. The main camera passed an autofocus scan.
   GNOME Snapshot previewed the front camera. The flash stays disabled
   and the software ISP uses an uncalibrated profile.
-- [Three microphones and six speakers](docs/hardware.md#audio). Voice
-  enhancement runs on request. The integrated desktop enables the V9
-  speaker effect by default. Listening tests covered low volume.
+- [Three microphones and six speakers](docs/hardware.md#audio). The tablet
+  tests used manual voice processing and low-volume V9 speaker playback.
+  The new [PipeWire module](docs/build.md#automatic-microphone-processing)
+  starts noise suppression and automatic gain control when an application
+  records the internal microphone. Both stop with the last active stream. Automatic routing has offline coverage only.
+  V9 remains enabled by default on the integrated desktop.
 - [Earlier touchscreen startup and adaptive backlight](docs/hardware.md#desktop-startup).
   On the December 25 test boot, touch input was ready before the login shell.
 - USB-C dual role, including 480 Mbps NCM peripheral and 5 Gbps Host

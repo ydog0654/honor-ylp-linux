@@ -17,7 +17,7 @@ and userspace. The [source guide](sources.md) identifies what is public.
 | Display and GPU | Native dual-DSI 3200 × 2136 at 120/165 Hz and hardware-accelerated Wayland. | [165 Hz fix](#165-hz-peak-bandwidth) followed by no further artifacts reported in daily use; root cause and long-term reliability not established. |
 | Touch and Pogo | Touchscreen, keyboard and touchpad work. The live keymap now maps the Pogo Esc scan to Escape and preserves Back. | Physical Esc after the remap and Android app delivery await testing. Pen pressure and hover are unsupported. |
 | Wi-Fi, Bluetooth and sensors | Wireless traffic, Bluetooth and motion/light sensing demonstrated. | Reconnection and automatic brightness not fully validated; desktop auto-rotation not implemented. |
-| [Audio](#audio) | Three-channel capture, on-demand speech processing and V9 speaker playback at low volume. | Array synchronization, calibrated audio, analog headsets and PCM40 recovery after a temperature-read rejection. |
+| [Audio](#audio) | Three-channel capture, manually started speech processing and V9 speaker playback at low volume. | Automatic recording and release, array synchronization, calibrated audio, analog headsets and PCM40 recovery after a temperature-read rejection. |
 | USB-C | NCM peripheral at 480 Mbps. USB 3.0 storage mounted at a negotiated link rate of 5 Gbps. | An insertion produced a USB 2 path error. USB 2-only Host, both orientations, role changes and 10 Gbps await further testing. |
 | [DisplayPort Alt Mode](#displayport-alt-mode) | Implemented and checked offline. | No on-device negotiation, external picture or sound verified. |
 | Power and suspend | [Battery-only wake](#battery-only-resume) and overnight suspend succeeded; about 135 mW average estimated from the battery gauge. | Exact wake failure mechanism, deep-resource state and repeatability remain open. Peak charge negotiation not characterized. |
@@ -27,7 +27,7 @@ and userspace. The [source guide](sources.md) identifies what is public.
 
 ### Combined candidate checked offline
 
-The [paired revisions](sources.md) produced the same 64 MiB recovery
+The [joint volume build](sources.md) at project revision `977e0c7f` produced the same 64 MiB recovery
 volume on the integration branch and on main. A readback of the local
 ext4 file matched all four payloads. The compressed initramfs used
 33,076,417 bytes of its 32 MiB limit. It contains the V9-tested PCM40
@@ -76,13 +76,29 @@ controller and lamp nodes stayed disabled.
 
 **Microphones.** On `4cbac876a`, one 18-second recording at 48 kHz
 produced 864,000 frames of three-channel signed 16-bit audio. The
-on-demand speech processor combines a three-channel mask, RNNoise and
+manually started speech processor combines a three-channel mask, RNNoise and
 automatic gain control. On the same recording, enabling gain control
 raised the selected louder and quieter speech windows by 22.50 and
 23.36 dB respectively. It left both quiet end windows at unity gain.
 These are level changes. They do not measure noise rejection or prove
-physical synchronization, microphone positions or beamforming. Normal
-recording does not start the processor.
+physical synchronization, microphone positions or beamforming. That
+build required an explicit command to process speech.
+
+**Automatic microphone path, offline only.** The newer desktop policy
+routes recordings of the internal MM3 array through a passive PipeWire
+filter. It consumes three channels at 48 kHz and supplies mono speech.
+A host [replay](build.md#automatic-microphone-processing) with synthetic
+sources checked default and saved internal selections. When two clients
+recorded together, the array stayed active until the second one closed.
+Pausing the last PulseAudio stream also stopped processing while the
+client kept the stream open. The idle timeout is 250 ms. A later recording
+restarted processing without a command. An external source
+bypassed the filter, including after removal of the internal source.
+The filter matched the reference engine across three activations with
+variable block sizes. Its 1,920-sample processing delay is 40 ms at 48 kHz.
+End-to-end latency, application routing, physical capture shutdown and
+speech quality still need a tablet test.
+This userspace change keeps the joint boot volume unchanged.
 
 **Speakers.** On `d9832d7e8`, the six-speaker output passed left/right
 checks and a low-volume comparison with the effect off, V8 and V9.
