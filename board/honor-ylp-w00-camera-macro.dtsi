@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/* CCI2 master 0, PMK8850 clock output 2, one lane into PHY2. */
+&apps_rsc {
+	regulators-0 {
+		l7b: ldo7 {
+			regulator-name = "pmh0101_l7";
+			regulator-min-microvolt = <2830000>;
+			regulator-max-microvolt = <2830000>;
+			regulator-allow-set-load;
+			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM RPMH_REGULATOR_MODE_AUTO>;
+		};
+
+		ls3b: ls3 {
+			regulator-name = "pmh0101_ls3";
+		};
+
+		ls4b: ls4 {
+			regulator-name = "pmh0101_ls4";
+		};
+	};
+};
+
+&ylp_l3d {
+	regulator-allow-set-load;
+	regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM RPMH_REGULATOR_MODE_AUTO>;
+};
+
+&ylp_pmk_gpios {
+	macro_mclk: camera-mclk2-state {
+		pins = "gpio2";
+		function = "func2";
+		power-source = <0>;
+		output-enable;
+	};
+
+	macro_mclk_sleep: camera-mclk2-sleep-state {
+		pins = "gpio2";
+		function = "func2";
+		bias-high-impedance;
+	};
+};
+
+&tlmm {
+	macro_control: macro-control-state {
+		pins = "gpio105", "gpio211";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		output-low;
+	};
+
+	macro_control_sleep: macro-control-sleep-state {
+		pins = "gpio105", "gpio211";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+		output-low;
+	};
+};
+
+/* SP4 uses the TLMM strong pull only while CCI owns the live bus. */
+&cci2_i2c0_default {
+	scl-pins {
+		/delete-property/ bias-disable;
+		bias-pull-up = <2200>;
+	};
+
+	sda-pins {
+		/delete-property/ bias-disable;
+		bias-pull-up = <2200>;
+	};
+};
+
+&cci2_i2c0_sleep {
+	scl-pins {
+		function = "cci_i2c_scl";
+	};
+
+	sda-pins {
+		function = "cci_i2c_sda";
+	};
+};
+
+&cci2 {
+	pinctrl-0 = <&cci2_i2c0_default>;
+	pinctrl-1 = <&cci2_i2c0_sleep>;
+	status = "okay";
+};
+
+&cci2_i2c1 {
+	status = "disabled";
+};
+
+&cci2_i2c0 {
+	clock-frequency = <400000>;
+
+	macro_camera: camera@36 {
+		compatible = "smartsens,sc202cs";
+		reg = <0x36>;
+		clocks = <&rpmhcc RPMH_DIV_CLK1>;
+		avdd-supply = <&l7b>;
+		dovdd-supply = <&l8b>;
+		ls1-supply = <&ls3b>;
+		ls2-supply = <&ls4b>;
+		reset-gpios = <&tlmm 105 GPIO_ACTIVE_LOW>;
+		enable-gpios = <&tlmm 211 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default", "sleep";
+		pinctrl-0 = <&macro_mclk &macro_control>;
+		pinctrl-1 = <&macro_mclk_sleep &macro_control_sleep>;
+		orientation = <1>;
+		rotation = <90>;
+
+		port {
+			macro_out: endpoint {
+				data-lanes = <1>;
+				link-frequencies = /bits/ 64 <336000000>;
+				remote-endpoint = <&phy2_in>;
+			};
+		};
+	};
+};
+
+&csiphy2 {
+	vdda-1p2-supply = <&l1d>;
+	vdda-0p9-supply = <&ylp_l3d>;
+	status = "okay";
+};
+
+&csiphy2_in_port {
+	phy2_in: endpoint {
+		data-lanes = <1>;
+		remote-endpoint = <&macro_out>;
+	};
+};
+
+&csiphy2_out_port {
+	phy2_out: endpoint {
+		remote-endpoint = <&ylp_camss2_in>;
+	};
+};
+
+&camss_csiphy2_in_port {
+	ylp_camss2_in: endpoint {
+		data-lanes = <1>;
+		remote-endpoint = <&phy2_out>;
+	};
+};

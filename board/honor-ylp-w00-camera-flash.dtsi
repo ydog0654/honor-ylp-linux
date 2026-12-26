@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: BSD-3-Clause
+#include <dt-bindings/leds/common.h>
+
+/*
+ * Rear and macro share a single output, never two independent budgets.
+ * Do not link a sensor to a disabled V4L2 flash subdev. These are the
+ * aggregate SP4 ceilings, not a safe operating current.
+ */
+&spmi_bus0 {
+	ylp_flash_pmic: pmic@1 {
+		compatible = "qcom,pmh0101", "qcom,spmi-pmic";
+		reg = <1 SPMI_USID>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "disabled";
+
+		pmh0101_flash: led-controller@ee00 {
+			compatible = "honor,ylp-w00-flash-led", "qcom,pmh0101-flash-led",
+				     "qcom,spmi-flash-led";
+			reg = <0xee00>;
+			status = "disabled";
+
+			ylp_shared_flash: led-0 {
+				function = LED_FUNCTION_FLASH;
+				function-enumerator = <0>;
+				color = <LED_COLOR_ID_YELLOW>;
+				led-sources = <1>, <4>;
+				led-max-microamp = <500000>;
+				flash-max-microamp = <2000000>;
+				flash-max-timeout-us = <1280000>;
+			};
+		};
+	};
+};

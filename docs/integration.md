@@ -59,7 +59,10 @@ the RTC overlay. The complete integrated tablet tree includes additional
 display, radio and audio dependencies. A later integrated dual-PHY OTG
 build demonstrated USB Host mass storage at a negotiated 5 Gbps. See
 [hardware results](hardware.md#latest-integrated-daily-use-results-2026-12-25)
-for the remaining USB test boundaries. DisplayPort Alt Mode is not enabled.
+for the remaining USB test boundaries. The base tree leaves DisplayPort off.
+The [joint profile](build.md#joint-camera-and-audio-checks) compiles an
+optional DisplayPort path. Negotiation, video, audio and recovery still
+need [hardware verification](hardware.md#displayport-alt-mode).
 
 ## NixOS boundaries
 
@@ -201,8 +204,10 @@ has to acknowledge the transition.
 The separate PCM40 ALSA module needs the matching board implementation
 and protected speaker data, which are outside this repository. On the
 integrated source, apply the [supply sampling patch](../kernel/pcm40/temperature.patch)
-after the ownership changes, then add the [sleep client](../kernel/pcm40/sleep.h)
-and apply its [registration patch](../kernel/pcm40/sleep.patch). Both patches
+after the ownership changes. Apply the
+[start cancellation guard](../kernel/pcm40/cancel-start.patch) before
+adding the [sleep client](../kernel/pcm40/sleep.h)
+and applying its [registration patch](../kernel/pcm40/sleep.patch). These patches
 were applied without fuzz. They are independent of the Linux patch series.
 
 The module checks fresh temperature and voltage at startup. During playback
@@ -212,8 +217,9 @@ attempts in total. After three failures playback stops. Following a clean
 shutdown, a new ALSA start request can retry after one second. Hardware
 faults and incomplete shutdown still block recovery. Offline tests covered
 these paths. The later integrated daily volume booted with the updated
-module loaded and the sound card registered; actual playback and recovery
-from a naturally occurring rejection remain unverified. See
+module loaded and the sound card registered. Later [V9 tests](hardware.md#audio)
+verified low-volume playback. Recovery from a naturally occurring sampling
+rejection remains unverified. See
 [PCM40 sampling update](hardware.md#pcm40-sampling-update).
 
 The [optional USB watcher](../nixos/usb/) supports systems using the old

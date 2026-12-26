@@ -1,0 +1,4428 @@
+diff --git a/Documentation/devicetree/bindings/display/msm/dp-controller.yaml b/Documentation/devicetree/bindings/display/msm/dp-controller.yaml
+index 094a6383bb779a31cd8a116968f8799f1dec22db..63e1b515a355e82545565157028c181ce4d27e70 100644
+--- a/Documentation/devicetree/bindings/display/msm/dp-controller.yaml
++++ b/Documentation/devicetree/bindings/display/msm/dp-controller.yaml
+@@ -19,6 +19,7 @@ properties:
+     oneOf:
+       - enum:
+           - qcom,glymur-dp
++          - qcom,kaanapali-dp
+           - qcom,sa8775p-dp
+           - qcom,sc7180-dp
+           - qcom,sc7280-dp
+@@ -275,6 +276,7 @@ allOf:
+           contains:
+             # 2 streams MST
+             enum:
++              - qcom,kaanapali-dp
+               - qcom,sc8180x-dp
+               - qcom,sdm845-dp
+               - qcom,sm8350-dp
+diff --git a/Documentation/devicetree/bindings/display/msm/qcom,kaanapali-mdss.yaml b/Documentation/devicetree/bindings/display/msm/qcom,kaanapali-mdss.yaml
+index 9f935defd6b126e37dbf83d840a45aa952a46deb..b4851d1d48eafafcfa346d35723da8a8c8b3de3f 100644
+--- a/Documentation/devicetree/bindings/display/msm/qcom,kaanapali-mdss.yaml
++++ b/Documentation/devicetree/bindings/display/msm/qcom,kaanapali-mdss.yaml
+@@ -48,6 +48,13 @@ patternProperties:
+       compatible:
+         const: qcom,kaanapali-dpu
+ 
++  "^displayport-controller@[0-9a-f]+$":
++    type: object
++    additionalProperties: true
++    properties:
++      compatible:
++        const: qcom,kaanapali-dp
++
+   "^dsi@[0-9a-f]+$":
+     type: object
+     additionalProperties: true
+diff --git a/drivers/gpu/drm/bridge/aux-hpd-bridge.c b/drivers/gpu/drm/bridge/aux-hpd-bridge.c
+index a2e525aa57887ed9acc076db226021cadc39e862..19a4c7981ddd57aebba8e48dc9e4625eb5634832 100644
+--- a/drivers/gpu/drm/bridge/aux-hpd-bridge.c
++++ b/drivers/gpu/drm/bridge/aux-hpd-bridge.c
+@@ -7,7 +7,9 @@
+ #include <linux/auxiliary_bus.h>
+ #include <linux/export.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/of.h>
++#include <linux/workqueue.h>
+ 
+ #include <drm/drm_atomic_helper.h>
+ #include <drm/drm_bridge.h>
+@@ -15,7 +17,26 @@
+ 
+ static DEFINE_IDA(drm_aux_hpd_bridge_ida);
+ 
++/*
++ * Type-C may report HPD before the auxiliary driver probes, or while
++ * polling is suspended. Keep the undelivered level with the device,
++ * independent of the driver's lifetime.
++ */
++struct drm_aux_hpd_device {
++	struct auxiliary_device adev;
++	struct mutex lock;
++	struct drm_bridge *enabled;
++	enum drm_connector_status status;
++	bool pending;
++};
++
++static struct drm_aux_hpd_device *to_hpd_device(struct device *dev)
++{
++	return container_of(to_auxiliary_dev(dev), struct drm_aux_hpd_device, adev);
++}
++
+ struct drm_aux_hpd_bridge_data {
++	struct work_struct replay;
+ 	struct drm_bridge bridge;
+ 	struct device *dev;
+ };
+@@ -29,7 +50,7 @@ static void drm_aux_hpd_bridge_release(struct device *dev)
+ 	of_node_put(adev->dev.platform_data);
+ 	of_node_put(adev->dev.of_node);
+ 
+-	kfree(adev);
++	kfree(to_hpd_device(dev));
+ }
+ 
+ static void drm_aux_hpd_bridge_free_adev(void *_adev)
+@@ -50,16 +71,20 @@ static void drm_aux_hpd_bridge_free_adev(void *_adev)
+  */
+ struct auxiliary_device *devm_drm_dp_hpd_bridge_alloc(struct device *parent, struct device_node *np)
+ {
++	struct drm_aux_hpd_device *hpd;
+ 	struct auxiliary_device *adev;
+ 	int ret;
+ 
+-	adev = kzalloc_obj(*adev);
+-	if (!adev)
++	hpd = kzalloc_obj(*hpd);
++	if (!hpd)
+ 		return ERR_PTR(-ENOMEM);
+ 
++	adev = &hpd->adev;
++	mutex_init(&hpd->lock);
++	hpd->status = connector_status_disconnected;
+ 	ret = ida_alloc(&drm_aux_hpd_bridge_ida, GFP_KERNEL);
+ 	if (ret < 0) {
+-		kfree(adev);
++		kfree(hpd);
+ 		return ERR_PTR(ret);
+ 	}
+ 
+@@ -76,7 +101,7 @@ struct auxiliary_device *devm_drm_dp_hpd_bridge_alloc(struct device *parent, str
+ 		of_node_put(adev->dev.platform_data);
+ 		of_node_put(adev->dev.of_node);
+ 		ida_free(&drm_aux_hpd_bridge_ida, adev->id);
+-		kfree(adev);
++		kfree(hpd);
+ 		return ERR_PTR(ret);
+ 	}
+ 
+@@ -148,16 +173,54 @@ EXPORT_SYMBOL_GPL(drm_dp_hpd_bridge_register);
+  */
+ void drm_aux_hpd_bridge_notify(struct device *dev, enum drm_connector_status status)
+ {
+-	struct auxiliary_device *adev = to_auxiliary_dev(dev);
+-	struct drm_aux_hpd_bridge_data *data = auxiliary_get_drvdata(adev);
++	struct drm_aux_hpd_device *hpd = to_hpd_device(dev);
+ 
+-	if (!data)
+-		return;
+-
+-	drm_bridge_hpd_notify(&data->bridge, status);
++	guard(mutex)(&hpd->lock);
++	WRITE_ONCE(hpd->status, status);
++	hpd->pending = !hpd->enabled;
++	if (hpd->enabled)
++		drm_bridge_hpd_notify(hpd->enabled, status);
+ }
+ EXPORT_SYMBOL_GPL(drm_aux_hpd_bridge_notify);
+ 
++static void drm_aux_hpd_replay(struct work_struct *work)
++{
++	struct drm_aux_hpd_bridge_data *data =
++		container_of(work, struct drm_aux_hpd_bridge_data, replay);
++	struct drm_aux_hpd_device *hpd = to_hpd_device(data->dev);
++
++	guard(mutex)(&hpd->lock);
++	/* A newer notification supersedes the pending event. */
++	if (hpd->enabled && hpd->pending) {
++		hpd->pending = false;
++		drm_bridge_hpd_notify(hpd->enabled, hpd->status);
++	}
++}
++
++static void drm_aux_hpd_enable(struct drm_bridge *bridge)
++{
++	struct drm_aux_hpd_bridge_data *data =
++		container_of(bridge, struct drm_aux_hpd_bridge_data, bridge);
++	struct drm_aux_hpd_device *hpd = to_hpd_device(data->dev);
++
++	guard(mutex)(&hpd->lock);
++	hpd->enabled = bridge;
++	if (hpd->pending)
++		schedule_work(&data->replay);
++}
++
++static void drm_aux_hpd_disable(struct drm_bridge *bridge)
++{
++	struct drm_aux_hpd_bridge_data *data =
++		container_of(bridge, struct drm_aux_hpd_bridge_data, bridge);
++	struct drm_aux_hpd_device *hpd = to_hpd_device(data->dev);
++
++	scoped_guard(mutex, &hpd->lock)
++		hpd->enabled = NULL;
++
++	cancel_work_sync(&data->replay);
++}
++
+ static int drm_aux_hpd_bridge_attach(struct drm_bridge *bridge,
+ 				     struct drm_encoder *encoder,
+ 				     enum drm_bridge_attach_flags flags)
+@@ -170,8 +233,33 @@ static const struct drm_bridge_funcs drm_aux_hpd_bridge_funcs = {
+ 	.atomic_destroy_state = drm_atomic_helper_bridge_destroy_state,
+ 	.atomic_duplicate_state = drm_atomic_helper_bridge_duplicate_state,
+ 	.attach	= drm_aux_hpd_bridge_attach,
++	.hpd_enable = drm_aux_hpd_enable,
++	.hpd_disable = drm_aux_hpd_disable,
+ };
+ 
++/**
++ * drm_aux_hpd_bridge_get_status - sample the out-of-band HPD level
++ * @bridge: last bridge in the chain
++ *
++ * Return: The last reported HPD level (low before the first event), or
++ * connector_status_unknown for a different kind of bridge. A downstream
++ * sink disappearing behind a dock need not change this level.
++ */
++enum drm_connector_status drm_aux_hpd_bridge_get_status(struct drm_bridge *bridge)
++{
++	struct drm_aux_hpd_bridge_data *data;
++	struct drm_aux_hpd_device *hpd;
++
++	if (!bridge || bridge->funcs != &drm_aux_hpd_bridge_funcs)
++		return connector_status_unknown;
++
++	data = container_of(bridge, struct drm_aux_hpd_bridge_data, bridge);
++	hpd = to_hpd_device(data->dev);
++	/* Called from the HPD callback itself, which already holds hpd->lock. */
++	return READ_ONCE(hpd->status);
++}
++EXPORT_SYMBOL_GPL(drm_aux_hpd_bridge_get_status);
++
+ static int drm_aux_hpd_bridge_probe(struct auxiliary_device *auxdev,
+ 				    const struct auxiliary_device_id *id)
+ {
+@@ -183,6 +271,7 @@ static int drm_aux_hpd_bridge_probe(struct auxiliary_device *auxdev,
+ 	if (IS_ERR(data))
+ 		return PTR_ERR(data);
+ 
++	INIT_WORK(&data->replay, drm_aux_hpd_replay);
+ 	data->dev = &auxdev->dev;
+ 	data->bridge.of_node = dev_get_platdata(data->dev);
+ 	data->bridge.ops = DRM_BRIDGE_OP_HPD;
+@@ -192,8 +281,6 @@ static int drm_aux_hpd_bridge_probe(struct auxiliary_device *auxdev,
+ 	data->bridge.interlace_allowed = true;
+ 	data->bridge.ycbcr_420_allowed = true;
+ 
+-	auxiliary_set_drvdata(auxdev, data);
+-
+ 	return devm_drm_bridge_add(data->dev, &data->bridge);
+ }
+ 
+diff --git a/drivers/gpu/drm/display/drm_bridge_connector.c b/drivers/gpu/drm/display/drm_bridge_connector.c
+index 81f3e26f6fdf5bf1527437851cf02128529ff1a6..b5e3f86d8b47e06afb4db72450b2a2249f0ced2b 100644
+--- a/drivers/gpu/drm/display/drm_bridge_connector.c
++++ b/drivers/gpu/drm/display/drm_bridge_connector.c
+@@ -9,6 +9,7 @@
+ #include <linux/of.h>
+ #include <linux/property.h>
+ #include <linux/slab.h>
++#include <linux/ylp-dp.h>
+ 
+ #include <drm/drm_atomic_state_helper.h>
+ #include <drm/drm_bridge.h>
+@@ -1105,8 +1106,15 @@ struct drm_connector *drm_bridge_connector_init(struct drm_device *drm,
+ 						    bridge->hdmi_audio_i2s_formats,
+ 						    bridge->hdmi_audio_spdif_playback,
+ 						    bridge->hdmi_audio_dai_port);
+-		if (ret)
+-			return ERR_PTR(ret);
++		if (ret) {
++			if (!bridge_connector->bridge_dp_audio || !dev ||
++			    !ylp_dp_output(dev->of_node))
++				return ERR_PTR(ret);
++			dev_warn(dev, "DP codec unavailable, retaining video: %d\n", ret);
++			connector->hdmi_audio.funcs = NULL;
++			drm_bridge_put(bridge_connector->bridge_dp_audio);
++			bridge_connector->bridge_dp_audio = NULL;
++		}
+ 	}
+ 
+ 	if (bridge_connector->bridge_hdmi_cec &&
+diff --git a/drivers/gpu/drm/msm/Makefile b/drivers/gpu/drm/msm/Makefile
+index 5cee6228e594142059412dee1a7e3bd0fd1860ea..30be31a2bee9e9e840f810db79f8ddf3482dedbc 100644
+--- a/drivers/gpu/drm/msm/Makefile
++++ b/drivers/gpu/drm/msm/Makefile
+@@ -71,6 +71,7 @@ msm-display-$(CONFIG_DRM_MSM_MDP5) += \
+ 	disp/mdp5/mdp5_smp.o \
+ 
+ msm-display-$(CONFIG_DRM_MSM_YLP_FIRST_SCANOUT) += ylp_first.o
++msm-display-$(CONFIG_DRM_MSM_YLP_DAILYUSE) += ylp_dp.o
+ ifeq ($(CONFIG_DRM_MSM_YLP_FIRST_SCANOUT)$(CONFIG_BACKLIGHT_YLP_SYR73758),yy)
+ msm-display-$(CONFIG_DRM_MSM_YLP_DAILYUSE) += disp/dpu1/dpu_cabl.o
+ endif
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c
+index 7c12c898537ad6cb13bf1b66ab2751338a69a47f..547c9a1538048c28798b39aca985accf7103413c 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c
+@@ -138,29 +138,29 @@ static void _dpu_core_perf_calc_crtc(const struct dpu_core_perf *core_perf,
+ 			(u32)DIV_ROUND_UP_ULL(perf->bw_ctl, 1000));
+ }
+ 
+-static void dpu_core_perf_aggregate(struct drm_device *ddev,
+-				    enum dpu_crtc_client_type curr_client_type,
+-				    struct drm_crtc *skip,
+-				    struct dpu_core_perf_params *perf)
++/*
++ * The last active CRTC checked must account for the new demand of every
++ * display in the commit. Later CRTCs have not calculated new_perf yet.
++ * Use the installed state only for peers outside this transaction.
++ */
++static u64 dpu_core_perf_total_bw(struct drm_crtc_state *state)
+ {
+-	struct dpu_crtc_state *dpu_cstate;
+-	struct drm_crtc *tmp_crtc;
+-
+-	drm_for_each_crtc(tmp_crtc, ddev) {
+-		if (tmp_crtc != skip && tmp_crtc->enabled &&
+-		    curr_client_type == dpu_crtc_get_client_type(tmp_crtc)) {
+-			dpu_cstate = to_dpu_crtc_state(tmp_crtc->state);
+-
+-			perf->max_per_pipe_ib = max(perf->max_per_pipe_ib,
+-						    dpu_cstate->new_perf.max_per_pipe_ib);
+-
+-			perf->bw_ctl += dpu_cstate->new_perf.bw_ctl;
+-
+-			DRM_DEBUG_ATOMIC("crtc=%d bw=%llu\n",
+-					 tmp_crtc->base.id,
+-					 dpu_cstate->new_perf.bw_ctl);
+-		}
++	struct drm_crtc *cur = state->crtc, *peer;
++	u64 bw = 0;
++
++	drm_for_each_crtc(peer, cur->dev) {
++		struct drm_crtc_state *next;
++
++		next = drm_atomic_get_new_crtc_state(state->state, peer);
++		if (next && drm_crtc_index(peer) > drm_crtc_index(cur))
++			continue;
++		if (!next)
++			next = peer->state;
++		if (next && next->enable && drm_atomic_crtc_effectively_active(next))
++			bw += to_dpu_crtc_state(next)->new_perf.bw_ctl;
+ 	}
++
++	return bw;
+ }
+ 
+ /**
+@@ -175,7 +175,6 @@ int dpu_core_perf_crtc_check(struct drm_crtc *crtc,
+ 	u32 bw, threshold;
+ 	struct dpu_crtc_state *dpu_cstate;
+ 	struct dpu_kms *kms;
+-	struct dpu_core_perf_params perf;
+ 
+ 	if (!crtc || !state) {
+ 		DPU_ERROR("invalid crtc\n");
+@@ -193,12 +192,7 @@ int dpu_core_perf_crtc_check(struct drm_crtc *crtc,
+ 	/* obtain new values */
+ 	_dpu_core_perf_calc_crtc(&kms->perf, crtc, state, &dpu_cstate->new_perf);
+ 
+-	/* The CRTC being checked may still be disabled or running a different mode. */
+-	perf = dpu_cstate->new_perf;
+-	dpu_core_perf_aggregate(crtc->dev, dpu_crtc_get_client_type(crtc), crtc, &perf);
+-
+-	/* convert bandwidth to kb */
+-	bw = DIV_ROUND_UP_ULL(perf.bw_ctl, 1000);
++	bw = DIV_ROUND_UP_ULL(dpu_core_perf_total_bw(state), 1000);
+ 	DRM_DEBUG_ATOMIC("calculated bandwidth=%uk\n", bw);
+ 
+ 	threshold = kms->perf.perf_cfg->max_bw_high;
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+index 8cd25cbdf46e6ffc675386229c401f9756f4f518..95b52bf28b87923c3428fcddf134fe79b76a4eae 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+@@ -704,6 +704,15 @@ void dpu_encoder_update_topology(struct drm_encoder *drm_enc,
+ 			topology->num_dsc = 1;
+ 	}
+ 
++	/*
++	 * YLP's panel histogram IRQ and VLUT use DSPP0/1, which are wired
++	 * to LM0/1. Keep that pair free even if DP starts first, including
++	 * color-management updates that don't touch connector state.
++	 */
++	if (disp_info->intf_type == INTF_DP && IS_ENABLED(CONFIG_DRM_MSM_YLP_DAILYUSE) &&
++	    of_machine_is_compatible("honor,ylp-w00"))
++		topology->unavailable_lms = BIT(0) | BIT(1);
++
+ 	connector = drm_atomic_get_new_connector_for_encoder(state, drm_enc);
+ 	if (!connector)
+ 		return;
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_rm.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_rm.c
+index 5c6a1f860d509c0ec7362f481e413b70c5666c08..eef849a83eaa3b42890ee889a30b9c31f5bc62ae 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_rm.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_rm.c
+@@ -313,6 +313,9 @@ static bool _dpu_rm_check_lm_and_get_connected_blks(struct dpu_rm *rm,
+ 	const struct dpu_lm_cfg *lm_cfg;
+ 	int idx;
+ 
++	if (topology->unavailable_lms & BIT(lm_idx))
++		return false;
++
+ 	/* Already reserved? */
+ 	if (reserved_by_other(global_state->mixer_to_crtc_id, lm_idx, crtc_id)) {
+ 		DPU_DEBUG("LM_%d already reserved\n", lm_idx);
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_rm.h b/drivers/gpu/drm/msm/disp/dpu1/dpu_rm.h
+index ccd64404f12d3ca3956c8e6df7d1ffddd4f20642..c4dcdc717b1de4ef4d0198d3d0ac467c4a00c560 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_rm.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_rm.h
+@@ -55,6 +55,7 @@ struct dpu_rm_sspp_requirements {
+  * @num_dsc:      number of Display Stream Compression (DSC) blocks used
+  * @num_cdm:      indicates how many outputs are requesting cdm block for
+  *                    this display topology
++ * @unavailable_lms: layer mixers wired to resources needed by another output
+  * @cwb_enabled:  indicates whether CWB is enabled for this display topology
+  */
+ struct msm_display_topology {
+@@ -63,6 +64,7 @@ struct msm_display_topology {
+ 	u32 num_dspp;
+ 	u32 num_dsc;
+ 	int num_cdm;
++	u32 unavailable_lms;
+ 	bool cwb_enabled;
+ };
+ 
+diff --git a/drivers/gpu/drm/msm/dp/dp_audio.c b/drivers/gpu/drm/msm/dp/dp_audio.c
+index 8960f015612d9e4d66a6929dcb43a6e9190e9891..fe1af1fb00a291202d0f9ba7bdbfdb626cad8a4e 100644
+--- a/drivers/gpu/drm/msm/dp/dp_audio.c
++++ b/drivers/gpu/drm/msm/dp/dp_audio.c
+@@ -276,16 +276,10 @@ int msm_dp_audio_prepare(struct drm_bridge *bridge,
+ 
+ 	msm_dp_display = to_dp_bridge(bridge)->msm_dp_display;
+ 
+-	/*
+-	 * there could be cases where sound card can be opened even
+-	 * before OR even when DP is not connected . This can cause
+-	 * unclocked access as the audio subsystem relies on the DP
+-	 * driver to maintain the correct state of clocks. To protect
+-	 * such cases check for connection status and bail out if not
+-	 * connected.
+-	 */
+-	if (!msm_dp_display->power_on)
+-		goto end;
++	guard(mutex)(&msm_dp_display->audio_lock);
++	/* Post-enable publishes EDID audio support and the trained link. */
++	if (!msm_dp_display->audio_available)
++		return -ENODEV;
+ 
+ 	audio = msm_dp_audio_get_data(msm_dp_display);
+ 	if (IS_ERR(audio)) {
+@@ -313,24 +307,19 @@ void msm_dp_audio_shutdown(struct drm_bridge *bridge,
+ 	struct msm_dp *msm_dp_display;
+ 
+ 	msm_dp_display = to_dp_bridge(bridge)->msm_dp_display;
++	guard(mutex)(&msm_dp_display->audio_lock);
+ 	audio = msm_dp_audio_get_data(msm_dp_display);
+ 	if (IS_ERR(audio)) {
+ 		DRM_ERROR("failed to get audio data\n");
+ 		return;
+ 	}
+ 
+-	/*
+-	 * if audio was not enabled there is no need
+-	 * to execute the shutdown and we can bail out early.
+-	 * This also makes sure that we dont cause an unclocked
+-	 * access when audio subsystem calls this without DP being
+-	 * connected. is_connected cannot be used here as its set
+-	 * to false earlier than this call
+-	 */
++	/* A delayed callback may follow a timeout in atomic post-disable. */
+ 	if (!msm_dp_display->audio_enabled)
+ 		return;
+ 
+ 	msm_dp_audio_enable(audio, false);
++	msm_dp_display->audio_enabled = false;
+ 	/* signal the dp display to safely shutdown clocks */
+ 	msm_dp_display_signal_audio_complete(msm_dp_display);
+ }
+diff --git a/drivers/gpu/drm/msm/dp/dp_aux.c b/drivers/gpu/drm/msm/dp/dp_aux.c
+index b52393dcc067049529a51a9885990e5da663d802..7a2332170ebba4ee09c135f54b5e6d581f5101b1 100644
+--- a/drivers/gpu/drm/msm/dp/dp_aux.c
++++ b/drivers/gpu/drm/msm/dp/dp_aux.c
+@@ -412,7 +412,7 @@ static ssize_t msm_dp_aux_transfer(struct drm_dp_aux *msm_dp_aux,
+ 				phy_calibrate(aux->phy);
+ 		}
+ 		/* reset aux if link is in connected state */
+-		if (msm_dp_aux_is_link_connected(msm_dp_aux))
++		if (msm_dp_aux_link_present(msm_dp_aux))
+ 			msm_dp_aux_reset(aux);
+ 	} else {
+ 		aux->retry_cnt = 0;
+@@ -504,6 +504,8 @@ void msm_dp_aux_enable_xfers(struct drm_dp_aux *msm_dp_aux, bool enabled)
+ 	struct msm_dp_aux_private *aux;
+ 
+ 	aux = container_of(msm_dp_aux, struct msm_dp_aux_private, msm_dp_aux);
++	/* Drain any AUX character-device access before powering down. */
++	guard(mutex)(&aux->mutex);
+ 	aux->enable_xfers = enabled;
+ }
+ 
+@@ -679,6 +681,24 @@ u32 msm_dp_aux_is_link_connected(struct drm_dp_aux *msm_dp_aux)
+ 	return status;
+ }
+ 
++int msm_dp_aux_phy_lanes(struct drm_dp_aux *msm_dp_aux)
++{
++	struct msm_dp_aux_private *aux =
++		container_of(msm_dp_aux, struct msm_dp_aux_private, msm_dp_aux);
++
++	return phy_get_bus_width(aux->phy);
++}
++
++/* Type-C HPD arrives through a bridge, not the controller's HPD pin. */
++bool msm_dp_aux_link_present(struct drm_dp_aux *msm_dp_aux)
++{
++	struct msm_dp_aux_private *aux =
++		container_of(msm_dp_aux, struct msm_dp_aux_private, msm_dp_aux);
++
++	return (READ_ONCE(aux->enable_xfers) && msm_dp_aux_phy_lanes(msm_dp_aux) > 0) ||
++	       msm_dp_aux_is_link_connected(msm_dp_aux);
++}
++
+ struct drm_dp_aux *msm_dp_aux_get(struct device *dev,
+ 			      struct phy *phy,
+ 			      bool is_edp,
+diff --git a/drivers/gpu/drm/msm/dp/dp_aux.h b/drivers/gpu/drm/msm/dp/dp_aux.h
+index 4be02e8b4d0baec8e8c14e5325c44f446204f4f5..be1f8f5057d2d6c46a3c7be55f2cf404e99f014c 100644
+--- a/drivers/gpu/drm/msm/dp/dp_aux.h
++++ b/drivers/gpu/drm/msm/dp/dp_aux.h
+@@ -22,6 +22,8 @@ void msm_dp_aux_hpd_intr_enable(struct drm_dp_aux *msm_dp_aux);
+ void msm_dp_aux_hpd_intr_disable(struct drm_dp_aux *msm_dp_aux);
+ u32 msm_dp_aux_get_hpd_intr_status(struct drm_dp_aux *msm_dp_aux);
+ u32 msm_dp_aux_is_link_connected(struct drm_dp_aux *msm_dp_aux);
++int msm_dp_aux_phy_lanes(struct drm_dp_aux *msm_dp_aux);
++bool msm_dp_aux_link_present(struct drm_dp_aux *msm_dp_aux);
+ 
+ struct phy;
+ struct drm_dp_aux *msm_dp_aux_get(struct device *dev,
+diff --git a/drivers/gpu/drm/msm/dp/dp_ctrl.c b/drivers/gpu/drm/msm/dp/dp_ctrl.c
+index 47647fdec9de57899e01a06ad4b0c23343b565f9..bcf400244822e90b43be1ca653176a97939e5665 100644
+--- a/drivers/gpu/drm/msm/dp/dp_ctrl.c
++++ b/drivers/gpu/drm/msm/dp/dp_ctrl.c
+@@ -1377,15 +1377,16 @@ static int msm_dp_ctrl_set_vx_px(struct msm_dp_ctrl_private *ctrl,
+ 			     u8 v_level, u8 p_level)
+ {
+ 	union phy_configure_opts *phy_opts = &ctrl->phy_opts;
++	int ret;
+ 
+ 	/* TODO: Update for all lanes instead of just first one */
+ 	phy_opts->dp.voltage[0] = v_level;
+ 	phy_opts->dp.pre[0] = p_level;
+ 	phy_opts->dp.set_voltages = 1;
+-	phy_configure(ctrl->phy, phy_opts);
++	ret = phy_configure(ctrl->phy, phy_opts);
+ 	phy_opts->dp.set_voltages = 0;
+ 
+-	return 0;
++	return ret;
+ }
+ 
+ static int msm_dp_ctrl_update_phy_vx_px(struct msm_dp_ctrl_private *ctrl,
+@@ -1510,8 +1511,8 @@ static int msm_dp_ctrl_link_train_1(struct msm_dp_ctrl_private *ctrl,
+ 	ret = msm_dp_ctrl_set_pattern_state_bit(ctrl, 1);
+ 	if (ret)
+ 		return ret;
+-	msm_dp_ctrl_train_pattern_set(ctrl, DP_TRAINING_PATTERN_1 |
+-		DP_LINK_SCRAMBLING_DISABLE, dp_phy);
++	if (!msm_dp_ctrl_train_pattern_set(ctrl, DP_TRAINING_PATTERN_1, dp_phy))
++		return -EIO;
+ 
+ 	msm_dp_link_reset_phy_params_vx_px(ctrl->link);
+ 	ret = msm_dp_ctrl_update_phy_vx_px(ctrl, dp_phy);
+@@ -1603,17 +1604,20 @@ static int msm_dp_ctrl_link_lane_down_shift(struct msm_dp_ctrl_private *ctrl,
+ 	return 0;
+ }
+ 
+-static void msm_dp_ctrl_clear_training_pattern(struct msm_dp_ctrl_private *ctrl,
++static int msm_dp_ctrl_clear_training_pattern(struct msm_dp_ctrl_private *ctrl,
+ 					       struct msm_dp_panel *panel,
+ 					       enum drm_dp_phy dp_phy)
+ {
+ 	int delay_us;
+ 
+-	msm_dp_ctrl_train_pattern_set(ctrl, DP_TRAINING_PATTERN_DISABLE, dp_phy);
++	if (!msm_dp_ctrl_train_pattern_set(ctrl, DP_TRAINING_PATTERN_DISABLE, dp_phy))
++		return -EIO;
+ 
+ 	delay_us = drm_dp_read_channel_eq_delay(ctrl->aux,
+ 						panel->dpcd, dp_phy, false);
+ 	fsleep(delay_us);
++
++	return 0;
+ }
+ 
+ static int msm_dp_ctrl_link_train_2(struct msm_dp_ctrl_private *ctrl,
+@@ -1649,7 +1653,8 @@ static int msm_dp_ctrl_link_train_2(struct msm_dp_ctrl_private *ctrl,
+ 	if (ret)
+ 		return ret;
+ 
+-	msm_dp_ctrl_train_pattern_set(ctrl, pattern, dp_phy);
++	if (!msm_dp_ctrl_train_pattern_set(ctrl, pattern, dp_phy))
++		return -EIO;
+ 
+ 	for (tries = 0; tries <= maximum_retries; tries++) {
+ 		fsleep(delay_us);
+@@ -1712,28 +1717,36 @@ static int msm_dp_ctrl_link_train(struct msm_dp_ctrl_private *ctrl,
+ 
+ 	link_info.num_lanes = ctrl->link->link_params.num_lanes;
+ 	link_info.rate = ctrl->link->link_params.rate;
+-	link_info.capabilities = DP_LINK_CAP_ENHANCED_FRAMING;
++	link_info.capabilities = panel->link_info.capabilities;
+ 
+-	msm_dp_aux_link_configure(ctrl->aux, &link_info);
++	ret = msm_dp_aux_link_configure(ctrl->aux, &link_info);
++	if (ret < 0)
++		return ret;
+ 
+ 	if (drm_dp_max_downspread(dpcd))
+ 		encoding[0] |= DP_SPREAD_AMP_0_5;
+ 
+ 	/* config DOWNSPREAD_CTRL and MAIN_LINK_CHANNEL_CODING_SET */
+-	drm_dp_dpcd_write(ctrl->aux, DP_DOWNSPREAD_CTRL, encoding, 2);
++	ret = drm_dp_dpcd_write_data(ctrl->aux, DP_DOWNSPREAD_CTRL, encoding,
++				     sizeof(encoding));
++	if (ret)
++		return ret;
+ 
+ 	if (drm_dp_alternate_scrambler_reset_cap(dpcd)) {
+ 		assr = DP_ALTERNATE_SCRAMBLER_RESET_ENABLE;
+-		drm_dp_dpcd_write(ctrl->aux, DP_EDP_CONFIGURATION_SET,
+-				&assr, 1);
++		ret = drm_dp_dpcd_write_byte(ctrl->aux, DP_EDP_CONFIGURATION_SET, assr);
++		if (ret)
++			return ret;
+ 	}
+ 
+ 	for (i = ctrl->link->lttpr_count - 1; i >= 0; i--) {
+ 		enum drm_dp_phy dp_phy = DP_PHY_LTTPR(i);
++		int clear_ret;
+ 
+ 		ret = msm_dp_ctrl_link_train_1_2(ctrl, panel, training_step, dp_phy);
+-		msm_dp_ctrl_clear_training_pattern(ctrl, panel, dp_phy);
+-
++		clear_ret = msm_dp_ctrl_clear_training_pattern(ctrl, panel, dp_phy);
++		if (!ret)
++			ret = clear_ret;
+ 		if (ret)
+ 			break;
+ 	}
+@@ -1836,7 +1849,9 @@ static int msm_dp_ctrl_link_clk_enable(struct msm_dp_ctrl *msm_dp_ctrl)
+ 	if (!ctrl->core_clks_on) {
+ 		drm_dbg_dp(ctrl->drm_dev, "Enable core clks before link clks\n");
+ 
+-		msm_dp_ctrl_core_clk_enable(msm_dp_ctrl);
++		ret = msm_dp_ctrl_core_clk_enable(msm_dp_ctrl);
++		if (ret)
++			return ret;
+ 	}
+ 
+ 	ret = clk_bulk_prepare_enable(ctrl->num_link_clks, ctrl->link_clks);
+@@ -1882,16 +1897,34 @@ static int msm_dp_ctrl_enable_mainlink_clocks(struct msm_dp_ctrl_private *ctrl,
+ 	ctrl->phy_opts.dp.link_rate = ctrl->link->link_params.rate / 100;
+ 	ctrl->phy_opts.dp.ssc = drm_dp_max_downspread(dpcd);
+ 
+-	phy_configure(phy, &ctrl->phy_opts);
+-	phy_power_on(phy);
++	if (ctrl->link->link_params.num_lanes > panel->link_info.num_lanes ||
++	    ctrl->link->link_params.rate > panel->link_info.rate)
++		return -EINVAL;
+ 
+-	dev_pm_opp_set_rate(ctrl->dev, ctrl->link->link_params.rate * 1000);
+-	ret = msm_dp_ctrl_link_clk_enable(&ctrl->msm_dp_ctrl);
++	ret = phy_configure(phy, &ctrl->phy_opts);
++	if (ret)
++		return ret;
++
++	ret = phy_power_on(phy);
++	if (ret)
++		return ret;
++
++	ret = dev_pm_opp_set_rate(ctrl->dev, ctrl->link->link_params.rate * 1000);
+ 	if (ret)
+-		DRM_ERROR("Unable to start link clocks. ret=%d\n", ret);
++		goto power_off;
++
++	ret = msm_dp_ctrl_link_clk_enable(&ctrl->msm_dp_ctrl);
++	if (ret) {
++		dev_pm_opp_set_rate(ctrl->dev, 0);
++		goto power_off;
++	}
+ 
+ 	drm_dbg_dp(ctrl->drm_dev, "link rate=%d\n", ctrl->link->link_params.rate);
+ 
++	return 0;
++
++power_off:
++	phy_power_off(phy);
+ 	return ret;
+ }
+ 
+@@ -2002,7 +2035,7 @@ static void msm_dp_ctrl_phy_reset(struct msm_dp_ctrl_private *ctrl)
+ 	msm_dp_write_ahb(ctrl, REG_DP_PHY_CTRL, 0x0);
+ }
+ 
+-void msm_dp_ctrl_phy_init(struct msm_dp_ctrl *msm_dp_ctrl)
++int msm_dp_ctrl_phy_init(struct msm_dp_ctrl *msm_dp_ctrl)
+ {
+ 	struct msm_dp_ctrl_private *ctrl;
+ 	struct phy *phy;
+@@ -2011,7 +2044,7 @@ void msm_dp_ctrl_phy_init(struct msm_dp_ctrl *msm_dp_ctrl)
+ 	phy = ctrl->phy;
+ 
+ 	msm_dp_ctrl_phy_reset(ctrl);
+-	phy_init(phy);
++	return phy_init(phy);
+ }
+ 
+ void msm_dp_ctrl_phy_exit(struct msm_dp_ctrl *msm_dp_ctrl)
+@@ -2033,9 +2066,6 @@ static int msm_dp_ctrl_reinitialize_mainlink(struct msm_dp_ctrl_private *ctrl,
+ 	int ret = 0;
+ 
+ 	msm_dp_ctrl_mainlink_disable(ctrl);
+-	ctrl->phy_opts.dp.lanes = ctrl->link->link_params.num_lanes;
+-	phy_configure(phy, &ctrl->phy_opts);
+-
+ 	/*
+ 	 * Disable and re-enable the mainlink clock since the
+ 	 * link clock might have been adjusted as part of the
+@@ -2043,6 +2073,7 @@ static int msm_dp_ctrl_reinitialize_mainlink(struct msm_dp_ctrl_private *ctrl,
+ 	 */
+ 	msm_dp_ctrl_link_clk_disable(&ctrl->msm_dp_ctrl);
+ 
++	dev_pm_opp_set_rate(ctrl->dev, 0);
+ 	phy_power_off(phy);
+ 	/* hw recommended delay before re-enabling clocks */
+ 	msleep(20);
+@@ -2056,28 +2087,6 @@ static int msm_dp_ctrl_reinitialize_mainlink(struct msm_dp_ctrl_private *ctrl,
+ 	return ret;
+ }
+ 
+-static int msm_dp_ctrl_deinitialize_mainlink(struct msm_dp_ctrl_private *ctrl,
+-					     struct msm_dp_panel *panel)
+-{
+-	struct phy *phy;
+-
+-	phy = ctrl->phy;
+-
+-	msm_dp_ctrl_mainlink_disable(ctrl);
+-
+-	msm_dp_ctrl_reset(&ctrl->msm_dp_ctrl, panel);
+-
+-	msm_dp_ctrl_link_clk_disable(&ctrl->msm_dp_ctrl);
+-
+-	phy_power_off(phy);
+-
+-	/* aux channel down, reinit phy */
+-	phy_exit(phy);
+-	phy_init(phy);
+-
+-	return 0;
+-}
+-
+ static int msm_dp_ctrl_link_maintenance(struct msm_dp_ctrl_private *ctrl,
+ 					struct msm_dp_panel *panel)
+ {
+@@ -2093,8 +2102,11 @@ static int msm_dp_ctrl_link_maintenance(struct msm_dp_ctrl_private *ctrl,
+ 	if (ret)
+ 		goto end;
+ 
+-	msm_dp_ctrl_clear_training_pattern(ctrl, panel, DP_PHY_DPRX);
++	ret = msm_dp_ctrl_clear_training_pattern(ctrl, panel, DP_PHY_DPRX);
++	if (ret)
++		goto end;
+ 
++	reinit_completion(&ctrl->video_comp);
+ 	msm_dp_write_link(ctrl, REG_DP_STATE_CTRL, DP_STATE_CTRL_SEND_VIDEO);
+ 
+ 	ret = msm_dp_ctrl_wait4video_ready(ctrl);
+@@ -2309,42 +2321,29 @@ static int msm_dp_ctrl_process_phy_test_request(struct msm_dp_ctrl_private *ctrl
+ 	return 0;
+ }
+ 
+-void msm_dp_ctrl_handle_sink_request(struct msm_dp_ctrl *msm_dp_ctrl,
+-				     struct msm_dp_panel *panel)
++int msm_dp_ctrl_handle_sink_request(struct msm_dp_ctrl *msm_dp_ctrl,
++				    struct msm_dp_panel *panel)
+ {
+ 	struct msm_dp_ctrl_private *ctrl;
+-	u32 sink_request = 0x0;
+-
+-	if (!msm_dp_ctrl) {
+-		DRM_ERROR("invalid input\n");
+-		return;
+-	}
++	u32 sink_request;
++	int ret;
+ 
+ 	ctrl = container_of(msm_dp_ctrl, struct msm_dp_ctrl_private, msm_dp_ctrl);
+ 	sink_request = ctrl->link->sink_request;
+ 
+ 	if (sink_request & DP_TEST_LINK_PHY_TEST_PATTERN) {
+-		drm_dbg_dp(ctrl->drm_dev, "PHY_TEST_PATTERN request\n");
+-		if (msm_dp_ctrl_process_phy_test_request(ctrl, panel)) {
+-			DRM_ERROR("process phy_test_req failed\n");
+-			return;
+-		}
+-	}
+-
+-	if (sink_request & DP_LINK_STATUS_UPDATED) {
+-		if (msm_dp_ctrl_link_maintenance(ctrl, panel)) {
+-			DRM_ERROR("LM failed: TEST_LINK_TRAINING\n");
+-			return;
+-		}
++		ret = msm_dp_ctrl_process_phy_test_request(ctrl, panel);
++		if (ret)
++			return ret;
+ 	}
+ 
+-	if (sink_request & DP_TEST_LINK_TRAINING) {
++	if (sink_request & DP_TEST_LINK_TRAINING)
+ 		msm_dp_link_send_test_response(ctrl->link);
+-		if (msm_dp_ctrl_link_maintenance(ctrl, panel)) {
+-			DRM_ERROR("LM failed: TEST_LINK_TRAINING\n");
+-			return;
+-		}
+-	}
++
++	if (sink_request & (DP_LINK_STATUS_UPDATED | DP_TEST_LINK_TRAINING))
++		return msm_dp_ctrl_link_maintenance(ctrl, panel);
++
++	return 0;
+ }
+ 
+ static bool msm_dp_ctrl_clock_recovery_any_ok(
+@@ -2371,7 +2370,8 @@ static bool msm_dp_ctrl_channel_eq_ok(struct msm_dp_ctrl_private *ctrl)
+ 	u8 link_status[DP_LINK_STATUS_SIZE];
+ 	int num_lanes = ctrl->link->link_params.num_lanes;
+ 
+-	drm_dp_dpcd_read_link_status(ctrl->aux, link_status);
++	if (drm_dp_dpcd_read_link_status(ctrl->aux, link_status))
++		return false;
+ 
+ 	return drm_dp_channel_eq_ok(link_status, num_lanes);
+ }
+@@ -2396,7 +2396,9 @@ int msm_dp_ctrl_on_link(struct msm_dp_ctrl *msm_dp_ctrl,
+ 	rate = panel->link_info.rate;
+ 	pixel_rate = panel->msm_dp_mode.drm_mode.clock;
+ 
+-	msm_dp_ctrl_core_clk_enable(&ctrl->msm_dp_ctrl);
++	rc = msm_dp_ctrl_core_clk_enable(&ctrl->msm_dp_ctrl);
++	if (rc)
++		return rc;
+ 
+ 	if (ctrl->link->sink_request & DP_TEST_LINK_PHY_TEST_PATTERN) {
+ 		drm_dbg_dp(ctrl->drm_dev,
+@@ -2427,10 +2429,11 @@ int msm_dp_ctrl_on_link(struct msm_dp_ctrl *msm_dp_ctrl,
+ 			break;
+ 		} else if (training_step == DP_TRAINING_1) {
+ 			/* link train_1 failed */
+-			if (!msm_dp_aux_is_link_connected(ctrl->aux))
++			if (!msm_dp_aux_link_present(ctrl->aux))
+ 				break;
+ 
+-			drm_dp_dpcd_read_link_status(ctrl->aux, link_status);
++			if (drm_dp_dpcd_read_link_status(ctrl->aux, link_status))
++				break;
+ 
+ 			rc = msm_dp_ctrl_link_rate_down_shift(ctrl);
+ 			if (rc < 0) { /* already in RBR = 1.6G */
+@@ -2452,10 +2455,11 @@ int msm_dp_ctrl_on_link(struct msm_dp_ctrl *msm_dp_ctrl,
+ 			}
+ 		} else if (training_step == DP_TRAINING_2) {
+ 			/* link train_2 failed */
+-			if (!msm_dp_aux_is_link_connected(ctrl->aux))
++			if (!msm_dp_aux_link_present(ctrl->aux))
+ 				break;
+ 
+-			drm_dp_dpcd_read_link_status(ctrl->aux, link_status);
++			if (drm_dp_dpcd_read_link_status(ctrl->aux, link_status))
++				break;
+ 
+ 			if (!drm_dp_clock_recovery_ok(link_status,
+ 					ctrl->link->link_params.num_lanes))
+@@ -2468,8 +2472,10 @@ int msm_dp_ctrl_on_link(struct msm_dp_ctrl *msm_dp_ctrl,
+ 				break; /* lane == 1 already */
+ 			}
+ 
+-			/* stop link training before start re training  */
+-			msm_dp_ctrl_clear_training_pattern(ctrl, panel, DP_PHY_DPRX);
++			/* Stop training before starting another attempt. */
++			rc = msm_dp_ctrl_clear_training_pattern(ctrl, panel, DP_PHY_DPRX);
++			if (rc)
++				break;
+ 		}
+ 
+ 		rc = msm_dp_ctrl_reinitialize_mainlink(ctrl, panel);
+@@ -2485,21 +2491,19 @@ int msm_dp_ctrl_on_link(struct msm_dp_ctrl *msm_dp_ctrl,
+ 	if (!link_train_max_retries)
+ 		rc = -ETIMEDOUT;
+ 
+-	if (rc == 0) {  /* link train successfully */
+-		/*
+-		 * do not stop train pattern here
+-		 * stop link training at on_stream
+-		 * to pass compliance test
+-		 */
+-	} else  {
++	/* A downshift must still carry the mode selected by KMS. */
++	if (!rc && pixel_rate * panel->msm_dp_mode.bpp >
++	    ctrl->link->link_params.rate * ctrl->link->link_params.num_lanes * 8)
++		rc = -ENOSPC;
++
++	if (rc) {
+ 		/*
+ 		 * link training failed
+ 		 * end txing train pattern here
+ 		 */
+ 		msm_dp_ctrl_clear_training_pattern(ctrl, panel, DP_PHY_DPRX);
+ 
+-		msm_dp_ctrl_deinitialize_mainlink(ctrl, panel);
+-		rc = -ECONNRESET;
++		msm_dp_ctrl_off_link(msm_dp_ctrl, panel);
+ 	}
+ 
+ 	return rc;
+@@ -2582,10 +2586,9 @@ static void msm_dp_ctrl_config_msa(struct msm_dp_ctrl_private *ctrl,
+ }
+ 
+ int msm_dp_ctrl_prepare_stream_on(struct msm_dp_ctrl *msm_dp_ctrl,
+-				  struct msm_dp_panel *panel,
+-				  bool force_link_train)
++				  struct msm_dp_panel *panel)
+ {
+-	int ret = 0;
++	int ret = 0, clear_ret;
+ 	struct msm_dp_ctrl_private *ctrl;
+ 
+ 	if (!msm_dp_ctrl)
+@@ -2608,13 +2611,13 @@ int msm_dp_ctrl_prepare_stream_on(struct msm_dp_ctrl *msm_dp_ctrl,
+ 		}
+ 	}
+ 
+-	if (force_link_train || !msm_dp_ctrl_channel_eq_ok(ctrl))
+-		msm_dp_ctrl_link_retrain(ctrl, panel);
++	if (!msm_dp_ctrl_channel_eq_ok(ctrl))
++		ret = msm_dp_ctrl_link_retrain(ctrl, panel);
+ 
+-	/* stop txing train pattern to end link training */
+-	msm_dp_ctrl_clear_training_pattern(ctrl, panel, DP_PHY_DPRX);
++	/* Do not send video while the sink may still be training. */
++	clear_ret = msm_dp_ctrl_clear_training_pattern(ctrl, panel, DP_PHY_DPRX);
+ 
+-	return ret;
++	return ret ?: clear_ret;
+ }
+ 
+ int msm_dp_ctrl_on_stream(struct msm_dp_ctrl *msm_dp_ctrl, struct msm_dp_panel *panel)
+@@ -2668,20 +2671,7 @@ int msm_dp_ctrl_on_stream(struct msm_dp_ctrl *msm_dp_ctrl, struct msm_dp_panel *
+ 	drm_dbg_dp(ctrl->drm_dev,
+ 		"mainlink %s\n", mainlink_ready ? "READY" : "NOT READY");
+ 
+-	return ret;
+-}
+-
+-void msm_dp_ctrl_reinit_phy(struct msm_dp_ctrl *msm_dp_ctrl)
+-{
+-	struct msm_dp_ctrl_private *ctrl;
+-	struct phy *phy;
+-
+-	ctrl = container_of(msm_dp_ctrl, struct msm_dp_ctrl_private, msm_dp_ctrl);
+-	phy = ctrl->phy;
+-
+-	/* aux channel down, reinit phy */
+-	phy_exit(phy);
+-	phy_init(phy);
++	return mainlink_ready ? 0 : -ETIMEDOUT;
+ }
+ 
+ void msm_dp_ctrl_off_link(struct msm_dp_ctrl *msm_dp_ctrl,
+@@ -2693,11 +2683,16 @@ void msm_dp_ctrl_off_link(struct msm_dp_ctrl *msm_dp_ctrl,
+ 	ctrl = container_of(msm_dp_ctrl, struct msm_dp_ctrl_private, msm_dp_ctrl);
+ 	phy = ctrl->phy;
+ 
++	/* A failed setup or retrain may have already unwound the link. */
++	if (!ctrl->link_clks_on)
++		return;
++
+ 	msm_dp_ctrl_mainlink_disable(ctrl);
+ 
+ 	msm_dp_ctrl_reset(&ctrl->msm_dp_ctrl, panel);
+ 
+ 	msm_dp_ctrl_link_clk_disable(&ctrl->msm_dp_ctrl);
++	dev_pm_opp_set_rate(ctrl->dev, 0);
+ 
+ 	phy_power_off(phy);
+ }
+@@ -2862,8 +2857,8 @@ struct msm_dp_ctrl *msm_dp_ctrl_get(struct device *dev, struct msm_dp_link *link
+ 
+ 	/* OPP table is optional */
+ 	ret = devm_pm_opp_of_add_table(dev);
+-	if (ret)
+-		dev_err(dev, "failed to add DP OPP table\n");
++	if (ret && ret != -ENODEV)
++		return ERR_PTR(dev_err_probe(dev, ret, "failed to add DP OPP table\n"));
+ 
+ 	init_completion(&ctrl->idle_comp);
+ 	init_completion(&ctrl->psr_op_comp);
+diff --git a/drivers/gpu/drm/msm/dp/dp_ctrl.h b/drivers/gpu/drm/msm/dp/dp_ctrl.h
+index 80d9258501b49199abb2b19a6e488a29034715b1..788d909eb2d6648c58889723d5783e3dee4abae9 100644
+--- a/drivers/gpu/drm/msm/dp/dp_ctrl.h
++++ b/drivers/gpu/drm/msm/dp/dp_ctrl.h
+@@ -20,16 +20,15 @@ int msm_dp_ctrl_on_link(struct msm_dp_ctrl *msm_dp_ctrl,
+ 			struct msm_dp_panel *panel);
+ int msm_dp_ctrl_on_stream(struct msm_dp_ctrl *msm_dp_ctrl, struct msm_dp_panel *panel);
+ int msm_dp_ctrl_prepare_stream_on(struct msm_dp_ctrl *msm_dp_ctrl,
+-				  struct msm_dp_panel *panel,
+-				  bool force_link_train);
++				  struct msm_dp_panel *panel);
+ void msm_dp_ctrl_off_link(struct msm_dp_ctrl *msm_dp_ctrl,
+ 			  struct msm_dp_panel *panel);
+ void msm_dp_ctrl_off_pixel_clk(struct msm_dp_ctrl *msm_dp_ctrl, enum msm_dp_stream_id stream_id);
+ void msm_dp_ctrl_push_idle(struct msm_dp_ctrl *msm_dp_ctrl);
+ irqreturn_t msm_dp_ctrl_isr(struct msm_dp_ctrl *msm_dp_ctrl,
+ 			    struct msm_dp_panel *panel);
+-void msm_dp_ctrl_handle_sink_request(struct msm_dp_ctrl *msm_dp_ctrl,
+-				     struct msm_dp_panel *panel);
++int msm_dp_ctrl_handle_sink_request(struct msm_dp_ctrl *msm_dp_ctrl,
++				    struct msm_dp_panel *panel);
+ struct msm_dp_ctrl *msm_dp_ctrl_get(struct device *dev,
+ 				    struct msm_dp_link *link,
+ 				    struct drm_dp_aux *aux,
+@@ -41,7 +40,7 @@ struct msm_dp_ctrl *msm_dp_ctrl_get(struct device *dev,
+ 
+ void msm_dp_ctrl_reset(struct msm_dp_ctrl *msm_dp_ctrl,
+ 		       struct msm_dp_panel *panel);
+-void msm_dp_ctrl_phy_init(struct msm_dp_ctrl *msm_dp_ctrl);
++int msm_dp_ctrl_phy_init(struct msm_dp_ctrl *msm_dp_ctrl);
+ void msm_dp_ctrl_phy_exit(struct msm_dp_ctrl *msm_dp_ctrl);
+ void msm_dp_ctrl_irq_phy_exit(struct msm_dp_ctrl *msm_dp_ctrl);
+ 
+@@ -56,7 +55,6 @@ void msm_dp_ctrl_core_clk_disable(struct msm_dp_ctrl *msm_dp_ctrl);
+ void msm_dp_ctrl_enable_irq(struct msm_dp_ctrl *msm_dp_ctrl);
+ void msm_dp_ctrl_disable_irq(struct msm_dp_ctrl *msm_dp_ctrl);
+ 
+-void msm_dp_ctrl_reinit_phy(struct msm_dp_ctrl *msm_dp_ctrl);
+ bool msm_dp_ctrl_stream_clks_on(struct msm_dp_ctrl *dp_ctrl,
+ 				enum msm_dp_stream_id stream_id);
+ #endif /* _DP_CTRL_H_ */
+diff --git a/drivers/gpu/drm/msm/dp/dp_display.c b/drivers/gpu/drm/msm/dp/dp_display.c
+index c0c150e2c5758acea3a08a063231959f5397d066..ad68c0416ce8432807584cb51d4a974754df596a 100644
+--- a/drivers/gpu/drm/msm/dp/dp_display.c
++++ b/drivers/gpu/drm/msm/dp/dp_display.c
+@@ -9,13 +9,16 @@
+ #include <linux/debugfs.h>
+ #include <linux/component.h>
+ #include <linux/of_irq.h>
++#include <linux/ylp-dp.h>
+ #include <linux/phy/phy.h>
+ #include <linux/delay.h>
+ #include <linux/string_choices.h>
++#include <drm/bridge/aux-bridge.h>
+ #include <drm/display/drm_dp_aux_bus.h>
+ #include <drm/display/drm_hdmi_audio_helper.h>
+ #include <drm/drm_edid.h>
+ #include <drm/drm_panel.h>
++#include <drm/drm_probe_helper.h>
+ 
+ #include "msm_drv.h"
+ #include "msm_kms.h"
+@@ -52,10 +55,13 @@ struct msm_dp_display_private {
+ 	/* state variables */
+ 	bool core_initialized;
+ 	bool phy_initialized;
++	bool stream_pm_held;
+ 	bool audio_supported;
+ 
+ 	struct mutex plugged_lock;
+ 	bool plugged;
++	bool link_failed;
++	struct work_struct link_status_work;
+ 
+ 	struct drm_device *drm_dev;
+ 
+@@ -110,6 +116,11 @@ static const struct msm_dp_desc msm_dp_desc_glymur[] = {
+ 	{}
+ };
+ 
++static const struct msm_dp_desc msm_dp_desc_kaanapali[] = {
++	{ .io_start = 0x09ad2000, .id = MSM_DP_CONTROLLER_0, .wide_bus_supported = true },
++	{}
++};
++
+ static const struct msm_dp_desc msm_dp_desc_sa8775p[] = {
+ 	{ .io_start = 0x0af54000, .id = MSM_DP_CONTROLLER_0, .wide_bus_supported = true },
+ 	{ .io_start = 0x0af5c000, .id = MSM_DP_CONTROLLER_1, .wide_bus_supported = true },
+@@ -168,6 +179,7 @@ static const struct msm_dp_desc msm_dp_desc_x1e80100[] = {
+ 
+ static const struct of_device_id msm_dp_dt_match[] = {
+ 	{ .compatible = "qcom,glymur-dp", .data = &msm_dp_desc_glymur },
++	{ .compatible = "qcom,kaanapali-dp", .data = &msm_dp_desc_kaanapali },
+ 	{ .compatible = "qcom,sa8775p-dp", .data = &msm_dp_desc_sa8775p },
+ 	{ .compatible = "qcom,sc7180-dp", .data = &msm_dp_desc_sc7180 },
+ 	{ .compatible = "qcom,sc7280-dp", .data = &msm_dp_desc_sc7280 },
+@@ -209,6 +221,44 @@ void msm_dp_display_signal_audio_complete(struct msm_dp *msm_dp_display)
+ 	complete_all(&dp->audio_comp);
+ }
+ 
++/*
++ * The bridge enable callback cannot return a training error. Report it to
++ * KMS outside the commit and HPD locks. A later unplug or successful modeset
++ * supersedes the failure. Match detect's connection_mutex -> plugged_lock.
++ */
++static void msm_dp_link_status_work(struct work_struct *work)
++{
++	struct msm_dp_display_private *dp =
++		container_of(work, struct msm_dp_display_private, link_status_work);
++	struct drm_connector *conn = dp->msm_dp_display.connector;
++	bool notify = false;
++
++	drm_modeset_lock(&conn->dev->mode_config.connection_mutex, NULL);
++	scoped_guard(mutex, &dp->plugged_lock) {
++		if (dp->link_failed && dp->plugged && conn->state && conn->state->crtc &&
++		    conn->state->link_status != DRM_MODE_LINK_STATUS_BAD) {
++			/* The public setter would acquire connection_mutex again. */
++			conn->state->link_status = DRM_MODE_LINK_STATUS_BAD;
++			notify = true;
++		}
++	}
++	drm_modeset_unlock(&conn->dev->mode_config.connection_mutex);
++
++	if (notify)
++		drm_kms_helper_connector_hotplug_event(conn);
++}
++
++static void msm_dp_link_failed(struct msm_dp_display_private *dp)
++{
++	lockdep_assert_held(&dp->plugged_lock);
++
++	if (!dp->plugged || dp->msm_dp_display.is_edp)
++		return;
++
++	dp->link_failed = true;
++	queue_work(system_freezable_wq, &dp->link_status_work);
++}
++
+ static int msm_dp_display_bind(struct device *dev, struct device *master,
+ 			   void *data)
+ {
+@@ -217,31 +267,46 @@ static int msm_dp_display_bind(struct device *dev, struct device *master,
+ 	struct msm_drm_private *priv = dev_get_drvdata(master);
+ 	struct drm_device *drm = priv->dev;
+ 
+-	dp->msm_dp_display.drm_dev = drm;
+-	priv->kms->dp[dp->id] = &dp->msm_dp_display;
+-
+-	dp->drm_dev = drm;
+ 	dp->aux->drm_dev = drm;
+ 	rc = msm_dp_aux_register(dp->aux);
+ 	if (rc) {
+-		DRM_ERROR("DRM DP AUX register failed\n");
+-		goto end;
++		dp->aux->drm_dev = NULL;
++		dev_err(dev, "DRM DP AUX register failed: %d\n", rc);
++		/* Leave the optional output unpublished, including on unbind. */
++		return ylp_dp_output(dev->of_node) ? 0 : rc;
+ 	}
+ 
++	dp->msm_dp_display.drm_dev = drm;
++	dp->drm_dev = drm;
++	priv->kms->dp[dp->id] = &dp->msm_dp_display;
+ 	return 0;
+-end:
+-	return rc;
+ }
+ 
++static void msm_dp_display_host_phy_exit(struct msm_dp_display_private *dp);
++
+ static void msm_dp_display_unbind(struct device *dev, struct device *master,
+ 			      void *data)
+ {
+ 	struct msm_dp_display_private *dp = dev_get_dp_display_private(dev);
+ 	struct msm_drm_private *priv = dev_get_drvdata(master);
+ 
++	if (!priv->kms->dp[dp->id])
++		return;
++
++	/* KMS has disabled active streams and stopped HPD delivery. */
++	cancel_work_sync(&dp->link_status_work);
++	if (dp->plugged) {
++		msm_dp_aux_enable_xfers(dp->aux, false);
++		msm_dp_display_host_phy_exit(dp);
++		dp->link_failed = false;
++		dp->plugged = false;
++		pm_runtime_put_sync(dev);
++	}
++
+ 	of_dp_aux_depopulate_bus(dp->aux);
+ 
+ 	msm_dp_aux_unregister(dp->aux);
++	dp->msm_dp_display.drm_dev = NULL;
+ 	dp->drm_dev = NULL;
+ 	dp->aux->drm_dev = NULL;
+ 	priv->kms->dp[dp->id] = NULL;
+@@ -269,10 +334,24 @@ static int msm_dp_display_lttpr_init(struct msm_dp_display_private *dp, u8 *dpcd
+ 	return lttpr_count;
+ }
+ 
++static const struct drm_edid *msm_dp_display_read_edid(struct msm_dp_display_private *dp)
++{
++	struct drm_connector *connector = dp->msm_dp_display.connector;
++	const struct drm_edid *edid;
++
++	edid = drm_edid_read_ddc(connector, &dp->aux->ddc);
++	if (drm_edid_connector_update(connector, edid)) {
++		drm_edid_free(edid);
++		edid = NULL;
++	}
++	dp->audio_supported = dp->audio && edid && connector->display_info.has_audio;
++
++	return edid;
++}
++
+ static int msm_dp_display_process_hpd_high(struct msm_dp_display_private *dp)
+ {
+ 	struct drm_connector *connector = dp->msm_dp_display.connector;
+-	const struct drm_display_info *info = &connector->display_info;
+ 	int rc = 0;
+ 	u8 dpcd[DP_RECEIVER_CAP_SIZE];
+ 	const struct drm_edid *drm_edid = NULL;
+@@ -281,19 +360,25 @@ static int msm_dp_display_process_hpd_high(struct msm_dp_display_private *dp)
+ 	if (rc)
+ 		goto end;
+ 
++	memset(dp->link->lttpr_common_caps, 0, sizeof(dp->link->lttpr_common_caps));
+ 	dp->link->lttpr_count = msm_dp_display_lttpr_init(dp, dpcd);
+ 
+ 	rc = msm_dp_panel_read_link_caps(dp->panel, connector);
+ 	if (rc)
+ 		goto end;
+ 
+-	drm_edid = drm_edid_read_ddc(connector, &dp->aux->ddc);
+-	drm_edid_connector_update(connector, drm_edid);
++	/* Wake the receiver before the first I2C-over-AUX transaction. */
++	rc = msm_dp_link_psm_config(dp->link, &dp->panel->link_info, false);
++	if (rc) {
++		dp->link->sink_count = 0;
++		goto end;
++	}
+ 
++	drm_edid = msm_dp_display_read_edid(dp);
+ 	if (!drm_edid) {
+ 		DRM_ERROR("panel edid read failed\n");
+ 		/* check edid read fail is due to unplug */
+-		if (!msm_dp_aux_is_link_connected(dp->aux))
++		if (!msm_dp_aux_link_present(dp->aux))
+ 			return -ETIMEDOUT;
+ 	}
+ 
+@@ -307,15 +392,8 @@ static int msm_dp_display_process_hpd_high(struct msm_dp_display_private *dp)
+ 
+ 	dp->msm_dp_display.psr_supported = dp->panel->psr_cap.version && psr_enabled;
+ 
+-	dp->audio_supported = info->has_audio;
+ 	msm_dp_panel_handle_sink_request(dp->panel, drm_edid);
+ 
+-	/*
+-	 * set sink to normal operation mode -- D0
+-	 * before dpcd read
+-	 */
+-	msm_dp_link_psm_config(dp->link, &dp->panel->link_info, false);
+-
+ 	msm_dp_link_reset_phy_params_vx_px(dp->link);
+ 
+ end:
+@@ -329,22 +407,20 @@ static int msm_dp_display_process_hpd_high(struct msm_dp_display_private *dp)
+  *
+  * Prepare DP PHY for the AUX transactions to succeed.
+  *
+- * Returns: true if this call has initliazed the PHY and false if the PHY has
+- * already been setup beforehand.
++ * Returns: zero when initialized, otherwise a negative errno.
+  */
+-static bool msm_dp_display_host_phy_init(struct msm_dp_display_private *dp)
++static int msm_dp_display_host_phy_init(struct msm_dp_display_private *dp)
+ {
+-	drm_dbg_dp(dp->drm_dev, "type=%d core_init=%d phy_init=%d\n",
+-		dp->msm_dp_display.connector_type, dp->core_initialized,
+-		dp->phy_initialized);
++	int ret;
+ 
+-	if (!dp->phy_initialized) {
+-		msm_dp_ctrl_phy_init(dp->ctrl);
++	if (dp->phy_initialized)
++		return 0;
++
++	ret = msm_dp_ctrl_phy_init(dp->ctrl);
++	if (!ret)
+ 		dp->phy_initialized = true;
+-		return true;
+-	}
+ 
+-	return false;
++	return ret;
+ }
+ 
+ static void msm_dp_display_host_phy_exit(struct msm_dp_display_private *dp)
+@@ -359,17 +435,24 @@ static void msm_dp_display_host_phy_exit(struct msm_dp_display_private *dp)
+ 	}
+ }
+ 
+-static void msm_dp_display_host_init(struct msm_dp_display_private *dp)
++static int msm_dp_display_host_init(struct msm_dp_display_private *dp)
+ {
++	int ret;
++
+ 	drm_dbg_dp(dp->drm_dev, "type=%d core_init=%d phy_init=%d\n",
+ 		dp->msm_dp_display.connector_type, dp->core_initialized,
+ 		dp->phy_initialized);
+ 
+-	msm_dp_ctrl_core_clk_enable(dp->ctrl);
++	ret = msm_dp_ctrl_core_clk_enable(dp->ctrl);
++	if (ret)
++		return ret;
++
+ 	msm_dp_ctrl_reset(dp->ctrl, dp->panel);
+ 	msm_dp_ctrl_enable_irq(dp->ctrl);
+ 	msm_dp_aux_init(dp->aux);
+ 	dp->core_initialized = true;
++
++	return 0;
+ }
+ 
+ static void msm_dp_display_host_deinit(struct msm_dp_display_private *dp)
+@@ -393,13 +476,23 @@ static void msm_dp_display_handle_video_request(struct msm_dp_display_private *d
+ 	}
+ }
+ 
++static void msm_dp_display_handle_plugged_change(struct msm_dp *msm_dp_display, bool plugged);
++
+ static int msm_dp_display_handle_irq_hpd(struct msm_dp_display_private *dp)
+ {
+ 	u32 sink_request = dp->link->sink_request;
+ 
+ 	drm_dbg_dp(dp->drm_dev, "%d\n", sink_request);
+ 
+-	msm_dp_ctrl_handle_sink_request(dp->ctrl, dp->panel);
++	int ret;
++
++	ret = msm_dp_ctrl_handle_sink_request(dp->ctrl, dp->panel);
++	if (ret) {
++		DRM_ERROR("DP link maintenance failed: %d\n", ret);
++		msm_dp_display_handle_plugged_change(&dp->msm_dp_display, false);
++		msm_dp_link_failed(dp);
++		return ret;
++	}
+ 
+ 	if (sink_request & DP_TEST_LINK_VIDEO_PATTERN)
+ 		msm_dp_display_handle_video_request(dp);
+@@ -407,37 +500,78 @@ static int msm_dp_display_handle_irq_hpd(struct msm_dp_display_private *dp)
+ 	return 0;
+ }
+ 
++static int msm_dp_irq_hpd_handle(struct msm_dp_display_private *dp);
++
++static enum drm_connector_status msm_dp_display_aux_hpd(struct msm_dp_display_private *dp)
++{
++	struct drm_bridge *bridge = dp->msm_dp_display.bridge;
++	enum drm_connector_status status;
++	struct drm_bridge *last;
++
++	if (!bridge || dp->msm_dp_display.is_edp)
++		return connector_status_unknown;
++
++	last = drm_bridge_chain_get_last_bridge(bridge->encoder);
++	status = drm_aux_hpd_bridge_get_status(last);
++	drm_bridge_put(last);
++	return status;
++}
++
+ static int msm_dp_hpd_plug_handle(struct msm_dp_display_private *dp)
+ {
++	struct device *dev = &dp->msm_dp_display.pdev->dev;
+ 	int ret;
+-	struct platform_device *pdev = dp->msm_dp_display.pdev;
+-
+-	drm_dbg_dp(dp->drm_dev, "Before, type=%d sink_count=%d\n",
+-			dp->msm_dp_display.connector_type,
+-			dp->link->sink_count);
+ 
+ 	guard(mutex)(&dp->plugged_lock);
+ 
+-	ret = pm_runtime_resume_and_get(&pdev->dev);
+-	if (ret) {
+-		DRM_ERROR("failed to pm_runtime_resume\n");
+-		return ret;
++	/* A stale detect result may arrive after the actual HPD falling edge. */
++	if (msm_dp_display_aux_hpd(dp) == connector_status_disconnected)
++		return -ENOTCONN;
++
++	/*
++	 * Repeated detection must not acquire another PM reference. With
++	 * Type-C, an IRQ is also delivered as a high HPD level and the
++	 * controller's own HPD state machine is not connected.
++	 */
++	if (dp->plugged) {
++		if (!dp->phy_initialized) {
++			ret = msm_dp_display_host_phy_init(dp);
++			if (ret)
++				return ret;
++			msm_dp_aux_enable_xfers(dp->aux, true);
++		}
++		if (!dp->link->sink_count)
++			return msm_dp_display_process_hpd_high(dp);
++		if (dp->msm_dp_display.power_on && msm_dp_aux_phy_lanes(dp->aux) > 0)
++			return msm_dp_irq_hpd_handle(dp);
++		return 0;
+ 	}
+ 
+-	msm_dp_aux_enable_xfers(dp->aux, true);
++	ret = pm_runtime_resume_and_get(dev);
++	if (ret)
++		return ret;
+ 
+-	msm_dp_display_host_phy_init(dp);
++	ret = msm_dp_display_host_phy_init(dp);
++	if (ret)
++		goto put;
+ 
++	msm_dp_aux_enable_xfers(dp->aux, true);
+ 	ret = msm_dp_display_process_hpd_high(dp);
+-
+-	drm_dbg_dp(dp->drm_dev, "After, type=%d sink_count=%d\n",
+-			dp->msm_dp_display.connector_type,
+-			dp->link->sink_count);
++	/* Keep AUX available for a branch that has no downstream sink yet. */
++	if (ret && ret != -ENOTCONN) {
++		msm_dp_aux_enable_xfers(dp->aux, false);
++		if (!dp->stream_pm_held)
++			msm_dp_display_host_phy_exit(dp);
++		goto put;
++	}
+ 
+ 	dp->plugged = true;
++	return 0;
+ 
++put:
++	pm_runtime_put(dev);
+ 	return ret;
+-};
++}
+ 
+ static void msm_dp_display_handle_plugged_change(struct msm_dp *msm_dp_display,
+ 		bool plugged)
+@@ -447,35 +581,49 @@ static void msm_dp_display_handle_plugged_change(struct msm_dp *msm_dp_display,
+ 	dp = container_of(msm_dp_display,
+ 			struct msm_dp_display_private, msm_dp_display);
+ 
+-	/* notify audio subsystem only if sink supports audio */
+-	if (dp->audio_supported)
+-		drm_connector_hdmi_audio_plugged_notify(msm_dp_display->connector,
+-							plugged);
++	/* The codec may call prepare independently of an atomic commit. */
++	scoped_guard(mutex, &msm_dp_display->audio_lock) {
++		if (plugged && (msm_dp_display->is_edp || !dp->audio_supported))
++			return;
++		if (msm_dp_display->audio_available == plugged)
++			return;
++		msm_dp_display->audio_available = plugged;
++	}
++
++	drm_connector_hdmi_audio_plugged_notify(msm_dp_display->connector, plugged);
+ }
+ 
+ static int msm_dp_hpd_unplug_handle(struct msm_dp_display_private *dp)
+ {
+ 	struct platform_device *pdev = dp->msm_dp_display.pdev;
++	bool attached;
+ 
+ 	guard(mutex)(&dp->plugged_lock);
+ 
++	if (!dp->plugged)
++		return 0;
++
+ 	dp->panel->video_test = false;
+ 
+-	msm_dp_aux_enable_xfers(dp->aux, false);
++	/*
++	 * drm_bridge_connector also forwards detect() results here. Keep
++	 * the physical attachment alive if only the downstream sink is
++	 * missing or the AUX read failed. The next probe can retry it.
++	 */
++	attached = msm_dp_display_aux_hpd(dp) == connector_status_connected;
++	if (!attached)
++		msm_dp_aux_enable_xfers(dp->aux, false);
+ 
+ 	drm_dbg_dp(dp->drm_dev, "Before, type=%d sink_count=%d\n",
+ 			dp->msm_dp_display.connector_type,
+ 			dp->link->sink_count);
+ 
+-	if (!dp->plugged)
+-		return 0;
+-
+ 	/* Don't forget modes for eDP */
+ 	if (!dp->msm_dp_display.is_edp)
+ 		drm_edid_connector_update(dp->msm_dp_display.connector, NULL);
+ 
+-	/* triggered by irq_hdp with sink_count = 0 */
+-	if (dp->link->sink_count == 0)
++	/* An active link owns the PHY until the atomic disable completes. */
++	if (!attached && !dp->stream_pm_held)
+ 		msm_dp_display_host_phy_exit(dp);
+ 
+ 	/*
+@@ -495,9 +643,11 @@ static int msm_dp_hpd_unplug_handle(struct msm_dp_display_private *dp)
+ 			dp->msm_dp_display.connector_type,
+ 			dp->link->sink_count);
+ 
+-	if (dp->plugged) {
+-		pm_runtime_put_sync(&pdev->dev);
++	dp->link_failed = false;
++	dp->link->sink_count = 0;
++	if (!attached) {
+ 		dp->plugged = false;
++		pm_runtime_put(&pdev->dev);
+ 	}
+ 
+ 	return 0;
+@@ -508,7 +658,9 @@ static int msm_dp_irq_hpd_handle(struct msm_dp_display_private *dp)
+ 	u32 sink_request;
+ 	int rc = 0;
+ 
+-	guard(mutex)(&dp->plugged_lock);
++	lockdep_assert_held(&dp->plugged_lock);
++	if (!dp->plugged)
++		return -ENOTCONN;
+ 
+ 	/* irq_hpd can happen at either connected or disconnected state */
+ 	drm_dbg_dp(dp->drm_dev, "Before, type=%d, sink_count=%d\n",
+@@ -522,7 +674,7 @@ static int msm_dp_irq_hpd_handle(struct msm_dp_display_private *dp)
+ 		drm_dbg_dp(dp->drm_dev, "sink_request=%d\n", sink_request);
+ 		if (sink_request & DS_PORT_STATUS_CHANGED)
+ 			rc = msm_dp_display_process_hpd_high(dp);
+-		else
++		else if (dp->msm_dp_display.power_on)
+ 			rc = msm_dp_display_handle_irq_hpd(dp);
+ 	}
+ 
+@@ -596,6 +748,8 @@ static int msm_dp_init_sub_modules(struct msm_dp_display_private *dp)
+ 		rc = PTR_ERR(dp->audio);
+ 		pr_err("failed to initialize audio, rc = %d\n", rc);
+ 		dp->audio = NULL;
++		if (ylp_dp_output(dev->of_node))
++			return 0;
+ 		goto error_link;
+ 	}
+ 
+@@ -632,36 +786,40 @@ static int msm_dp_display_set_mode(struct msm_dp *msm_dp_display,
+ static int msm_dp_display_prepare_link(struct msm_dp_display_private *dp)
+ {
+ 	struct msm_dp *msm_dp_display = &dp->msm_dp_display;
+-	int rc = 0;
+-	bool force_link_train = false;
+-
+-	drm_dbg_dp(dp->drm_dev, "sink_count=%d\n", dp->link->sink_count);
++	enum drm_connector_status hpd;
++	int rc;
+ 
+-	if (msm_dp_display->is_edp)
+-		msm_dp_hpd_plug_handle(dp);
++	lockdep_assert_held(&dp->plugged_lock);
++	hpd = msm_dp_display_aux_hpd(dp);
++	if (!dp->plugged || !dp->link->sink_count || hpd == connector_status_disconnected)
++		return -ENOTCONN;
+ 
+ 	rc = pm_runtime_resume_and_get(&msm_dp_display->pdev->dev);
++	if (rc)
++		return rc;
++	dp->stream_pm_held = true;
++
++	rc = msm_dp_display_host_phy_init(dp);
+ 	if (rc) {
+-		DRM_ERROR("failed to pm_runtime_resume\n");
++		dp->stream_pm_held = false;
++		pm_runtime_put(&msm_dp_display->pdev->dev);
+ 		return rc;
+ 	}
+ 
+-	if (dp->link->sink_count == 0)
+-		return -ENOTCONN;
+-
+-	if (!msm_dp_display->power_on) {
+-		msm_dp_display_host_phy_init(dp);
+-		force_link_train = true;
++	msm_dp_aux_enable_xfers(dp->aux, true);
++	/* The monitor may have slept without changing external HPD. */
++	if (hpd == connector_status_connected) {
++		rc = msm_dp_link_psm_config(dp->link, &dp->panel->link_info, false);
++		if (rc)
++			return rc;
+ 	}
+ 
+ 	rc = msm_dp_ctrl_on_link(dp->ctrl, dp->panel);
+-	if (rc) {
+-		DRM_ERROR("Failed link training (rc=%d)\n", rc);
+-		// TODO: schedule drm_connector_set_link_status_property()
++	if (rc)
+ 		return rc;
+-	}
+ 
+-	return msm_dp_ctrl_prepare_stream_on(dp->ctrl, dp->panel, force_link_train);
++	/* on_link() just trained the sink. Only repeat if EQ was lost. */
++	return msm_dp_ctrl_prepare_stream_on(dp->ctrl, dp->panel);
+ }
+ 
+ static int msm_dp_display_enable(struct msm_dp_display_private *dp,
+@@ -683,14 +841,9 @@ static int msm_dp_display_enable(struct msm_dp_display_private *dp,
+ 	return rc;
+ }
+ 
+-static int msm_dp_display_post_enable(struct msm_dp *msm_dp_display)
++static void msm_dp_display_audio_notify_enable(struct msm_dp_display_private *dp)
+ {
+-	struct msm_dp_display_private *dp;
+-	u32 rate;
+-
+-	dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
+-
+-	rate = dp->link->link_params.rate;
++	u32 rate = dp->link->link_params.rate;
+ 
+ 	if (dp->audio_supported) {
+ 		dp->audio->bw_code = drm_dp_link_rate_to_bw_code(rate);
+@@ -698,7 +851,15 @@ static int msm_dp_display_post_enable(struct msm_dp *msm_dp_display)
+ 	}
+ 
+ 	/* signal the connect event late to synchronize video and display */
+-	msm_dp_display_handle_plugged_change(msm_dp_display, true);
++	msm_dp_display_handle_plugged_change(&dp->msm_dp_display, true);
++}
++
++static int msm_dp_display_post_enable(struct msm_dp *msm_dp_display)
++{
++	struct msm_dp_display_private *dp;
++
++	dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
++	msm_dp_display_audio_notify_enable(dp);
+ 
+ 	if (msm_dp_display->psr_supported)
+ 		msm_dp_ctrl_config_psr(dp->ctrl, dp->panel);
+@@ -710,16 +871,18 @@ static void msm_dp_display_audio_notify_disable(struct msm_dp_display_private *d
+ {
+ 	struct msm_dp *msm_dp_display = &dp->msm_dp_display;
+ 
+-	/* wait only if audio was enabled */
+-	if (msm_dp_display->audio_enabled) {
+-		/* signal the disconnect event */
+-		msm_dp_display_handle_plugged_change(msm_dp_display, false);
+-		if (!wait_for_completion_timeout(&dp->audio_comp,
+-				HZ * 5))
+-			DRM_ERROR("audio comp timeout\n");
++	/* Stop new prepares before checking for an outstanding shutdown. */
++	msm_dp_display_handle_plugged_change(msm_dp_display, false);
++	scoped_guard(mutex, &msm_dp_display->audio_lock) {
++		if (!msm_dp_display->audio_enabled)
++			return;
+ 	}
+ 
+-	msm_dp_display->audio_enabled = false;
++	if (!wait_for_completion_timeout(&dp->audio_comp, HZ * 5)) {
++		DRM_ERROR("audio comp timeout\n");
++		/* Disable the engine before its link clock disappears. */
++		msm_dp_audio_shutdown(msm_dp_display->bridge, msm_dp_display->connector);
++	}
+ }
+ 
+ static int msm_dp_display_disable(struct msm_dp_display_private *dp,
+@@ -732,8 +895,6 @@ static int msm_dp_display_disable(struct msm_dp_display_private *dp,
+ 
+ 	msm_dp_panel_disable_vsc_sdp(msm_dp_panel);
+ 
+-	msm_dp_ctrl_off_pixel_clk(dp->ctrl, msm_dp_panel->stream_id);
+-
+ 	drm_dbg_dp(dp->drm_dev, "sink count: %d\n", dp->link->sink_count);
+ 	return 0;
+ }
+@@ -800,16 +961,28 @@ enum drm_mode_status msm_dp_display_mode_valid(struct msm_dp *dp,
+ 
+ int msm_dp_display_get_modes(struct msm_dp *dp)
+ {
+-	struct msm_dp_display_private *msm_dp_display;
++	struct msm_dp_display_private *priv;
+ 
+-	if (!dp) {
++	if (!dp || !dp->connector) {
+ 		DRM_ERROR("invalid params\n");
+ 		return 0;
+ 	}
+ 
+-	msm_dp_display = container_of(dp, struct msm_dp_display_private, msm_dp_display);
++	priv = container_of(dp, struct msm_dp_display_private, msm_dp_display);
++
++	/* A dock may raise HPD before it can forward the first EDID read. */
++	guard(mutex)(&priv->plugged_lock);
++	if (!dp->connector->edid_blob_ptr && priv->plugged &&
++	    priv->phy_initialized && priv->link->sink_count &&
++	    msm_dp_display_aux_hpd(priv) == connector_status_connected) {
++		const struct drm_edid *edid = msm_dp_display_read_edid(priv);
++
++		if (edid && dp->power_on && !priv->link_failed)
++			msm_dp_display_audio_notify_enable(priv);
++		drm_edid_free(edid);
++	}
+ 
+-	return drm_edid_connector_add_modes(msm_dp_display->panel->connector);
++	return drm_edid_connector_add_modes(dp->connector);
+ }
+ 
+ bool msm_dp_display_check_video_test(struct msm_dp *dp)
+@@ -900,7 +1073,7 @@ enum drm_connector_status msm_dp_bridge_detect(struct drm_bridge *bridge,
+ {
+ 	struct msm_dp_bridge *msm_dp_bridge = to_dp_bridge(bridge);
+ 	struct msm_dp *dp = msm_dp_bridge->msm_dp_display;
+-	int status = connector_status_disconnected;
++	enum drm_connector_status hpd, status = connector_status_disconnected;
+ 	struct msm_dp_display_private *priv;
+ 	u8 dpcd[DP_RECEIVER_CAP_SIZE];
+ 	struct drm_dp_desc desc;
+@@ -912,40 +1085,47 @@ enum drm_connector_status msm_dp_bridge_detect(struct drm_bridge *bridge,
+ 	priv = container_of(dp, struct msm_dp_display_private, msm_dp_display);
+ 
+ 	guard(mutex)(&priv->plugged_lock);
++	hpd = msm_dp_display_aux_hpd(priv);
++	if (hpd == connector_status_disconnected)
++		return status;
++
+ 	ret = pm_runtime_resume_and_get(&dp->pdev->dev);
+ 	if (ret) {
+ 		DRM_ERROR("failed to pm_runtime_resume\n");
+ 		return status;
+ 	}
+ 
+-	phy_deinit = msm_dp_display_host_phy_init(priv);
+-
+-	msm_dp_aux_enable_xfers(priv->aux, true);
+-
+-	ret = msm_dp_aux_is_link_connected(priv->aux);
+-	DRM_DEBUG_DP("aux link status: %x\n", ret);
+-	if (!priv->plugged && !ret) {
++	if (hpd == connector_status_unknown && !priv->plugged &&
++	    !msm_dp_aux_is_link_connected(priv->aux)) {
+ 		DRM_DEBUG_DP("aux not connected\n");
+-		priv->plugged = false;
+-		goto end;
++		goto put;
+ 	}
+ 
++	phy_deinit = !priv->phy_initialized;
++	ret = msm_dp_display_host_phy_init(priv);
++	if (ret)
++		goto put;
++
++	msm_dp_aux_enable_xfers(priv->aux, true);
+ 	ret = drm_dp_read_dpcd_caps(priv->aux, dpcd);
+ 	if (ret) {
+ 		DRM_DEBUG_DP("failed to read caps\n");
+-		priv->plugged = false;
+ 		goto end;
+ 	}
+ 
+-	ret = drm_dp_read_desc(priv->aux, &desc, drm_dp_is_branch(dpcd));
++	/* Only a branch needs a descriptor to check sink-count quirks. */
++	if (!drm_dp_is_branch(dpcd)) {
++		status = connector_status_connected;
++		goto end;
++	}
++
++	ret = drm_dp_read_desc(priv->aux, &desc, true);
+ 	if (ret) {
+ 		DRM_DEBUG_DP("failed to read desc\n");
+-		priv->plugged = false;
+ 		goto end;
+ 	}
+ 
+ 	status = connector_status_connected;
+-	priv->plugged = true;
+ 
+ 	if (drm_dp_read_sink_count_cap(connector, dpcd, &desc)) {
+ 		int sink_count = drm_dp_read_sink_count(priv->aux);
+@@ -957,19 +1137,14 @@ enum drm_connector_status msm_dp_bridge_detect(struct drm_bridge *bridge,
+ 	}
+ 
+ end:
+-	/*
+-	 * If we detected the DPRX, leave the controller on so that it doesn't
+-	 * lose the state.
+-	 */
++	/* Only the HPD handlers own plugged and the persistent PM reference. */
+ 	if (!priv->plugged) {
+-		if (phy_deinit) {
+-			msm_dp_aux_enable_xfers(priv->aux, false);
++		msm_dp_aux_enable_xfers(priv->aux, false);
++		if (phy_deinit)
+ 			msm_dp_display_host_phy_exit(priv);
+-		}
+-
+-		pm_runtime_put_sync(&dp->pdev->dev);
+ 	}
+-
++put:
++	pm_runtime_put(&dp->pdev->dev);
+ 	return status;
+ }
+ 
+@@ -1091,7 +1266,8 @@ static int msm_dp_display_probe_tail(struct device *dev)
+ 	if (IS_ERR(dp->next_bridge)) {
+ 		ret = PTR_ERR(dp->next_bridge);
+ 		dp->next_bridge = NULL;
+-		if (dp->is_edp || ret != -ENODEV)
++		/* YLP has no in-band fallback for the GLINK HPD chain. */
++		if (dp->is_edp || ret != -ENODEV || ylp_dp_output(dev->of_node))
+ 			return ret;
+ 	}
+ 
+@@ -1265,6 +1441,8 @@ static int msm_dp_display_probe(struct platform_device *pdev)
+ 	dp->hpd_isr_status = 0;
+ 
+ 	mutex_init(&dp->plugged_lock);
++	INIT_WORK(&dp->link_status_work, msm_dp_link_status_work);
++	mutex_init(&dp->msm_dp_display.audio_lock);
+ 
+ 	rc = msm_dp_display_get_io(dp);
+ 	if (rc)
+@@ -1272,8 +1450,9 @@ static int msm_dp_display_probe(struct platform_device *pdev)
+ 
+ 	rc = msm_dp_init_sub_modules(dp);
+ 	if (rc) {
+-		DRM_ERROR("init sub module failed\n");
+-		return -EPROBE_DEFER;
++		if (!ylp_dp_output(pdev->dev.of_node))
++			rc = -EPROBE_DEFER;
++		return dev_err_probe(&pdev->dev, rc, "init sub module failed\n");
+ 	}
+ 
+ 	/* Store DP audio handle inside DP display */
+@@ -1325,10 +1504,10 @@ static int msm_dp_pm_runtime_suspend(struct device *dev)
+ 
+ 	disable_irq(dp->irq);
+ 
+-	if (dp->msm_dp_display.is_edp) {
+-		msm_dp_display_host_phy_exit(dp);
++	msm_dp_aux_enable_xfers(dp->aux, false);
++	msm_dp_display_host_phy_exit(dp);
++	if (dp->msm_dp_display.is_edp)
+ 		msm_dp_aux_hpd_disable(dp->aux);
+-	}
+ 	msm_dp_display_host_deinit(dp);
+ 
+ 	return 0;
+@@ -1337,6 +1516,7 @@ static int msm_dp_pm_runtime_suspend(struct device *dev)
+ static int msm_dp_pm_runtime_resume(struct device *dev)
+ {
+ 	struct msm_dp_display_private *dp = dev_get_dp_display_private(dev);
++	int ret;
+ 
+ 	/*
+ 	 * for eDP, host cotroller, HPD block and PHY are enabled here
+@@ -1346,10 +1526,18 @@ static int msm_dp_pm_runtime_resume(struct device *dev)
+ 	 * HPD block is enabled at msm_dp_bridge_hpd_enable()
+ 	 * PHY will be enabled at plugin handler later
+ 	 */
+-	msm_dp_display_host_init(dp);
++	ret = msm_dp_display_host_init(dp);
++	if (ret)
++		return ret;
++
+ 	if (dp->msm_dp_display.is_edp) {
+ 		msm_dp_aux_hpd_enable(dp->aux);
+-		msm_dp_display_host_phy_init(dp);
++		ret = msm_dp_display_host_phy_init(dp);
++		if (ret) {
++			msm_dp_aux_hpd_disable(dp->aux);
++			msm_dp_display_host_deinit(dp);
++			return ret;
++		}
+ 	}
+ 
+ 	enable_irq(dp->irq);
+@@ -1474,6 +1662,42 @@ void msm_dp_display_atomic_pre_enable(struct msm_dp *msm_dp_display,
+ 	msm_dp_display_set_mode(msm_dp_display, &crtc_state->adjusted_mode, dp->panel);
+ }
+ 
++static void msm_dp_display_unprepare(struct msm_dp_display_private *dp)
++{
++	struct msm_dp *display = &dp->msm_dp_display;
++	bool attached;
++	int ret;
++
++	lockdep_assert_held(&dp->plugged_lock);
++	if (!dp->stream_pm_held)
++		return;
++
++	/* Also unwind the pixel clock if the video-ready wait timed out. */
++	msm_dp_ctrl_off_pixel_clk(dp->ctrl, dp->panel->stream_id);
++
++	attached = dp->plugged &&
++		   msm_dp_display_aux_hpd(dp) != connector_status_disconnected;
++	if (attached && !dp->link->sink_count)
++		msm_dp_link_psm_config(dp->link, &dp->panel->link_info, true);
++
++	msm_dp_aux_enable_xfers(dp->aux, false);
++	msm_dp_ctrl_off_link(dp->ctrl, dp->panel);
++	msm_dp_display_host_phy_exit(dp);
++	display->power_on = false;
++
++	/* Powering off the main link also took AUX down. */
++	if (attached && !display->is_edp) {
++		ret = msm_dp_display_host_phy_init(dp);
++		if (!ret)
++			msm_dp_aux_enable_xfers(dp->aux, true);
++		else
++			DRM_ERROR("Failed to restore AUX PHY: %d\n", ret);
++	}
++
++	dp->stream_pm_held = false;
++	pm_runtime_put(&display->pdev->dev);
++}
++
+ void msm_dp_display_atomic_enable(struct msm_dp *msm_dp_display,
+ 				  struct drm_atomic_commit *state)
+ {
+@@ -1482,20 +1706,28 @@ void msm_dp_display_atomic_enable(struct msm_dp *msm_dp_display,
+ 
+ 	dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
+ 
++	if (msm_dp_display->is_edp && msm_dp_hpd_plug_handle(dp))
++		return;
++
++	guard(mutex)(&dp->plugged_lock);
++
+ 	rc = msm_dp_display_prepare_link(dp);
++	if (!rc)
++		rc = msm_dp_display_enable(dp, dp->panel);
+ 	if (rc) {
+-		DRM_ERROR("DP display prepare failed, rc=%d\n", rc);
++		DRM_ERROR("DP link or stream enable failed, rc=%d\n", rc);
++		msm_dp_display_unprepare(dp);
++		msm_dp_link_failed(dp);
+ 		return;
+ 	}
+ 
+-	rc = msm_dp_display_enable(dp, dp->panel);
+-	if (rc)
+-		DRM_ERROR("DP display enable failed, rc=%d\n", rc);
+-
++	dp->link_failed = false;
+ 	rc = msm_dp_display_post_enable(msm_dp_display);
+ 	if (rc) {
+ 		DRM_ERROR("DP display post enable failed, rc=%d\n", rc);
+ 		msm_dp_display_disable(dp, dp->panel);
++		msm_dp_display_unprepare(dp);
++		msm_dp_link_failed(dp);
+ 	}
+ 
+ 	drm_dbg_dp(msm_dp_display->drm_dev, "type=%d Done\n", msm_dp_display->connector_type);
+@@ -1507,46 +1739,14 @@ void msm_dp_display_atomic_disable(struct msm_dp *dp)
+ 
+ 	msm_dp_display = container_of(dp, struct msm_dp_display_private, msm_dp_display);
+ 
+-	/*
+-	 * If .atomic_enable() bailed out - link training failure is the common
+-	 * case - the mainlink was never brought up and ->power_on stayed false.
+-	 * Driving the PUSH_IDLE pattern into a controller that was never
+-	 * enabled times out, and .atomic_post_disable() then drops the
+-	 * controller's runtime-PM reference without tearing the PHY back down,
+-	 * because msm_dp_display_disable() returns early on !power_on.  On
+-	 * glymur (Snapdragon X2 Elite) that combination is answered by a
+-	 * TrustZone-level SOCCP/ADSP force-stop and a silent SoC reset.
+-	 * There is nothing to push idle, so leave it alone.
+-	 */
++	guard(mutex)(&msm_dp_display->plugged_lock);
++	/* Failed training already unwound the PHY and PM reference. */
+ 	if (!dp->power_on)
+ 		return;
+ 
+ 	msm_dp_ctrl_push_idle(msm_dp_display->ctrl);
+ }
+ 
+-static void msm_dp_display_unprepare(struct msm_dp_display_private *dp)
+-{
+-	struct msm_dp *msm_dp_display = &dp->msm_dp_display;
+-
+-	/* dongle is still connected but sinks are disconnected */
+-	if (dp->link->sink_count == 0)
+-		msm_dp_link_psm_config(dp->link, &dp->panel->link_info, true);
+-
+-	msm_dp_ctrl_off_link(dp->ctrl, dp->panel);
+-
+-	if (dp->link->sink_count == 0)
+-		/* re-init the PHY so that we can listen to Dongle disconnect */
+-		msm_dp_ctrl_reinit_phy(dp->ctrl);
+-	else
+-		msm_dp_display_host_phy_exit(dp);
+-
+-	msm_dp_display->power_on = false;
+-
+-	pm_runtime_put_sync(&msm_dp_display->pdev->dev);
+-
+-	drm_dbg_dp(dp->drm_dev, "type=%d Done\n", msm_dp_display->connector_type);
+-}
+-
+ void msm_dp_display_atomic_post_disable(struct msm_dp *dp)
+ {
+ 	struct msm_dp_display_private *msm_dp_display;
+@@ -1556,6 +1756,8 @@ void msm_dp_display_atomic_post_disable(struct msm_dp *dp)
+ 	if (dp->is_edp)
+ 		msm_dp_hpd_unplug_handle(msm_dp_display);
+ 
++	guard(mutex)(&msm_dp_display->plugged_lock);
++	msm_dp_display->link_failed = false;
+ 	msm_dp_display_audio_notify_disable(msm_dp_display);
+ 
+ 	msm_dp_display_disable(msm_dp_display, msm_dp_display->panel);
+@@ -1607,6 +1809,15 @@ void msm_dp_bridge_hpd_notify(struct drm_bridge *bridge,
+ 	struct msm_dp_display_private *dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
+ 	u32 hpd_link_status = 0;
+ 
++	/* With external HPD the controller pin cannot identify HPD pulses. */
++	if (msm_dp_display_aux_hpd(dp) != connector_status_unknown) {
++		if (status == connector_status_connected)
++			msm_dp_hpd_plug_handle(dp);
++		else
++			msm_dp_hpd_unplug_handle(dp);
++		return;
++	}
++
+ 	if (pm_runtime_resume_and_get(&msm_dp_display->pdev->dev)) {
+ 		DRM_ERROR("failed to pm_runtime_resume\n");
+ 		return;
+@@ -1622,6 +1833,7 @@ void msm_dp_bridge_hpd_notify(struct drm_bridge *bridge,
+ 			msm_dp_hpd_unplug_handle(dp);
+ 			msm_dp_hpd_plug_handle(dp);
+ 		} else if (hpd_link_status == ISR_IRQ_HPD_PULSE_COUNT) {
++			guard(mutex)(&dp->plugged_lock);
+ 			msm_dp_irq_hpd_handle(dp);
+ 		} else {
+ 			msm_dp_hpd_plug_handle(dp);
+@@ -1630,5 +1842,5 @@ void msm_dp_bridge_hpd_notify(struct drm_bridge *bridge,
+ 		msm_dp_hpd_unplug_handle(dp);
+ 	}
+ 
+-	pm_runtime_put_sync(&msm_dp_display->pdev->dev);
++	pm_runtime_put(&msm_dp_display->pdev->dev);
+ }
+diff --git a/drivers/gpu/drm/msm/dp/dp_display.h b/drivers/gpu/drm/msm/dp/dp_display.h
+index 83117e7619f312c794f610234c838b7701fe9f61..0ddd263565c374bf78b88a5461b4c8c550b913fa 100644
+--- a/drivers/gpu/drm/msm/dp/dp_display.h
++++ b/drivers/gpu/drm/msm/dp/dp_display.h
+@@ -6,6 +6,8 @@
+ #ifndef _DP_DISPLAY_H_
+ #define _DP_DISPLAY_H_
+ 
++#include <linux/mutex.h>
++
+ #include "dp_panel.h"
+ #include "disp/msm_disp_snapshot.h"
+ 
+@@ -17,6 +19,9 @@ struct msm_dp {
+ 	struct drm_connector *connector;
+ 	struct drm_bridge *next_bridge;
+ 	struct drm_bridge *bridge;
++	/* Serialize codec callbacks with link teardown. */
++	struct mutex audio_lock;
++	bool audio_available;
+ 	bool audio_enabled;
+ 	bool power_on;
+ 	unsigned int connector_type;
+diff --git a/drivers/gpu/drm/msm/dp/dp_drm.c b/drivers/gpu/drm/msm/dp/dp_drm.c
+index c1e4147bfef1420f31eff897a6d8ca8d0b2ed17b..3dc6f443429d33e9c4f310ed0a1fbc22d8846999 100644
+--- a/drivers/gpu/drm/msm/dp/dp_drm.c
++++ b/drivers/gpu/drm/msm/dp/dp_drm.c
+@@ -320,10 +320,11 @@ int msm_dp_bridge_init(struct msm_dp *msm_dp_display, struct drm_device *dev,
+ 	 */
+ 	if (!msm_dp_display->is_edp) {
+ 		bridge->ops =
+-			DRM_BRIDGE_OP_DP_AUDIO |
+ 			DRM_BRIDGE_OP_DETECT |
+ 			DRM_BRIDGE_OP_HPD |
+ 			DRM_BRIDGE_OP_MODES;
++		if (msm_dp_display->msm_dp_audio)
++			bridge->ops |= DRM_BRIDGE_OP_DP_AUDIO;
+ 		bridge->hdmi_audio_dev = &msm_dp_display->pdev->dev;
+ 		bridge->hdmi_audio_max_i2s_playback_channels = 8;
+ 		bridge->hdmi_audio_dai_port = -1;
+diff --git a/drivers/gpu/drm/msm/dp/dp_link.c b/drivers/gpu/drm/msm/dp/dp_link.c
+index 15cf692c23dafc04a67650a13ab9ada1af94e986..0ea4a4dc49741c9e87a504928dd5f069f9b7a896 100644
+--- a/drivers/gpu/drm/msm/dp/dp_link.c
++++ b/drivers/gpu/drm/msm/dp/dp_link.c
+@@ -59,8 +59,10 @@ static int msm_dp_aux_link_power_up(struct drm_dp_aux *aux,
+ 		return 0;
+ 
+ 	len = drm_dp_dpcd_readb(aux, DP_SET_POWER, &value);
+-	if (len < 0)
+-		return len;
++	if (len != 1)
++		return len < 0 ? len : -EIO;
++	if ((value & DP_SET_POWER_MASK) == DP_SET_POWER_D0)
++		return 0;
+ 
+ 	value &= ~DP_SET_POWER_MASK;
+ 	value |= DP_SET_POWER_D0;
+@@ -70,10 +72,10 @@ static int msm_dp_aux_link_power_up(struct drm_dp_aux *aux,
+ 		len = drm_dp_dpcd_writeb(aux, DP_SET_POWER, value);
+ 		usleep_range(1000, 2000);
+ 		if (len == 1)
+-			break;
++			return 0;
+ 	}
+ 
+-	return 0;
++	return len < 0 ? len : -EIO;
+ }
+ 
+ static int msm_dp_aux_link_power_down(struct drm_dp_aux *aux,
+@@ -720,7 +722,7 @@ static int msm_dp_link_parse_sink_status_field(struct msm_dp_link_private *link)
+ 	int ret;
+ 
+ 	link->prev_sink_count = link->msm_dp_link.sink_count;
+-	ret = drm_dp_read_sink_count(link->aux);
++	ret = link->msm_dp_link.has_sink_count ? drm_dp_read_sink_count(link->aux) : 1;
+ 	if (ret < 0) {
+ 		DRM_ERROR("DP parse sink count failed\n");
+ 		return ret;
+diff --git a/drivers/gpu/drm/msm/dp/dp_link.h b/drivers/gpu/drm/msm/dp/dp_link.h
+index 76125e9c07e9c7e522be35eb8697e90cf448d80e..ff3f6ecb5279c4d1d7c66ce0927ff7f06bebf138 100644
+--- a/drivers/gpu/drm/msm/dp/dp_link.h
++++ b/drivers/gpu/drm/msm/dp/dp_link.h
+@@ -71,6 +71,7 @@ struct msm_dp_link {
+ 	u32 sink_request;
+ 	u32 test_response;
+ 
++	bool has_sink_count;
+ 	u8 sink_count;
+ 	struct msm_dp_link_test_video test_video;
+ 	struct msm_dp_link_test_audio test_audio;
+diff --git a/drivers/gpu/drm/msm/dp/dp_panel.c b/drivers/gpu/drm/msm/dp/dp_panel.c
+index 7f89532a331a667df763718b799d50b81d0552e6..c18c7ec95d015730be31afd9a63a6e185850b330 100644
+--- a/drivers/gpu/drm/msm/dp/dp_panel.c
++++ b/drivers/gpu/drm/msm/dp/dp_panel.c
+@@ -181,7 +181,7 @@ static void msm_dp_panel_read_psr_cap(struct msm_dp_panel_private *panel)
+ 
+ static int msm_dp_panel_read_dpcd(struct msm_dp_panel *msm_dp_panel)
+ {
+-	int rc, max_lttpr_lanes, max_lttpr_rate;
++	int rc, max_lttpr_lanes, max_lttpr_rate, phy_lanes;
+ 	struct msm_dp_panel_private *panel;
+ 	struct msm_dp_link_info *link_info;
+ 	struct msm_dp_link *link;
+@@ -195,6 +195,8 @@ static int msm_dp_panel_read_dpcd(struct msm_dp_panel *msm_dp_panel)
+ 
+ 	msm_dp_panel->vsc_sdp_supported = drm_dp_vsc_sdp_supported(panel->aux, dpcd);
+ 	link_info = &msm_dp_panel->link_info;
++	/* A new sink must not inherit the previous rate or framing flags. */
++	*link_info = (struct msm_dp_link_info){};
+ 	link_info->revision = dpcd[DP_DPCD_REV];
+ 	major = (link_info->revision >> 4) & 0x0f;
+ 	minor = link_info->revision & 0x0f;
+@@ -287,6 +289,11 @@ static int msm_dp_panel_read_dpcd(struct msm_dp_panel *msm_dp_panel)
+ 	if (link_info->num_lanes > link->max_dp_lanes)
+ 		link_info->num_lanes = link->max_dp_lanes;
+ 
++	/* The Type-C mux may reserve one pair of lanes for SuperSpeed. */
++	phy_lanes = msm_dp_aux_phy_lanes(panel->aux);
++	if (phy_lanes > 0)
++		link_info->num_lanes = min_t(u32, link_info->num_lanes, phy_lanes);
++
+ 	/* Limit data lanes from LTTPR capabilities, if any */
+ 	if (max_lttpr_lanes && max_lttpr_lanes < link_info->num_lanes)
+ 		link_info->num_lanes = max_lttpr_lanes;
+@@ -355,14 +362,26 @@ int msm_dp_panel_read_link_caps(struct msm_dp_panel *msm_dp_panel,
+ 		return -EINVAL;
+ 	}
+ 
++	/* A directly attached DP sink need not implement DP_SINK_COUNT. */
++	panel->link->has_sink_count = false;
+ 	if (drm_dp_is_branch(msm_dp_panel->dpcd)) {
+-		count = drm_dp_read_sink_count(panel->aux);
+-		if (!count) {
+-			panel->link->sink_count = 0;
+-			return -ENOTCONN;
+-		}
++		struct drm_dp_desc desc;
++
++		rc = drm_dp_read_desc(panel->aux, &desc, true);
++		if (rc)
++			return rc;
++		panel->link->has_sink_count =
++			drm_dp_read_sink_count_cap(connector, msm_dp_panel->dpcd, &desc);
+ 	}
+ 
++	count = panel->link->has_sink_count ? drm_dp_read_sink_count(panel->aux) : 1;
++	if (count < 0)
++		return count;
++
++	panel->link->sink_count = count;
++	if (!count)
++		return -ENOTCONN;
++
+ 	rc = drm_dp_read_downstream_info(panel->aux, msm_dp_panel->dpcd,
+ 					 msm_dp_panel->downstream_ports);
+ 	return rc;
+diff --git a/drivers/gpu/drm/msm/msm_drv.c b/drivers/gpu/drm/msm/msm_drv.c
+index a640289f8ccfae197ad163546405369ee5f7404e..6874ddceb4eadb54ada8172670809019fee21bb8 100644
+--- a/drivers/gpu/drm/msm/msm_drv.c
++++ b/drivers/gpu/drm/msm/msm_drv.c
+@@ -9,6 +9,8 @@
+ #include <linux/fault-inject.h>
+ #include <linux/debugfs.h>
+ #include <linux/of_address.h>
++#include <linux/of_platform.h>
++#include <linux/ylp-dp.h>
+ #include <linux/uaccess.h>
+ 
+ #include <drm/drm_drv.h>
+@@ -985,6 +987,41 @@ static const struct drm_driver msm_gpu_driver = {
+  * Componentized driver support:
+  */
+ 
++/*
++ * The component master will wait forever once a missing endpoint has
++ * entered the match list. On YLP, DPTX0 is a sibling platform device
++ * whose successful probe ends with component_add(). Check it before
++ * registering the master, without holding the component mutex.
++ */
++static int ylp_dp_match(struct device *master, struct device_node *np)
++{
++	struct platform_device *pdev;
++	bool ready = false;
++
++	/*
++	 * mdss_probe() creates the DPU before DPTX0. Even on a late MDSS
++	 * probe, defer until its child walk is complete. The parent bind
++	 * retriggers us without taking the parent's lock here.
++	 */
++	if (!of_node_check_flag(master->parent->of_node, OF_POPULATED_BUS))
++		return -EPROBE_DEFER;
++
++	pdev = of_find_device_by_node(np);
++	if (pdev) {
++		device_lock(&pdev->dev);
++		ready = device_is_bound(&pdev->dev);
++		device_unlock(&pdev->dev);
++		put_device(&pdev->dev);
++	}
++
++	if (ylp_dp_wait_for_output(master, false, ready))
++		return -EPROBE_DEFER;
++	if (!ready)
++		dev_warn(master, "DPTX0 unavailable, keeping the internal panel only\n");
++
++	return ready;
++}
++
+ /*
+  * Identify what components need to be added by parsing what remote-endpoints
+  * our MDP output ports are connected to. In the case of LVDS on MDP4, there
+@@ -1026,6 +1063,18 @@ static int add_mdp_components(struct device *master_dev,
+ 		if (!intf)
+ 			continue;
+ 
++		if (of_device_is_available(intf) && ylp_dp_output(intf)) {
++			ret = ylp_dp_match(master_dev, intf);
++			if (ret <= 0) {
++				of_node_put(intf);
++				if (ret < 0) {
++					of_node_put(ep_node);
++					return ret;
++				}
++				continue;
++			}
++		}
++
+ 		if (of_device_is_available(intf))
+ 			drm_of_component_match_add(master_dev, matchptr,
+ 						   component_compare_of, intf);
+@@ -1113,17 +1162,38 @@ static int add_gpu_components(struct device *dev,
+ 	return 0;
+ }
+ 
++#ifdef CONFIG_DRM_MSM_YLP_DAILYUSE
++static bool ylp_dp_registered;
++
++bool ylp_dp_video_ready(void)
++{
++	return READ_ONCE(ylp_dp_registered);
++}
++EXPORT_SYMBOL_GPL(ylp_dp_video_ready);
++#endif
++
+ static int msm_drm_bind(struct device *dev)
+ {
+-	return msm_drm_init(dev,
+-			    msm_separate_gpu_kms_components() ?
+-				    &msm_kms_driver :
+-				    &msm_driver,
+-			    NULL);
++	int ret;
++
++	ret = msm_drm_init(dev, msm_separate_gpu_kms_components() ?
++			   &msm_kms_driver : &msm_driver, NULL);
++#ifdef CONFIG_DRM_MSM_YLP_DAILYUSE
++	if (!ret && of_machine_is_compatible("honor,ylp-w00")) {
++		struct msm_drm_private *priv = dev_get_drvdata(dev);
++
++		if (priv->kms && priv->kms->dp[0])
++			WRITE_ONCE(ylp_dp_registered, true);
++	}
++#endif
++	return ret;
+ }
+ 
+ static void msm_drm_unbind(struct device *dev)
+ {
++#ifdef CONFIG_DRM_MSM_YLP_DAILYUSE
++	WRITE_ONCE(ylp_dp_registered, false);
++#endif
+ 	msm_drm_uninit(dev, NULL);
+ }
+ 
+diff --git a/drivers/gpu/drm/msm/ylp_dp.c b/drivers/gpu/drm/msm/ylp_dp.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..a0c27083227e11486d020493809736f7ef8c4c12
+--- /dev/null
++++ b/drivers/gpu/drm/msm/ylp_dp.c
+@@ -0,0 +1,31 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Optional boot dependencies of the YLP display and sound card. */
++#include <linux/device.h>
++#include <linux/device/driver.h>
++#include <linux/ylp-dp.h>
++
++/*
++ * A successful bind triggers the driver's normal deferred probe pass. The
++ * core makes a further pass for optional dependencies after initcalls.
++ * Leave both the suppliers and consumers on that path.
++ *
++ * YLP has one DPU and one machine driver. Each consumer is serialized by
++ * its own device lock. Remember only the end of optional deferral, so a
++ * missing mandatory DAI does not repeat the core's timeout warning. A
++ * later probe still checks the actual component or codec first.
++ */
++bool ylp_dp_wait_for_output(struct device *consumer, bool audio, bool ready)
++{
++	static bool display_optional, audio_optional;
++	bool *optional = audio ? &audio_optional : &display_optional;
++
++	if (ready || *optional)
++		return false;
++
++	if (driver_deferred_probe_check_state(consumer) == -EPROBE_DEFER)
++		return true;
++
++	*optional = true;
++	return false;
++}
++EXPORT_SYMBOL_GPL(ylp_dp_wait_for_output);
+diff --git a/drivers/gpu/drm/msm/ylp_first.c b/drivers/gpu/drm/msm/ylp_first.c
+index eedec8da8edc91fffb96a39e2d88df137fffea04..6b971a0a112d2db8addd7f1877151961102b2bbd 100644
+--- a/drivers/gpu/drm/msm/ylp_first.c
++++ b/drivers/gpu/drm/msm/ylp_first.c
+@@ -27,6 +27,7 @@
+ #include <dt-bindings/clock/qcom,kaanapali-gcc.h>
+ 
+ #include <drm/drm_client.h>
++#include <drm/drm_connector.h>
+ #include <drm/drm_crtc.h>
+ #include <drm/drm_device.h>
+ #include <drm/drm_sysfs.h>
+@@ -924,6 +925,20 @@ static int ylp_submit(struct drm_client_dev *client)
+ 
+ 		if (!m)
+ 			continue;
++		/*
++		 * The inherited framebuffer covers only the bonded panel.
++		 * Leave an already attached DP sink to userspace. Drop this
++		 * client's mode and connector references just as release does.
++		 */
++		if (set->num_connectors == 1 &&
++		    set->connectors[0]->connector_type == DRM_MODE_CONNECTOR_DisplayPort) {
++			drm_mode_destroy(client->dev, set->mode);
++			set->mode = NULL;
++			drm_connector_put(set->connectors[0]);
++			set->connectors[0] = NULL;
++			set->num_connectors = 0;
++			continue;
++		}
+ 		if (selected || set->num_connectors != 1 ||
+ 		    set->connectors[0]->connector_type != DRM_MODE_CONNECTOR_DSI ||
+ 		    m->hdisplay != 3200 || m->vdisplay != 2136 || m->clock != 998524 ||
+diff --git a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c b/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
+index 15cdb1bf9b6e3c7060472b7ee66f5f039edad1b4..01192e8ec630a091bec3f102fc9127439227a0d0 100644
+--- a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
++++ b/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
+@@ -15,6 +15,7 @@
+ #include <linux/of_address.h>
+ #include <linux/of_graph.h>
+ #include <linux/phy/phy.h>
++#include <linux/phy/phy-qcom-qmp-combo.h>
+ #include <linux/platform_device.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/reset.h>
+@@ -2628,6 +2629,7 @@ struct qmp_combo {
+ 	int init_count;
+ 	bool com_initialized;
+ 	enum qmpphy_mode qmpphy_mode;
++	bool keep_usb3dp;
+ 
+ 	struct phy *usb_phy;
+ 	enum phy_mode phy_mode;
+@@ -2637,7 +2639,15 @@ struct qmp_combo {
+ 	unsigned int dp_aux_cfg;
+ 	struct phy_configure_opts_dp dp_opts;
+ 	unsigned int dp_init_count;
++	bool dp_aux_only;
+ 	bool dp_powered_on;
++	bool mode_pending;
++	enum qmpphy_mode pending_mode;
++	enum typec_orientation pending_orientation;
++
++	qmp_pipe_clk_fn set_pipe_clk;
++	void *pipe_clk_data;
++	bool pipe_dp_only;
+ 
+ 	struct phy *usb4_phy;
+ 	enum tbt_phy_submode usb4_phy_submode;
+@@ -3645,6 +3655,7 @@ static int qmp_v3_configure_dp_clocks(struct qmp_combo *qmp)
+ 	u32 phy_vco_div;
+ 	unsigned long pixel_freq;
+ 	const struct qmp_phy_cfg *cfg = qmp->cfg;
++	int ret;
+ 
+ 	switch (dp_opts->link_rate) {
+ 	case 1620:
+@@ -3669,10 +3680,11 @@ static int qmp_v3_configure_dp_clocks(struct qmp_combo *qmp)
+ 	}
+ 	writel(phy_vco_div, qmp->dp_dp_phy + cfg->regs[QPHY_DP_PHY_VCO_DIV]);
+ 
+-	clk_set_rate(qmp->dp_link_hw.clk, dp_opts->link_rate * 100000);
+-	clk_set_rate(qmp->dp_pixel_hw.clk, pixel_freq);
++	ret = clk_set_rate(qmp->dp_link_hw.clk, dp_opts->link_rate * 100000);
++	if (ret)
++		return ret;
+ 
+-	return 0;
++	return clk_set_rate(qmp->dp_pixel_hw.clk, pixel_freq);
+ }
+ 
+ static int qmp_v3_configure_dp_phy(struct qmp_combo *qmp)
+@@ -4057,7 +4069,16 @@ static int qmp_combo_dp_configure(struct phy *phy, union phy_configure_opts *opt
+ 	struct qmp_combo *qmp = phy_get_drvdata(phy);
+ 	const struct qmp_phy_cfg *cfg = qmp->cfg;
+ 
+-	mutex_lock(&qmp->phy_mutex);
++	guard(mutex)(&qmp->phy_mutex);
++
++	if (!qmp->com_initialized || qmp->qmpphy_mode == QMPPHY_MODE_USB3_ONLY)
++		return -ENODEV;
++	if (qmp->mode_pending || qmp->pending_orientation != TYPEC_ORIENTATION_NONE)
++		return -EBUSY;
++	if (dp_opts->lanes != 1 && dp_opts->lanes != 2 && dp_opts->lanes != 4)
++		return -EINVAL;
++	if (phy_get_bus_width(phy) && dp_opts->lanes > phy_get_bus_width(phy))
++		return -EINVAL;
+ 
+ 	memcpy(&qmp->dp_opts, dp_opts, sizeof(*dp_opts));
+ 	if (qmp->dp_opts.set_voltages) {
+@@ -4065,8 +4086,6 @@ static int qmp_combo_dp_configure(struct phy *phy, union phy_configure_opts *opt
+ 		qmp->dp_opts.set_voltages = 0;
+ 	}
+ 
+-	mutex_unlock(&qmp->phy_mutex);
+-
+ 	return 0;
+ }
+ 
+@@ -4086,6 +4105,19 @@ static int qmp_combo_dp_calibrate(struct phy *phy)
+ 	return ret;
+ }
+ 
++/*
++ * YLP-W00 already uses the combo layout for ordinary USB. Keep its USB
++ * PCS live when a dock adds or drops two DP lanes on the other pair.
++ * The logical mode still gates DP access and the advertised bus width.
++ */
++static enum qmpphy_mode qmp_combo_hw_mode(const struct qmp_combo *qmp, enum qmpphy_mode mode)
++{
++	if (qmp->keep_usb3dp && mode == QMPPHY_MODE_USB3_ONLY)
++		return QMPPHY_MODE_USB3DP;
++
++	return mode;
++}
++
+ static int qmp_combo_com_init(struct qmp_combo *qmp, bool force)
+ {
+ 	const struct qmp_phy_cfg *cfg = qmp->cfg;
+@@ -4176,7 +4208,7 @@ static int qmp_combo_com_init(struct qmp_combo *qmp, bool force)
+ 	 */
+ 	writel(val, com + QPHY_V3_DP_COM_TYPEC_CTRL);
+ 
+-	switch (qmp->qmpphy_mode) {
++	switch (qmp_combo_hw_mode(qmp, qmp->qmpphy_mode)) {
+ 	case QMPPHY_MODE_USB3DP:
+ 		writel(USB3_MODE | DP_MODE, com + QPHY_V3_DP_COM_PHY_MODE_CTRL);
+ 
+@@ -4218,8 +4250,8 @@ static int qmp_combo_com_init(struct qmp_combo *qmp, bool force)
+ 	qphy_clrbits(com, QPHY_V3_DP_COM_SWI_CTRL, 0x03);
+ 	qphy_clrbits(com, QPHY_V3_DP_COM_SW_RESET, SW_RESET);
+ 
+-	qphy_setbits(pcs, cfg->regs[QPHY_PCS_POWER_DOWN_CONTROL],
+-			SW_PWRDN);
++	if (qmp->qmpphy_mode != QMPPHY_MODE_DP_ONLY)
++		qphy_setbits(pcs, cfg->regs[QPHY_PCS_POWER_DOWN_CONTROL], SW_PWRDN);
+ 
+ 	qmp->com_initialized = true;
+ 	if (!force)
+@@ -4259,25 +4291,30 @@ static int qmp_combo_com_exit(struct qmp_combo *qmp, bool force)
+ 	return 0;
+ }
+ 
++static void qmp_combo_start_aux(struct qmp_combo *qmp)
++{
++	qmp->cfg->dp_aux_init(qmp);
++	qmp->dp_aux_only = true;
++}
++
+ static int qmp_combo_dp_init(struct phy *phy)
+ {
+ 	struct qmp_combo *qmp = phy_get_drvdata(phy);
+-	const struct qmp_phy_cfg *cfg = qmp->cfg;
+ 	int ret;
+ 
+-	mutex_lock(&qmp->phy_mutex);
++	guard(mutex)(&qmp->phy_mutex);
++
++	if (qmp->qmpphy_mode == QMPPHY_MODE_USB3_ONLY)
++		return -ENODEV;
+ 
+ 	ret = qmp_combo_com_init(qmp, false);
+ 	if (ret)
+-		goto out_unlock;
+-
+-	cfg->dp_aux_init(qmp);
++		return ret;
+ 
++	qmp_combo_start_aux(qmp);
+ 	qmp->dp_init_count++;
+ 
+-out_unlock:
+-	mutex_unlock(&qmp->phy_mutex);
+-	return ret;
++	return 0;
+ }
+ 
+ static int qmp_combo_dp_exit(struct phy *phy)
+@@ -4286,6 +4323,12 @@ static int qmp_combo_dp_exit(struct phy *phy)
+ 
+ 	mutex_lock(&qmp->phy_mutex);
+ 
++	/* AUX-only probes have no power_off(), and USB can keep COM up. */
++	if (qmp->keep_usb3dp && qmp->com_initialized && qmp->usb_init_count &&
++	    qmp->dp_init_count == 1 && qmp->dp_aux_only)
++		writel(DP_PHY_PD_CTL_PSR_PWRDN, qmp->dp_dp_phy + QSERDES_DP_PHY_PD_CTL);
++	qmp->dp_aux_only = false;
++
+ 	qmp_combo_com_exit(qmp, false);
+ 
+ 	qmp->dp_init_count--;
+@@ -4301,10 +4344,20 @@ static int qmp_combo_dp_power_on(struct phy *phy)
+ 	const struct qmp_phy_cfg *cfg = qmp->cfg;
+ 	void __iomem *tx = qmp->dp_tx;
+ 	void __iomem *tx2 = qmp->dp_tx2;
++	int ret;
+ 
+-	mutex_lock(&qmp->phy_mutex);
++	guard(mutex)(&qmp->phy_mutex);
++
++	if (!qmp->com_initialized || qmp->qmpphy_mode == QMPPHY_MODE_USB3_ONLY)
++		return -ENODEV;
++	if (qmp->mode_pending || qmp->pending_orientation != TYPEC_ORIENTATION_NONE)
++		return -EBUSY;
++	if (phy_get_bus_width(phy) && qmp->dp_opts.lanes > phy_get_bus_width(phy))
++		return -EINVAL;
+ 
+-	qmp_combo_dp_serdes_init(qmp);
++	ret = qmp_combo_dp_serdes_init(qmp);
++	if (ret)
++		return ret;
+ 
+ 	qmp_configure_lane(qmp->dev, tx, cfg->dp_tx_tbl, cfg->dp_tx_tbl_num, 1);
+ 	qmp_configure_lane(qmp->dev, tx2, cfg->dp_tx_tbl, cfg->dp_tx_tbl_num, 2);
+@@ -4313,29 +4366,27 @@ static int qmp_combo_dp_power_on(struct phy *phy)
+ 	cfg->configure_dp_tx(qmp);
+ 
+ 	/* Configure link rate, swing, etc. */
+-	cfg->configure_dp_phy(qmp);
++	qmp->dp_aux_only = false;
++	ret = cfg->configure_dp_phy(qmp);
++	if (ret) {
++		/* phy_power_off() will not be called for a failed power-on. */
++		writel(DP_PHY_PD_CTL_PSR_PWRDN, qmp->dp_dp_phy + QSERDES_DP_PHY_PD_CTL);
++		return ret;
++	}
+ 
+ 	qmp->dp_powered_on = true;
+-
+-	mutex_unlock(&qmp->phy_mutex);
+-
+ 	return 0;
+ }
+ 
+-static int qmp_combo_dp_power_off(struct phy *phy)
++/* Keep USB2 running from UTMI for the entire interval without a USB PCS. */
++static void qmp_combo_set_pipe_clk(struct qmp_combo *qmp, bool dp_only)
+ {
+-	struct qmp_combo *qmp = phy_get_drvdata(phy);
+-
+-	mutex_lock(&qmp->phy_mutex);
+-
+-	/* Assert DP PHY power down */
+-	writel(DP_PHY_PD_CTL_PSR_PWRDN, qmp->dp_dp_phy + QSERDES_DP_PHY_PD_CTL);
+-
+-	qmp->dp_powered_on = false;
+-
+-	mutex_unlock(&qmp->phy_mutex);
++	if (qmp->pipe_dp_only == dp_only)
++		return;
+ 
+-	return 0;
++	qmp->pipe_dp_only = dp_only;
++	if (qmp->set_pipe_clk)
++		qmp->set_pipe_clk(qmp->pipe_clk_data, dp_only);
+ }
+ 
+ static int qmp_combo_usb_power_on(struct phy *phy)
+@@ -4358,6 +4409,10 @@ static int qmp_combo_usb_power_on(struct phy *phy)
+ 	unsigned int val;
+ 	int ret;
+ 
++	/* DWC3 can re-init its PHY with all four lanes still assigned to DP. */
++	if (qmp->qmpphy_mode == QMPPHY_MODE_DP_ONLY)
++		return 0;
++
+ 	if (qmp->qmpphy_mode == QMPPHY_MODE_USB4) {
+ 		pcs = qmp->usb4_pcs;
+ 		serdes = qmp->usb4_serdes;
+@@ -4419,6 +4474,8 @@ static int qmp_combo_usb_power_on(struct phy *phy)
+ 			PHY_INIT_COMPLETE_TIMEOUT);
+ 	if (ret)
+ 		dev_err(qmp->dev, "phy initialization timed-out\n");
++	else
++		qmp_combo_set_pipe_clk(qmp, false);
+ 
+ 	/* The common block owns PIPE, including on a failed USB start. */
+ 	return ret;
+@@ -4430,7 +4487,7 @@ static int qmp_combo_usb_power_off(struct phy *phy)
+ 	const struct qmp_phy_cfg *cfg = qmp->cfg;
+ 	void __iomem *pcs = qmp->pcs;
+ 
+-	if (!qmp->com_initialized)
++	if (!qmp->com_initialized || qmp->qmpphy_mode == QMPPHY_MODE_DP_ONLY)
+ 		return 0;
+ 
+ 	if (qmp->usb4_init_count)
+@@ -4453,6 +4510,7 @@ static int qmp_combo_usb_power_off(struct phy *phy)
+ static int qmp_combo_usb_init(struct phy *phy)
+ {
+ 	struct qmp_combo *qmp = phy_get_drvdata(phy);
++	bool shared_com;
+ 	int ret;
+ 
+ 	guard(mutex)(&qmp->phy_mutex);
+@@ -4468,8 +4526,20 @@ static int qmp_combo_usb_init(struct phy *phy)
+ 	if (ret)
+ 		return ret;
+ 
++	/*
++	 * DP can keep COM running across a DWC3 suspend. In that case
++	 * com_init() only took a reference, while usb_exit() powered down
++	 * the USB PCS. Restore just that block and leave the DP lanes live.
++	 */
++	shared_com = qmp->keep_usb3dp && qmp->dp_init_count &&
++		     qmp->qmpphy_mode != QMPPHY_MODE_DP_ONLY;
++	if (shared_com)
++		qphy_setbits(qmp->pcs, qmp->cfg->regs[QPHY_PCS_POWER_DOWN_CONTROL], SW_PWRDN);
++
+ 	ret = qmp_combo_usb_power_on(phy);
+ 	if (ret) {
++		if (shared_com)
++			qmp_combo_usb_power_off(phy);
+ 		qmp_combo_com_exit(qmp, false);
+ 		return ret;
+ 	}
+@@ -4540,11 +4610,22 @@ static int qmp_combo_reconfigure_phy(struct qmp_combo *qmp, enum qmpphy_mode new
+ 	dev_dbg(qmp->dev, "qmp_combo_reconfigure_phy: switching from qmpphy mode %d to %d\n",
+ 		qmp->qmpphy_mode, new_mode);
+ 
++	if (new_mode == QMPPHY_MODE_DP_ONLY)
++		qmp_combo_set_pipe_clk(qmp, true);
++
++	/* The port can negotiate a mode before either client has probed. */
++	if (!qmp->init_count) {
++		qmp->qmpphy_mode = new_mode;
++		return 0;
++	}
++
+ 	if (qmp->usb_init_count || qmp->usb4_init_count)
+ 		qmp_combo_usb_power_off(qmp->usb_phy);
+ 
+-	if (qmp->dp_init_count && qmp->com_initialized)
++	if (qmp->dp_init_count && qmp->com_initialized &&
++	    (!qmp->keep_usb3dp || qmp->dp_aux_only))
+ 		writel(DP_PHY_PD_CTL_PSR_PWRDN, qmp->dp_dp_phy + QSERDES_DP_PHY_PD_CTL);
++	qmp->dp_aux_only = false;
+ 
+ 	qmp_combo_com_exit(qmp, true);
+ 
+@@ -4557,7 +4638,80 @@ static int qmp_combo_reconfigure_phy(struct qmp_combo *qmp, enum qmpphy_mode new
+ 
+ 	if ((new_mode == QMPPHY_MODE_USB3DP || new_mode == QMPPHY_MODE_DP_ONLY) &&
+ 	    qmp->dp_init_count)
+-		qmp->cfg->dp_aux_init(qmp);
++		qmp_combo_start_aux(qmp);
++
++	return 0;
++}
++
++static int qmp_combo_apply_mux(struct qmp_combo *qmp, enum qmpphy_mode mode)
++{
++	int ret;
++
++	/*
++	 * HPD may go high for a new assignment before post-disable of the
++	 * old stream. Publish the new limit for DPCD probing immediately,
++	 * but don't allow training until power-off has switched the lanes.
++	 */
++	if (qmp->dp_powered_on) {
++		qmp->mode_pending = mode != qmp->qmpphy_mode;
++		qmp->pending_mode = mode;
++		goto publish;
++	}
++
++	if (qmp->pending_orientation != TYPEC_ORIENTATION_NONE) {
++		qmp->orientation = qmp->pending_orientation;
++		qmp->pending_orientation = TYPEC_ORIENTATION_NONE;
++	} else if (qmp->com_initialized &&
++		   qmp_combo_hw_mode(qmp, qmp->qmpphy_mode) == qmp_combo_hw_mode(qmp, mode)) {
++		if (qmp->qmpphy_mode == mode)
++			goto publish;
++
++		/* Only the logical USB3_ONLY <-> USB3DP transition gets here. */
++		qmp->qmpphy_mode = mode;
++		if (qmp->dp_init_count) {
++			if (mode == QMPPHY_MODE_USB3DP) {
++				qmp_combo_start_aux(qmp);
++			} else if (qmp->dp_aux_only) {
++				writel(DP_PHY_PD_CTL_PSR_PWRDN,
++				       qmp->dp_dp_phy + QSERDES_DP_PHY_PD_CTL);
++				qmp->dp_aux_only = false;
++			}
++		}
++		goto publish;
++	}
++
++	ret = qmp_combo_reconfigure_phy(qmp, mode);
++	if (ret)
++		return ret;
++
++publish:
++	/* A sink may advertise four lanes even on a two-lane USB-C dock. */
++	phy_set_bus_width(qmp->dp_phy, mode == QMPPHY_MODE_DP_ONLY ? 4 :
++			  mode == QMPPHY_MODE_USB3DP ? 2 : 0);
++	return 0;
++}
++
++static int qmp_combo_dp_power_off(struct phy *phy)
++{
++	struct qmp_combo *qmp = phy_get_drvdata(phy);
++	int ret;
++
++	guard(mutex)(&qmp->phy_mutex);
++
++	if (qmp->com_initialized)
++		writel(DP_PHY_PD_CTL_PSR_PWRDN, qmp->dp_dp_phy + QSERDES_DP_PHY_PD_CTL);
++
++	qmp->dp_powered_on = false;
++
++	/* The mux detach can arrive before DRM's atomic post-disable. */
++	if (qmp->mode_pending || qmp->pending_orientation != TYPEC_ORIENTATION_NONE) {
++		ret = qmp_combo_apply_mux(qmp, qmp->mode_pending ?
++					  qmp->pending_mode : qmp->qmpphy_mode);
++		qmp->mode_pending = false;
++		/* The DP user is off, even if restarting the USB client failed. */
++		if (ret)
++			dev_err(qmp->dev, "deferred mux change failed: %d\n", ret);
++	}
+ 
+ 	return 0;
+ }
+@@ -4659,6 +4813,37 @@ static const struct phy_ops qmp_combo_usb_phy_ops = {
+ 	.owner		= THIS_MODULE,
+ };
+ 
++static void qmp_combo_unregister_pipe_clk(void *data)
++{
++	struct qmp_combo *qmp = data;
++
++	guard(mutex)(&qmp->phy_mutex);
++	qmp->set_pipe_clk = NULL;
++	qmp->pipe_clk_data = NULL;
++}
++
++/* Register the one controller attached to this PHY, including pre-boot DP. */
++int devm_qmp_combo_register_pipe_clk(struct device *dev, struct phy *phy,
++				    qmp_pipe_clk_fn set, void *data)
++{
++	struct qmp_combo *qmp;
++
++	if (phy->ops != &qmp_combo_usb_phy_ops)
++		return -EINVAL;
++	qmp = phy_get_drvdata(phy);
++
++	scoped_guard(mutex, &qmp->phy_mutex) {
++		if (qmp->set_pipe_clk)
++			return -EBUSY;
++		qmp->set_pipe_clk = set;
++		qmp->pipe_clk_data = data;
++		set(data, qmp->pipe_dp_only);
++	}
++
++	return devm_add_action_or_reset(dev, qmp_combo_unregister_pipe_clk, qmp);
++}
++EXPORT_SYMBOL_GPL(devm_qmp_combo_register_pipe_clk);
++
+ static const struct phy_ops qmp_combo_usb4_phy_ops = {
+ 	.init		= qmp_combo_usb4_init,
+ 	.exit		= qmp_combo_usb4_exit,
+@@ -4749,7 +4934,8 @@ static int __maybe_unused qmp_combo_runtime_suspend(struct device *dev)
+ 		return 0;
+ 	}
+ 
+-	qmp_combo_enable_autonomous_mode(qmp);
++	if (qmp->qmpphy_mode != QMPPHY_MODE_DP_ONLY)
++		qmp_combo_enable_autonomous_mode(qmp);
+ 
+ 	clk_disable_unprepare(qmp->pipe_clk);
+ 	clk_bulk_disable_unprepare(qmp->num_clks, qmp->clks);
+@@ -4780,7 +4966,8 @@ static int __maybe_unused qmp_combo_runtime_resume(struct device *dev)
+ 		return ret;
+ 	}
+ 
+-	qmp_combo_disable_autonomous_mode(qmp);
++	if (qmp->qmpphy_mode != QMPPHY_MODE_DP_ONLY)
++		qmp_combo_disable_autonomous_mode(qmp);
+ 
+ 	return 0;
+ }
+@@ -5098,7 +5285,6 @@ static int qmp_combo_typec_switch_set(struct typec_switch_dev *sw,
+ 				      enum typec_orientation orientation)
+ {
+ 	struct qmp_combo *qmp = typec_switch_get_drvdata(sw);
+-	const struct qmp_phy_cfg *cfg = qmp->cfg;
+ 	int ret;
+ 
+ 	guard(mutex)(&qmp->phy_mutex);
+@@ -5109,7 +5295,14 @@ static int qmp_combo_typec_switch_set(struct typec_switch_dev *sw,
+ 		return 0;
+ 	}
+ 
+-	if (orientation == qmp->orientation || orientation == TYPEC_ORIENTATION_NONE)
++	if (orientation == TYPEC_ORIENTATION_NONE)
++		return 0;
++	if (qmp->dp_powered_on) {
++		qmp->pending_orientation = orientation == qmp->orientation ?
++					   TYPEC_ORIENTATION_NONE : orientation;
++		return 0;
++	}
++	if (orientation == qmp->orientation)
+ 		return 0;
+ 
+ 	qmp->orientation = orientation;
+@@ -5125,8 +5318,8 @@ static int qmp_combo_typec_switch_set(struct typec_switch_dev *sw,
+ 			qmp->orientation = TYPEC_ORIENTATION_NONE;
+ 			return ret;
+ 		}
+-		if (qmp->dp_init_count)
+-			cfg->dp_aux_init(qmp);
++		if (qmp->dp_init_count && qmp->qmpphy_mode != QMPPHY_MODE_USB3_ONLY)
++			qmp_combo_start_aux(qmp);
+ 	}
+ 
+ 	return 0;
+@@ -5168,7 +5361,7 @@ static int qmp_combo_typec_mux_set(struct typec_mux_dev *mux, struct typec_mux_s
+ 	if (svid == USB_TYPEC_TBT_SID || (!state->alt && state->mode == TYPEC_MODE_USB4))
+ 		return 0;
+ 
+-	if (svid == USB_TYPEC_DP_SID) {
++	if (svid == USB_TYPEC_DP_SID && state->mode >= TYPEC_STATE_MODAL) {
+ 		switch (state->mode) {
+ 		/* DP Only */
+ 		case TYPEC_DP_STATE_C:
+@@ -5190,21 +5383,7 @@ static int qmp_combo_typec_mux_set(struct typec_mux_dev *mux, struct typec_mux_s
+ 		new_mode = QMPPHY_MODE_USB3_ONLY;
+ 	}
+ 
+-	if (new_mode == qmp->qmpphy_mode && qmp->com_initialized) {
+-		dev_dbg(qmp->dev, "typec_mux_set: same qmpphy mode, bail out\n");
+-		return 0;
+-	}
+-
+-	if (qmp->qmpphy_mode != QMPPHY_MODE_USB3_ONLY && qmp->dp_powered_on) {
+-		dev_dbg(qmp->dev, "typec_mux_set: DP PHY is still in use, delaying switch\n");
+-		return 0;
+-	}
+-
+-	/* The mux still receives Type-C events, even if all PHYs are uninitialized */
+-	if (!qmp->init_count)
+-		return 0;
+-
+-	return qmp_combo_reconfigure_phy(qmp, new_mode);
++	return qmp_combo_apply_mux(qmp, new_mode);
+ }
+ 
+ static void qmp_combo_typec_switch_unregister(void *data)
+@@ -5581,14 +5760,14 @@ static int qmp_combo_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		goto err_node_put;
+ 
+-	qmp->qmpphy_mode = QMPPHY_MODE_USB3DP;
++	qmp->keep_usb3dp =
++		of_machine_is_compatible("honor,ylp-w00") &&
++		of_device_is_compatible(dev->of_node, "qcom,kaanapali-qmp-usb3-dp-phy") &&
++		of_property_present(dev->of_node, "mode-switch");
++	qmp->qmpphy_mode = qmp->keep_usb3dp ? QMPPHY_MODE_USB3_ONLY : QMPPHY_MODE_USB3DP;
+ 
+-	if (of_property_present(dev->of_node, "mode-switch") ||
+-	    of_property_present(dev->of_node, "orientation-switch")) {
+-		ret = qmp_combo_typec_register(qmp);
+-		if (ret)
+-			goto err_node_put;
+-	} else {
++	if (!of_property_present(dev->of_node, "mode-switch") &&
++	    !of_property_present(dev->of_node, "orientation-switch")) {
+ 		enum typec_orientation dp_orientation = TYPEC_ORIENTATION_NONE;
+ 		enum typec_orientation usb3_orientation = TYPEC_ORIENTATION_NONE;
+ 
+@@ -5618,8 +5797,12 @@ static int qmp_combo_probe(struct platform_device *pdev)
+ 	}
+ 
+ 	ret = drm_aux_bridge_register(dev);
+-	if (ret)
+-		goto err_node_put;
++	if (ret) {
++		if (!qmp->keep_usb3dp)
++			goto err_node_put;
++		/* YLP keeps PAN off until the KMS output is registered. */
++		dev_warn(dev, "DP bridge unavailable, retaining USB: %d\n", ret);
++	}
+ 
+ 	/*
+ 	 * Enable runtime PM before creating the PHYs, phy_create() only enables
+@@ -5670,6 +5853,14 @@ static int qmp_combo_probe(struct platform_device *pdev)
+ 		phy_set_drvdata(qmp->usb4_phy, qmp);
+ 	}
+ 
++	/* The first mux callback can publish the DP bus width immediately. */
++	if (of_property_present(dev->of_node, "mode-switch") ||
++	    of_property_present(dev->of_node, "orientation-switch")) {
++		ret = qmp_combo_typec_register(qmp);
++		if (ret)
++			goto err_pm_put;
++	}
++
+ 	if (usb_np == dev->of_node)
+ 		phy_provider = devm_of_phy_provider_register(dev, qmp_combo_phy_xlate);
+ 	else
+diff --git a/drivers/soc/qcom/pmic_glink.c b/drivers/soc/qcom/pmic_glink.c
+index 3892ea5bc9ff7287b474945f006f94327b598b57..9740391d9a594cc28fa67f8ba761431995b8ea66 100644
+--- a/drivers/soc/qcom/pmic_glink.c
++++ b/drivers/soc/qcom/pmic_glink.c
+@@ -6,8 +6,10 @@
+ #include <linux/auxiliary_bus.h>
+ #include <linux/cleanup.h>
+ #include <linux/delay.h>
++#include <linux/gpio/consumer.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
++#include <linux/of_graph.h>
+ #include <linux/platform_device.h>
+ #include <linux/property.h>
+ #include <linux/rpmsg.h>
+@@ -17,6 +19,8 @@
+ #include <linux/soc/qcom/pmic_glink.h>
+ #include <linux/spinlock.h>
+ 
++#include <drm/bridge/aux-bridge.h>
++
+ #define PMIC_GLINK_SEND_TIMEOUT (5 * HZ)
+ 
+ enum {
+@@ -42,6 +46,7 @@ struct pmic_glink {
+ 	struct auxiliary_device altmode_aux;
+ 	struct auxiliary_device ps_aux;
+ 	struct auxiliary_device ucsi_aux;
++	struct pmic_glink_usb_port usb_port;
+ 
+ 	/* serializing client_state and pdr_state updates */
+ 	struct mutex state_lock;
+@@ -367,21 +372,76 @@ static const struct pmic_glink_data ylp_ucsi_data = {
+ 		       BIT(PMIC_GLINK_CLIENT_UCSI),
+ };
+ 
+-static bool pmic_glink_ylp_has_ucsi(struct device *dev)
++struct pmic_glink_usb_port *pmic_glink_get_usb_port(struct device *dev, unsigned int port)
+ {
+-	u32 port;
++	struct pmic_glink *pg = dev_get_drvdata(dev->parent);
+ 
+-	if (!IS_ENABLED(CONFIG_UCSI_PMIC_GLINK))
+-		return false;
++	if (port || !pg->usb_port.orientation)
++		return NULL;
++
++	return &pg->usb_port;
++}
++EXPORT_SYMBOL_GPL(pmic_glink_get_usb_port);
++
++static int pmic_glink_ylp_init(struct pmic_glink *pg)
++{
++	struct device *dev = pg->dev;
++	u32 port;
+ 
+ 	device_for_each_child_node_scoped(dev, child) {
+-		if (fwnode_device_is_available(child) &&
+-		    fwnode_device_is_compatible(child, "usb-c-connector") &&
+-		    !fwnode_property_read_u32(child, "reg", &port) && !port)
+-			return true;
++		struct device_node *ss __free(device_node) = NULL;
++		struct device_node *sbu __free(device_node) = NULL;
++		struct auxiliary_device *bridge;
++		int ret;
++
++		if (!IS_ENABLED(CONFIG_UCSI_PMIC_GLINK) ||
++		    !fwnode_device_is_available(child) ||
++		    !fwnode_device_is_compatible(child, "usb-c-connector") ||
++		    fwnode_property_read_u32(child, "reg", &port) || port)
++			continue;
++
++		/* Only the DP graph adds a mode switch to the existing SS PHY. */
++		ss = of_graph_get_remote_node(to_of_node(child), 1, 0);
++		if (!ss || !of_device_is_compatible(ss, "qcom,kaanapali-qmp-usb3-dp-phy") ||
++		    !of_property_present(ss, "mode-switch")) {
++			pg->data = &ylp_ucsi_data;
++			return 0;
++		}
++
++		/* Keep UCSI on the SS switch even if PAN cannot run. */
++		pg->usb_port.orientation = devm_gpiod_get(dev, "orientation", GPIOD_IN);
++		if (IS_ERR(pg->usb_port.orientation))
++			return dev_err_probe(dev, PTR_ERR(pg->usb_port.orientation),
++					     "failed to acquire shared orientation GPIO\n");
++		mutex_init(&pg->usb_port.lock);
++
++		/*
++		 * DRM needs the complete bridge chain to bind even the built-in
++		 * panel and register the DP audio codec. Keep the disconnected
++		 * endpoint alive while PAN defers on the SBU mux. The parent's
++		 * devres outlive the PAN child and its final HPD notification.
++		 */
++		bridge = devm_drm_dp_hpd_bridge_alloc(dev, to_of_node(child));
++		if (IS_ERR(bridge))
++			ret = PTR_ERR(bridge);
++		else
++			ret = devm_drm_dp_hpd_bridge_add(dev, bridge);
++		if (ret) {
++			dev_err(dev, "HPD bridge unavailable, disabling PAN: %d\n", ret);
++			pg->data = &ylp_ucsi_data;
++			return 0;
++		}
++		pg->usb_port.hpd_bridge = bridge;
++
++		/* A missing/disabled SBU path must never report a DP attachment. */
++		sbu = of_graph_get_remote_node(to_of_node(child), 2, 0);
++		if (!sbu || !of_property_present(sbu, "mode-switch"))
++			pg->data = &ylp_ucsi_data;
++		return 0;
+ 	}
+ 
+-	return false;
++	pg->data = &ylp_battery_data;
++	return 0;
+ }
+ 
+ static int pmic_glink_probe(struct platform_device *pdev)
+@@ -410,8 +470,9 @@ static int pmic_glink_probe(struct platform_device *pdev)
+ 		if (!of_machine_is_compatible("honor,ylp-w00") ||
+ 		    !of_device_is_compatible(pdev->dev.of_node, "qcom,kaanapali-pmic-glink"))
+ 			return -ENODEV;
+-		pg->data = pmic_glink_ylp_has_ucsi(&pdev->dev) ?
+-			   &ylp_ucsi_data : &ylp_battery_data;
++		ret = pmic_glink_ylp_init(pg);
++		if (ret)
++			return ret;
+ 	} else {
+ 		pg->pdr = pdr_handle_alloc(pmic_glink_pdr_callback, pg);
+ 		if (IS_ERR(pg->pdr))
+@@ -426,8 +487,12 @@ static int pmic_glink_probe(struct platform_device *pdev)
+ 	}
+ 	if (pg->data->client_mask & BIT(PMIC_GLINK_CLIENT_ALTMODE)) {
+ 		ret = pmic_glink_add_aux_device(pg, &pg->altmode_aux, "altmode");
+-		if (ret)
+-			goto out_release_ucsi_aux;
++		if (ret) {
++			if (!pg->usb_port.orientation)
++				goto out_release_ucsi_aux;
++			dev_err(pg->dev, "PAN registration failed, retaining UCSI: %d\n", ret);
++			pg->data = &ylp_ucsi_data;
++		}
+ 	}
+ 	if (pg->data->client_mask & BIT(PMIC_GLINK_CLIENT_BATT)) {
+ 		ret = pmic_glink_add_aux_device(pg, &pg->ps_aux, "power-supply");
+diff --git a/drivers/soc/qcom/pmic_glink_altmode.c b/drivers/soc/qcom/pmic_glink_altmode.c
+index 9fd077737e9f5ba0ef305f07aeedb19eeb8eef47..6f5cf506e9a899dd1d25429313d0bd2de4c62a0b 100644
+--- a/drivers/soc/qcom/pmic_glink_altmode.c
++++ b/drivers/soc/qcom/pmic_glink_altmode.c
+@@ -6,6 +6,7 @@
+ #include <linux/auxiliary_bus.h>
+ #include <linux/bitfield.h>
+ #include <linux/cleanup.h>
++#include <linux/gpio/consumer.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/of_device.h>
+@@ -22,6 +23,7 @@
+ #include <linux/usb/typec_tbt.h>
+ 
+ #include <linux/soc/qcom/pmic_glink.h>
++#include <linux/ylp-dp.h>
+ 
+ #define PMIC_GLINK_MAX_PORTS	3
+ 
+@@ -113,6 +115,15 @@ struct pmic_glink_altmode_port {
+ 
+ 	struct auxiliary_device *bridge;
+ 
++	/* Single GPIO-backed port shared with the SoCCP UCSI client. */
++	struct pmic_glink_usb_port *pan;
++	spinlock_t event_lock;	/* pending PAN message and GLINK session */
++	struct usbc_notify event;
++	u32 session;
++	bool reset_pending;
++	bool hpd;
++	bool cleanup_pending;	/* under pan->lock, a mux may still be in DP */
++
+ 	enum typec_orientation orientation;
+ 	u16 svid;
+ 	struct usbc_sc8280x_tbt_data tbt_data;
+@@ -141,7 +152,8 @@ struct pmic_glink_altmode {
+ 	struct pmic_glink_altmode_port ports[PMIC_GLINK_MAX_PORTS];
+ };
+ 
+-static int pmic_glink_altmode_request(struct pmic_glink_altmode *altmode, u32 cmd, u32 arg)
++static int pmic_glink_altmode_request(struct pmic_glink_altmode *altmode, u32 cmd, u32 arg,
++				      u32 session)
+ {
+ 	struct usbc_write_req req = {};
+ 	unsigned long left;
+@@ -159,7 +171,11 @@ static int pmic_glink_altmode_request(struct pmic_glink_altmode *altmode, u32 cm
+ 	req.cmd = cpu_to_le32(cmd);
+ 	req.arg = cpu_to_le32(arg);
+ 
+-	ret = pmic_glink_send(altmode->client, &req, sizeof(req));
++	reinit_completion(&altmode->pan_ack);
++	if (session)
++		ret = pmic_glink_send_session(altmode->client, session, &req, sizeof(req));
++	else
++		ret = pmic_glink_send(altmode->client, &req, sizeof(req));
+ 	if (ret) {
+ 		dev_err(altmode->dev, "failed to send altmode request: %#x (%d)\n", cmd, ret);
+ 		return ret;
+@@ -174,10 +190,10 @@ static int pmic_glink_altmode_request(struct pmic_glink_altmode *altmode, u32 cm
+ 	return 0;
+ }
+ 
+-static void pmic_glink_altmode_enable_dp(struct pmic_glink_altmode *altmode,
+-					 struct pmic_glink_altmode_port *port,
+-					 u8 mode, bool hpd_state,
+-					 bool hpd_irq)
++static int pmic_glink_altmode_enable_dp(struct pmic_glink_altmode *altmode,
++					struct pmic_glink_altmode_port *port,
++					u8 mode, bool hpd_state,
++					bool hpd_irq)
+ {
+ 	struct typec_displayport_data dp_data = {};
+ 	int ret;
+@@ -187,15 +203,19 @@ static void pmic_glink_altmode_enable_dp(struct pmic_glink_altmode *altmode,
+ 		dp_data.status |= DP_STATUS_HPD_STATE;
+ 	if (hpd_irq)
+ 		dp_data.status |= DP_STATUS_IRQ_HPD;
+-	dp_data.conf = DP_CONF_SET_PIN_ASSIGN(mode);
++	if (mode >= DP_PIN_ASSIGN_MAX)
++		return -EINVAL;
++	dp_data.conf = DP_CONF_SET_PIN_ASSIGN(BIT(mode));
+ 
+ 	port->state.alt = &port->dp_alt;
+ 	port->state.data = &dp_data;
+ 	port->state.mode = TYPEC_MODAL_STATE(mode);
+ 
+ 	ret = typec_mux_set(port->typec_mux, &port->state);
+-	if (ret)
++	if (ret) {
+ 		dev_err(altmode->dev, "failed to switch mux to DP: %d\n", ret);
++		return ret;
++	}
+ 
+ 	port->retimer_state.alt = &port->dp_alt;
+ 	port->retimer_state.data = &dp_data;
+@@ -204,6 +224,7 @@ static void pmic_glink_altmode_enable_dp(struct pmic_glink_altmode *altmode,
+ 	ret = typec_retimer_set(port->typec_retimer, &port->retimer_state);
+ 	if (ret)
+ 		dev_err(altmode->dev, "failed to setup retimer to DP: %d\n", ret);
++	return ret;
+ }
+ 
+ static void pmic_glink_altmode_enable_tbt(struct pmic_glink_altmode *altmode,
+@@ -302,8 +323,8 @@ static void pmic_glink_altmode_enable_usb4(struct pmic_glink_altmode *altmode,
+ 		dev_err(altmode->dev, "failed to setup retimer to USB: %d\n", ret);
+ }
+ 
+-static void pmic_glink_altmode_enable_usb(struct pmic_glink_altmode *altmode,
+-					  struct pmic_glink_altmode_port *port)
++static int pmic_glink_altmode_enable_usb(struct pmic_glink_altmode *altmode,
++					 struct pmic_glink_altmode_port *port)
+ {
+ 	int ret;
+ 
+@@ -312,8 +333,10 @@ static void pmic_glink_altmode_enable_usb(struct pmic_glink_altmode *altmode,
+ 	port->state.mode = TYPEC_STATE_USB;
+ 
+ 	ret = typec_mux_set(port->typec_mux, &port->state);
+-	if (ret)
++	if (ret) {
+ 		dev_err(altmode->dev, "failed to switch mux to USB: %d\n", ret);
++		return ret;
++	}
+ 
+ 	port->retimer_state.alt = NULL;
+ 	port->retimer_state.data = NULL;
+@@ -322,10 +345,11 @@ static void pmic_glink_altmode_enable_usb(struct pmic_glink_altmode *altmode,
+ 	ret = typec_retimer_set(port->typec_retimer, &port->retimer_state);
+ 	if (ret)
+ 		dev_err(altmode->dev, "failed to setup retimer to USB: %d\n", ret);
++	return ret;
+ }
+ 
+-static void pmic_glink_altmode_safe(struct pmic_glink_altmode *altmode,
+-				    struct pmic_glink_altmode_port *port)
++static int pmic_glink_altmode_safe(struct pmic_glink_altmode *altmode,
++				   struct pmic_glink_altmode_port *port)
+ {
+ 	int ret;
+ 
+@@ -334,8 +358,10 @@ static void pmic_glink_altmode_safe(struct pmic_glink_altmode *altmode,
+ 	port->state.mode = TYPEC_STATE_SAFE;
+ 
+ 	ret = typec_mux_set(port->typec_mux, &port->state);
+-	if (ret)
++	if (ret) {
+ 		dev_err(altmode->dev, "failed to switch mux to safe mode: %d\n", ret);
++		return ret;
++	}
+ 
+ 	port->retimer_state.alt = NULL;
+ 	port->retimer_state.data = NULL;
+@@ -344,6 +370,131 @@ static void pmic_glink_altmode_safe(struct pmic_glink_altmode *altmode,
+ 	ret = typec_retimer_set(port->typec_retimer, &port->retimer_state);
+ 	if (ret)
+ 		dev_err(altmode->dev, "failed to setup retimer to USB: %d\n", ret);
++	return ret;
++}
++
++static void pmic_glink_altmode_hpd(struct pmic_glink_altmode_port *port,
++				   bool high, bool irq)
++{
++	if (port->hpd == high && !(high && irq))
++		return;
++
++	port->hpd = high;
++	drm_aux_hpd_bridge_notify(&port->bridge->dev, high ? connector_status_connected :
++							 connector_status_disconnected);
++}
++
++static int pmic_glink_altmode_leave_dp(struct pmic_glink_altmode_port *port, bool usb)
++{
++	int ret;
++
++	/* Quiesce AUX before returning the lanes or changing assignment. */
++	pmic_glink_altmode_hpd(port, false, false);
++	port->pan->dp_pin = 0;
++	ret = pmic_glink_altmode_safe(port->altmode, port);
++	if (!ret && usb)
++		ret = pmic_glink_altmode_enable_usb(port->altmode, port);
++	/* UCSI can reclaim USB even if a switch failed partway through. */
++	port->cleanup_pending = !!ret;
++	return ret;
++}
++
++/*
++ * The PPM negotiates the assignment. UCSI owns ordinary USB and GPIO60
++ * supplies the orientation even if PAN arrives before connector_status.
++ */
++static int pmic_glink_altmode_apply_pan(struct pmic_glink_altmode_port *port,
++					const struct usbc_notify *event)
++{
++	const struct usbc_sc8280x_dp_data *dp = &event->extended_data.dp;
++	struct pmic_glink_usb_port *pan = port->pan;
++	u16 svid = le32_to_cpu(event->hdr.opcode) >> 16;
++	u8 pin = dp->pin_assignment;
++	int ret;
++
++	guard(mutex)(&pan->lock);
++
++	/* SP4 treats assignment OUT as exit irrespective of the mux value. */
++	if (event->mux_ctrl == MUX_CTRL_STATE_NO_CONN ||
++	    event->mux_ctrl == MUX_CTRL_STATE_USB3_ONLY ||
++	    (svid == USB_TYPEC_DP_SID && pin == DPAM_HPD_OUT)) {
++		pin = DPAM_HPD_OUT;
++	} else if (svid != USB_TYPEC_DP_SID ||
++		   !((event->mux_ctrl == MUX_CTRL_STATE_DP4LN &&
++		      (pin == DPAM_HPD_C || pin == DPAM_HPD_E)) ||
++		     (event->mux_ctrl == MUX_CTRL_STATE_USB3_DP &&
++		      (pin == DPAM_HPD_D || pin == DPAM_HPD_F)))) {
++		return -EINVAL;
++	}
++
++	/* Retry partial teardown even on another detach or the same pin. */
++	if (port->cleanup_pending || (pan->dp_pin && pan->dp_pin != pin)) {
++		bool usb = !pin && pan->usb && event->mux_ctrl != MUX_CTRL_STATE_NO_CONN;
++
++		ret = pmic_glink_altmode_leave_dp(port, usb);
++		if (ret)
++			return ret;
++	}
++	if (!pin)
++		return 0;
++
++	if (!pan->dp_pin) {
++		ret = gpiod_get_value_cansleep(pan->orientation);
++		if (ret < 0)
++			return ret;
++		ret = typec_switch_set(port->typec_switch, ret ? TYPEC_ORIENTATION_REVERSE :
++								TYPEC_ORIENTATION_NORMAL);
++		if (ret)
++			return ret;
++
++		ret = pmic_glink_altmode_enable_dp(port->altmode, port, pin - DPAM_HPD_A,
++						   dp->hpd_state, dp->hpd_irq);
++		if (ret) {
++			/* A preceding mux may already have switched. */
++			pmic_glink_altmode_leave_dp(port, pan->usb);
++			return ret;
++		}
++		pan->dp_pin = pin;
++	}
++	pmic_glink_altmode_hpd(port, dp->hpd_state, dp->hpd_irq);
++	return 0;
++}
++
++static void pmic_glink_altmode_pan_work(struct pmic_glink_altmode_port *port)
++{
++	struct pmic_glink_altmode *altmode = port->altmode;
++	struct usbc_notify event;
++	bool reset;
++	u32 session;
++	int ret = 0;
++
++	scoped_guard(spinlock_irq, &port->event_lock) {
++		event = port->event;
++		session = port->session;
++		reset = port->reset_pending;
++		port->session = 0;
++		port->reset_pending = false;
++	}
++	/* A new session may already have posted its first notification. */
++	if (reset) {
++		struct usbc_notify detached = { };
++
++		ret = pmic_glink_altmode_apply_pan(port, &detached);
++		if (ret)
++			dev_err(altmode->dev, "failed to release PAN on link loss: %d\n", ret);
++	}
++	if (!session || session != pmic_glink_session(altmode->client))
++		return;
++
++	if (!ret) {
++		ret = pmic_glink_altmode_apply_pan(port, &event);
++		if (ret)
++			dev_err(altmode->dev, "PAN mux=%u pin=%u failed: %d\n",
++				event.mux_ctrl, event.extended_data.dp.pin_assignment, ret);
++	}
++
++	/* ACK consumes the notification, including unsupported modes. */
++	pmic_glink_altmode_request(altmode, ALTMODE_PAN_ACK, port->index, session);
+ }
+ 
+ static void pmic_glink_altmode_worker(struct work_struct *work)
+@@ -352,6 +503,11 @@ static void pmic_glink_altmode_worker(struct work_struct *work)
+ 	struct pmic_glink_altmode *altmode = alt_port->altmode;
+ 	enum drm_connector_status conn_status;
+ 
++	if (alt_port->pan) {
++		pmic_glink_altmode_pan_work(alt_port);
++		return;
++	}
++
+ 	typec_switch_set(alt_port->typec_switch, alt_port->orientation);
+ 
+ 	/*
+@@ -390,7 +546,7 @@ static void pmic_glink_altmode_worker(struct work_struct *work)
+ 		pmic_glink_altmode_safe(altmode, alt_port);
+ 	}
+ 
+-	pmic_glink_altmode_request(altmode, ALTMODE_PAN_ACK, alt_port->index);
++	pmic_glink_altmode_request(altmode, ALTMODE_PAN_ACK, alt_port->index, 0);
+ }
+ 
+ static enum typec_orientation pmic_glink_altmode_orientation(unsigned int orientation)
+@@ -485,6 +641,14 @@ static void pmic_glink_altmode_sc8280xp_notify(struct pmic_glink_altmode *altmod
+ 	}
+ 
+ 	alt_port = &altmode->ports[port];
++	if (alt_port->pan) {
++		scoped_guard(spinlock, &alt_port->event_lock) {
++			alt_port->event = *notify;
++			alt_port->session = pmic_glink_session(altmode->client);
++		}
++		queue_work(system_freezable_wq, &alt_port->work);
++		return;
++	}
+ 	alt_port->orientation = pmic_glink_altmode_orientation(orientation);
+ 	alt_port->svid = svid;
+ 	alt_port->mux_ctrl = notify->mux_ctrl;
+@@ -523,7 +687,8 @@ static void pmic_glink_altmode_callback(const void *data, size_t len, void *priv
+ 		pmic_glink_altmode_sc8280xp_notify(altmode, svid, data, len);
+ 		break;
+ 	case USBC_SC8180X_NOTIFY_IND:
+-		pmic_glink_altmode_sc8180xp_notify(altmode, data, len);
++		if (!altmode->ports[0].pan)
++			pmic_glink_altmode_sc8180xp_notify(altmode, data, len);
+ 		break;
+ 	}
+ }
+@@ -546,9 +711,10 @@ static void pmic_glink_altmode_put_switch(void *data)
+ static void pmic_glink_altmode_enable_worker(struct work_struct *work)
+ {
+ 	struct pmic_glink_altmode *altmode = work_to_altmode(work);
++	u32 session = altmode->ports[0].pan ? pmic_glink_session(altmode->client) : 0;
+ 	int ret;
+ 
+-	ret = pmic_glink_altmode_request(altmode, ALTMODE_PAN_EN, 0);
++	ret = pmic_glink_altmode_request(altmode, ALTMODE_PAN_EN, 0, session);
+ 	if (ret)
+ 		dev_err(altmode->dev, "failed to request altmode notifications: %d\n", ret);
+ }
+@@ -556,9 +722,35 @@ static void pmic_glink_altmode_enable_worker(struct work_struct *work)
+ static void pmic_glink_altmode_pdr_notify(void *priv, int state)
+ {
+ 	struct pmic_glink_altmode *altmode = priv;
++	struct pmic_glink_altmode_port *port = &altmode->ports[0];
++
++	if (state == SERVREG_SERVICE_STATE_UP) {
++		queue_work(system_freezable_wq, &altmode->enable_work);
++	} else if (port->pan) {
++		scoped_guard(spinlock, &port->event_lock) {
++			port->reset_pending = true;
++			port->session = 0;
++		}
++		queue_work(system_freezable_wq, &port->work);
++	}
++}
+ 
+-	if (state == SERVREG_SERVICE_STATE_UP)
+-		schedule_work(&altmode->enable_work);
++static void pmic_glink_altmode_stop(void *data)
++{
++	struct pmic_glink_altmode *altmode = data;
++	struct usbc_notify detached = { };
++	unsigned int i;
++
++	disable_work_sync(&altmode->enable_work);
++	for (i = 0; i < ARRAY_SIZE(altmode->ports); i++) {
++		struct pmic_glink_altmode_port *port = &altmode->ports[i];
++
++		if (!port->altmode)
++			continue;
++		disable_work_sync(&port->work);
++		if (port->pan)
++			pmic_glink_altmode_apply_pan(port, &detached);
++	}
+ }
+ 
+ static const struct of_device_id pmic_glink_altmode_of_quirks[] = {
+@@ -615,9 +807,19 @@ static int pmic_glink_altmode_probe(struct auxiliary_device *adev,
+ 		alt_port = &altmode->ports[port];
+ 		alt_port->altmode = altmode;
+ 		alt_port->index = port;
++		alt_port->pan = pmic_glink_get_usb_port(dev, port);
++		/* Do not surrender USB lanes for an output that KMS cannot use. */
++		if (alt_port->pan && !ylp_dp_video_ready()) {
++			fwnode_handle_put(fwnode);
++			return dev_err_probe(dev, -EPROBE_DEFER, "waiting for DPTX0\n");
++		}
++		spin_lock_init(&alt_port->event_lock);
+ 		INIT_WORK(&alt_port->work, pmic_glink_altmode_worker);
+ 
+-		alt_port->bridge = devm_drm_dp_hpd_bridge_alloc(dev, to_of_node(fwnode));
++		if (alt_port->pan)
++			alt_port->bridge = alt_port->pan->hpd_bridge;
++		else
++			alt_port->bridge = devm_drm_dp_hpd_bridge_alloc(dev, to_of_node(fwnode));
+ 		if (IS_ERR(alt_port->bridge)) {
+ 			fwnode_handle_put(fwnode);
+ 			return PTR_ERR(alt_port->bridge);
+@@ -679,7 +881,7 @@ static int pmic_glink_altmode_probe(struct auxiliary_device *adev,
+ 
+ 	for (port = 0; port < ARRAY_SIZE(altmode->ports); port++) {
+ 		alt_port = &altmode->ports[port];
+-		if (!alt_port->bridge)
++		if (!alt_port->bridge || alt_port->pan)
+ 			continue;
+ 
+ 		ret = devm_drm_dp_hpd_bridge_add(dev, alt_port->bridge);
+@@ -695,6 +897,10 @@ static int pmic_glink_altmode_probe(struct auxiliary_device *adev,
+ 	if (IS_ERR(altmode->client))
+ 		return PTR_ERR(altmode->client);
+ 
++	/* Drain workers before devres unregisters the GLINK client and bridge. */
++	ret = devm_add_action_or_reset(dev, pmic_glink_altmode_stop, altmode);
++	if (ret)
++		return ret;
+ 	pmic_glink_client_register(altmode->client);
+ 
+ 	return 0;
+diff --git a/drivers/usb/dwc3/core.c b/drivers/usb/dwc3/core.c
+index 7b18a8e8b1e54de68242fda6b0cfa8ce876920f0..e82e62ab15cf49e96e3dccd1c050f7fd4f4a339e 100644
+--- a/drivers/usb/dwc3/core.c
++++ b/drivers/usb/dwc3/core.c
+@@ -1784,6 +1784,9 @@ static int dwc3_core_get_phy(struct dwc3 *dwc)
+ 		}
+ 	}
+ 
++	if (dwc->glue_ops && dwc->glue_ops->phys_ready)
++		return dwc->glue_ops->phys_ready(dwc);
++
+ 	return 0;
+ }
+ 
+diff --git a/drivers/usb/dwc3/core.h b/drivers/usb/dwc3/core.h
+index 6d4428c195b40030bbae4f5945f0f9b3eae44638..36b0cf249d122240e15b8101a3d44520da819521 100644
+--- a/drivers/usb/dwc3/core.h
++++ b/drivers/usb/dwc3/core.h
+@@ -1003,6 +1003,7 @@ struct dwc3_scratchpad_array {
+ /**
+  * struct dwc3_glue_ops - The ops indicate the notifications that
+  *				need to be passed on to glue layer
++ * @phys_ready: Register PHY notifications once, before the first PHY init
+  * @pre_set_role: Notify glue of role switch notifications
+  * @pre_run_stop: Notify run stop enable/disable information to glue
+  * @sample_probe_reset: Sample glue registers before the device soft reset
+@@ -1010,6 +1011,7 @@ struct dwc3_scratchpad_array {
+  * @pre_gadget_phy_exit: Request link suspend after gadget IRQ drain, before PHY exit
+  */
+ struct dwc3_glue_ops {
++	int	(*phys_ready)(struct dwc3 *dwc);
+ 	void	(*pre_set_role)(struct dwc3 *dwc, enum usb_role role);
+ 	void	(*pre_run_stop)(struct dwc3 *dwc, bool is_on);
+ 	void	(*sample_probe_reset)(struct dwc3 *dwc);
+diff --git a/drivers/usb/dwc3/dwc3-qcom.c b/drivers/usb/dwc3/dwc3-qcom.c
+index fe73a0ef355604f7c23fe2124ea4a5a44bba5d89..11db44199f8e2118524c3383dd84ad198c50a04e 100644
+--- a/drivers/usb/dwc3/dwc3-qcom.c
++++ b/drivers/usb/dwc3/dwc3-qcom.c
+@@ -15,6 +15,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/pm_domain.h>
+ #include <linux/phy/phy.h>
++#include <linux/phy/phy-qcom-qmp-combo.h>
+ #include <linux/usb/of.h>
+ #include <linux/reset.h>
+ #include <linux/iopoll.h>
+@@ -91,6 +92,11 @@ struct dwc3_qcom {
+ 	bool			prepare_ref;
+ 	bool			ylp_gadget_l2;
+ 	bool			select_utmi_clk;
++	bool			pipe_switch;
++	/* Never call back into QMP or runtime PM while holding pipe_lock. */
++	struct mutex		pipe_lock;
++	bool			pipe_live;
++	bool			dp_only;
+ 	bool			has_eusb2_phy;
+ 	struct icc_path		*icc_path_ddr;
+ 	struct icc_path		*icc_path_apps;
+@@ -429,8 +435,99 @@ static int dwc3_qcom_clocks_on(struct dwc3_qcom *qcom)
+ 	return ret;
+ }
+ 
++static void dwc3_qcom_select_utmi_clk(struct dwc3_qcom *qcom)
++{
++	/* Configure dwc3 to use UTMI clock as PIPE clock not present */
++	dwc3_qcom_setbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
++			  PIPE_UTMI_CLK_DIS);
++
++	usleep_range(100, 1000);
++
++	dwc3_qcom_setbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
++			  PIPE_UTMI_CLK_SEL | PIPE3_PHYSTATUS_SW);
++
++	usleep_range(100, 1000);
++
++	dwc3_qcom_clrbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
++			  PIPE_UTMI_CLK_DIS);
++}
++
++static void dwc3_qcom_select_pipe_clk(struct dwc3_qcom *qcom)
++{
++	dwc3_qcom_setbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
++			  PIPE_UTMI_CLK_DIS);
++	usleep_range(100, 1000);
++	dwc3_qcom_clrbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
++			  PIPE_UTMI_CLK_SEL | PIPE3_PHYSTATUS_SW);
++	usleep_range(100, 1000);
++	dwc3_qcom_clrbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
++			  PIPE_UTMI_CLK_DIS);
++}
++
++static void dwc3_qcom_sync_pipe_clk(struct dwc3_qcom *qcom)
++{
++	u32 sel = PIPE_UTMI_CLK_SEL | PIPE3_PHYSTATUS_SW;
++	u32 cfg;
++
++	lockdep_assert_held(&qcom->pipe_lock);
++
++	if (!qcom->pipe_live)
++		return;
++
++	/* QSCRATCH can lose all or part of the selection across suspend. */
++	cfg = readl(qcom->qscratch_base + QSCRATCH_GENERAL_CFG);
++	if ((cfg & (sel | PIPE_UTMI_CLK_DIS)) == (qcom->dp_only ? sel : 0))
++		return;
++	if (qcom->dp_only)
++		dwc3_qcom_select_utmi_clk(qcom);
++	else
++		dwc3_qcom_select_pipe_clk(qcom);
++}
++
++/* Called by QMP before losing the USB lanes and after USB PCS is ready. */
++static void dwc3_qcom_pipe_changed(void *data, bool dp_only)
++{
++	struct dwc3_qcom *qcom = data;
++
++	guard(mutex)(&qcom->pipe_lock);
++	qcom->dp_only = dp_only;
++	dwc3_qcom_sync_pipe_clk(qcom);
++}
++
++static int dwc3_qcom_phys_ready(struct dwc3 *dwc)
++{
++	struct dwc3_qcom *qcom = to_dwc3_qcom(dwc);
++	struct phy *phy = dwc->usb3_generic_phy[0];
++	int ret;
++
++	if (!phy || qcom->select_utmi_clk ||
++	    !of_device_is_compatible(qcom->dev->of_node, "qcom,kaanapali-dwc3") ||
++	    !device_property_present(phy->dev.parent, "mode-switch"))
++		return 0;
++
++	ret = devm_mutex_init(qcom->dev, &qcom->pipe_lock);
++	if (ret)
++		return ret;
++
++	qcom->pipe_switch = true;
++	qcom->pipe_live = true;
++	return devm_qmp_combo_register_pipe_clk(qcom->dev, phy,
++					       dwc3_qcom_pipe_changed, qcom);
++}
++
++static void dwc3_qcom_pipe_access(struct dwc3_qcom *qcom, bool live)
++{
++	if (!qcom->pipe_switch)
++		return;
++
++	guard(mutex)(&qcom->pipe_lock);
++	qcom->pipe_live = live;
++	dwc3_qcom_sync_pipe_clk(qcom);
++}
++
+ static int dwc3_qcom_clocks_off(struct dwc3_qcom *qcom)
+ {
++	dwc3_qcom_pipe_access(qcom, false);
+ 	clk_bulk_disable_unprepare(qcom->num_clocks, qcom->clks);
+ 	return dwc3_qcom_master_vote(qcom, false);
+ }
+@@ -471,23 +568,6 @@ static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup)
+ 	return qcom->ylp_gadget_l2 ? (vote ?: ret) : 0;
+ }
+ 
+-static void dwc3_qcom_select_utmi_clk(struct dwc3_qcom *qcom)
+-{
+-	/* Configure dwc3 to use UTMI clock as PIPE clock not present */
+-	dwc3_qcom_setbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
+-			  PIPE_UTMI_CLK_DIS);
+-
+-	usleep_range(100, 1000);
+-
+-	dwc3_qcom_setbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
+-			  PIPE_UTMI_CLK_SEL | PIPE3_PHYSTATUS_SW);
+-
+-	usleep_range(100, 1000);
+-
+-	dwc3_qcom_clrbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
+-			  PIPE_UTMI_CLK_DIS);
+-}
+-
+ static int dwc3_qcom_restore_resources(struct dwc3_qcom *qcom)
+ {
+ 	int ret, apps, ddr;
+@@ -553,6 +633,8 @@ static int dwc3_qcom_resume(struct dwc3_qcom *qcom, bool wakeup)
+ 			dwc3_qcom_select_utmi_clk(qcom);
+ 	}
+ 
++	dwc3_qcom_pipe_access(qcom, true);
++
+ 	/* Clear existing events from PHY related to L2 in/out */
+ 	for (i = 0; i < qcom->num_ports; i++) {
+ 		if (qcom->ylp_gadget_l2) {
+@@ -902,6 +984,7 @@ static void dwc3_qcom_core_resume_failed(struct dwc3 *dwc)
+ }
+ 
+ static struct dwc3_glue_ops dwc3_qcom_glue_ops = {
++	.phys_ready	= dwc3_qcom_phys_ready,
+ 	.pre_set_role	= dwc3_qcom_set_role_notifier,
+ 	.pre_run_stop	= dwc3_qcom_run_stop_notifier,
+ 	.sample_probe_reset = dwc3_qcom_sample_probe_reset,
+diff --git a/drivers/usb/typec/class.c b/drivers/usb/typec/class.c
+index 9d9703c708209ef92994dcede01b1a7a26dc675d..58d8bfb7d65e9c1a884c48494a58666a7339fa8e 100644
+--- a/drivers/usb/typec/class.c
++++ b/drivers/usb/typec/class.c
+@@ -2650,7 +2650,7 @@ typec_port_register_altmode(struct typec_port *port,
+ 	struct typec_retimer *retimer;
+ 	int ret;
+ 
+-	mux = typec_mux_get(&port->dev);
++	mux = typec_mux_lookup(dev_fwnode(&port->dev), port->cap->ss_switches_only);
+ 	if (IS_ERR(mux))
+ 		return ERR_CAST(mux);
+ 
+@@ -2845,14 +2845,14 @@ struct typec_port *typec_register_port(struct device *parent,
+ 		return ERR_PTR(-ENOMEM);
+ 	}
+ 
+-	port->sw = typec_switch_get(&port->dev);
++	port->sw = typec_switch_lookup(dev_fwnode(&port->dev), cap->ss_switches_only);
+ 	if (IS_ERR(port->sw)) {
+ 		ret = PTR_ERR(port->sw);
+ 		put_device(&port->dev);
+ 		return ERR_PTR(ret);
+ 	}
+ 
+-	port->mux = typec_mux_get(&port->dev);
++	port->mux = typec_mux_lookup(dev_fwnode(&port->dev), cap->ss_switches_only);
+ 	if (IS_ERR(port->mux)) {
+ 		ret = PTR_ERR(port->mux);
+ 		put_device(&port->dev);
+diff --git a/drivers/usb/typec/class.h b/drivers/usb/typec/class.h
+index d3435936ee7c81db0a8cac0b67a9f0d0a1b82d5f..cf0f3394293bdb954a49dd68a847db7c8be3ad38 100644
+--- a/drivers/usb/typec/class.h
++++ b/drivers/usb/typec/class.h
+@@ -104,6 +104,9 @@ extern const struct class typec_mux_class;
+ extern const struct class retimer_class;
+ extern const struct class typec_class;
+ 
++struct typec_switch *typec_switch_lookup(struct fwnode_handle *fwnode, bool ss_only);
++struct typec_mux *typec_mux_lookup(struct fwnode_handle *fwnode, bool ss_only);
++
+ #if defined(CONFIG_ACPI)
+ int typec_link_ports(struct typec_port *connector);
+ void typec_unlink_ports(struct typec_port *connector);
+diff --git a/drivers/usb/typec/mux.c b/drivers/usb/typec/mux.c
+index 57149f53769298c070ecdd4131e5fda2e2bf90e8..3d6936a4e5c8066ae8c7fd6e2603aa9eb42a0f50 100644
+--- a/drivers/usb/typec/mux.c
++++ b/drivers/usb/typec/mux.c
+@@ -19,6 +19,29 @@
+ 
+ #define TYPEC_MUX_MAX_DEVS	3
+ 
++static int typec_find_switches(struct fwnode_handle *fwnode, bool ss_only,
++			       const char *id, devcon_match_fn_t match, void **matches)
++{
++	struct fwnode_handle *ep __free(fwnode_handle) = NULL;
++	struct fwnode_handle *remote __free(fwnode_handle) = NULL;
++
++	if (!ss_only)
++		return fwnode_connection_find_matches(fwnode, id, matches, match,
++						      matches, TYPEC_MUX_MAX_DEVS);
++
++	/* The USB connector binding assigns port 1 to SS and port 2 to SBU. */
++	ep = fwnode_graph_get_endpoint_by_id(fwnode, 1, 0, 0);
++	if (!ep)
++		return 0;
++
++	remote = fwnode_graph_get_remote_port_parent(ep);
++	if (!remote)
++		return 0;
++
++	matches[0] = match(remote, id, matches);
++	return matches[0] ? 1 : 0;
++}
++
+ struct typec_switch {
+ 	struct typec_switch_dev *sw_devs[TYPEC_MUX_MAX_DEVS];
+ 	unsigned int num_sw_devs;
+@@ -70,16 +93,7 @@ static void *typec_switch_match(const struct fwnode_handle *fwnode,
+ 	return to_typec_switch_dev(dev);
+ }
+ 
+-/**
+- * fwnode_typec_switch_get - Find USB Type-C orientation switch
+- * @fwnode: The caller device node
+- *
+- * Finds a switch linked with @dev. Returns a reference to the switch on
+- * success, NULL if no matching connection was found, or
+- * ERR_PTR(-EPROBE_DEFER) when a connection was found but the switch
+- * has not been enumerated yet.
+- */
+-struct typec_switch *fwnode_typec_switch_get(struct fwnode_handle *fwnode)
++struct typec_switch *typec_switch_lookup(struct fwnode_handle *fwnode, bool ss_only)
+ {
+ 	struct typec_switch_dev *sw_devs[TYPEC_MUX_MAX_DEVS] = { };
+ 	struct typec_switch *sw;
+@@ -91,14 +105,11 @@ struct typec_switch *fwnode_typec_switch_get(struct fwnode_handle *fwnode)
+ 	if (!sw)
+ 		return ERR_PTR(-ENOMEM);
+ 
+-	count = fwnode_connection_find_matches(fwnode, "orientation-switch",
+-					       (void **)sw_devs,
+-					       typec_switch_match,
+-					       (void **)sw_devs,
+-					       ARRAY_SIZE(sw_devs));
++	count = typec_find_switches(fwnode, ss_only, "orientation-switch",
++				    typec_switch_match, (void **)sw_devs);
+ 	if (count <= 0) {
+ 		kfree(sw);
+-		return NULL;
++		return ss_only ? ERR_PTR(-ENODEV) : NULL;
+ 	}
+ 
+ 	for (i = 0; i < count; i++) {
+@@ -127,6 +138,20 @@ struct typec_switch *fwnode_typec_switch_get(struct fwnode_handle *fwnode)
+ 
+ 	return ERR_PTR(err);
+ }
++
++/**
++ * fwnode_typec_switch_get - Find USB Type-C orientation switch
++ * @fwnode: The caller device node
++ *
++ * Finds a switch linked with @fwnode. Returns a reference to the switch on
++ * success, NULL if no matching connection was found, or
++ * ERR_PTR(-EPROBE_DEFER) when a connection was found but the switch
++ * has not been enumerated yet.
++ */
++struct typec_switch *fwnode_typec_switch_get(struct fwnode_handle *fwnode)
++{
++	return typec_switch_lookup(fwnode, false);
++}
+ EXPORT_SYMBOL_GPL(fwnode_typec_switch_get);
+ 
+ /**
+@@ -308,18 +333,9 @@ static void *typec_mux_match(const struct fwnode_handle *fwnode,
+ 	return to_typec_mux_dev(dev);
+ }
+ 
+-/**
+- * fwnode_typec_mux_get - Find USB Type-C Multiplexer
+- * @fwnode: The caller device node
+- *
+- * Finds a mux linked to the caller. This function is primarily meant for the
+- * Type-C drivers. Returns a reference to the mux on success, NULL if no
+- * matching connection was found, or ERR_PTR(-EPROBE_DEFER) when a connection
+- * was found but the mux has not been enumerated yet.
+- */
+-struct typec_mux *fwnode_typec_mux_get(struct fwnode_handle *fwnode)
++struct typec_mux *typec_mux_lookup(struct fwnode_handle *fwnode, bool ss_only)
+ {
+-	struct typec_mux_dev *mux_devs[TYPEC_MUX_MAX_DEVS];
++	struct typec_mux_dev *mux_devs[TYPEC_MUX_MAX_DEVS] = { };
+ 	struct typec_mux *mux;
+ 	int count;
+ 	int err;
+@@ -329,14 +345,11 @@ struct typec_mux *fwnode_typec_mux_get(struct fwnode_handle *fwnode)
+ 	if (!mux)
+ 		return ERR_PTR(-ENOMEM);
+ 
+-	count = fwnode_connection_find_matches(fwnode, "mode-switch",
+-					       (void **)mux_devs,
+-					       typec_mux_match,
+-					       (void **)mux_devs,
+-					       ARRAY_SIZE(mux_devs));
++	count = typec_find_switches(fwnode, ss_only, "mode-switch",
++				    typec_mux_match, (void **)mux_devs);
+ 	if (count <= 0) {
+ 		kfree(mux);
+-		return NULL;
++		return ss_only ? ERR_PTR(-ENODEV) : NULL;
+ 	}
+ 
+ 	for (i = 0; i < count; i++) {
+@@ -365,6 +378,20 @@ struct typec_mux *fwnode_typec_mux_get(struct fwnode_handle *fwnode)
+ 
+ 	return ERR_PTR(err);
+ }
++
++/**
++ * fwnode_typec_mux_get - Find USB Type-C Multiplexer
++ * @fwnode: The caller device node
++ *
++ * Finds a mux linked to the caller. This function is primarily meant for the
++ * Type-C drivers. Returns a reference to the mux on success, NULL if no
++ * matching connection was found, or ERR_PTR(-EPROBE_DEFER) when a connection
++ * was found but the mux has not been enumerated yet.
++ */
++struct typec_mux *fwnode_typec_mux_get(struct fwnode_handle *fwnode)
++{
++	return typec_mux_lookup(fwnode, false);
++}
+ EXPORT_SYMBOL_GPL(fwnode_typec_mux_get);
+ 
+ /**
+diff --git a/drivers/usb/typec/mux/wcd939x-usbss.c b/drivers/usb/typec/mux/wcd939x-usbss.c
+index ca806041aa0a1aa1959e2fd409caadd63e14527a..8f474e2ad3c72ae12fd138807ebb2d4f45002d2c 100644
+--- a/drivers/usb/typec/mux/wcd939x-usbss.c
++++ b/drivers/usb/typec/mux/wcd939x-usbss.c
+@@ -9,6 +9,7 @@
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
++#include <linux/of.h>
+ #include <linux/regmap.h>
+ #include <linux/bitfield.h>
+ #include <linux/gpio/consumer.h>
+@@ -197,6 +198,9 @@ struct wcd939x_usbss {
+ 	enum typec_orientation orientation;
+ 	unsigned long mode;
+ 	unsigned int svid;
++	bool usb_routed;
++	bool preserve_usb;
++	bool dirty;
+ };
+ 
+ static const struct regmap_range_cfg wcd939x_usbss_ranges[] = {
+@@ -252,13 +256,9 @@ static int wcd939x_usbss_set(struct wcd939x_usbss *usbss)
+ 		enable_usb = true;
+ 	} else if (usbss->svid) {
+ 		switch (usbss->mode) {
+-		/* DP Only */
++		/* C/E consume all SS lanes, never the independent D+/D- pair. */
+ 		case TYPEC_DP_STATE_C:
+ 		case TYPEC_DP_STATE_E:
+-			enable_dp = true;
+-			break;
+-
+-		/* DP + USB */
+ 		case TYPEC_DP_STATE_D:
+ 		case TYPEC_DP_STATE_F:
+ 			enable_usb = true;
+@@ -274,6 +274,29 @@ static int wcd939x_usbss_set(struct wcd939x_usbss *usbss)
+ 		return -EOPNOTSUPP;
+ 	}
+ 
++	/* Switching SBU polarity or entering DP must not disconnect a USB2 hub. */
++	if (enable_usb && usbss->usb_routed) {
++		ret = regmap_clear_bits(usbss->regmap, WCD_USBSS_SWITCH_SETTINGS_ENABLE,
++					WCD_USBSS_SWITCH_SETTINGS_ENABLE_DP_AUXP_TO_MGX_SWITCHES |
++					WCD_USBSS_SWITCH_SETTINGS_ENABLE_DP_AUXM_TO_MGX_SWITCHES);
++		if (ret)
++			return ret;
++
++		usleep_range(35, 1000);
++		if (usbss->preserve_usb)
++			goto aux;
++
++		ret = regmap_update_bits(usbss->regmap, WCD_USBSS_EQUALIZER1,
++					 WCD_USBSS_EQUALIZER1_EQ_EN,
++					 usbss->mode == TYPEC_STATE_SAFE ? 0 :
++					 WCD_USBSS_EQUALIZER1_EQ_EN);
++		if (ret)
++			return ret;
++
++		goto aux;
++	}
++
++	usbss->usb_routed = false;
+ 	/* Disable all switches */
+ 	ret = regmap_clear_bits(usbss->regmap, WCD_USBSS_SWITCH_SETTINGS_ENABLE,
+ 				WCD_USBSS_SWITCH_SETTINGS_ENABLE_DP_AUXP_TO_MGX_SWITCHES |
+@@ -324,6 +347,8 @@ static int wcd939x_usbss_set(struct wcd939x_usbss *usbss)
+ 	ret = regmap_write_bits(usbss->regmap, WCD_USBSS_AUDIO_FSM_START,
+ 				WCD_USBSS_AUDIO_FSM_START_AUDIO_FSM_AUDIO_TRIG,
+ 				WCD_USBSS_AUDIO_FSM_START_AUDIO_FSM_AUDIO_TRIG);
++	if (ret)
++		return ret;
+ 
+ 	/* 35us to allow the SBU switch to turn off */
+ 	usleep_range(35, 1000);
+@@ -487,8 +512,11 @@ static int wcd939x_usbss_set(struct wcd939x_usbss *usbss)
+ 				      WCD_USBSS_SWITCH_SETTINGS_ENABLE_DNL_SWITCHES);
+ 		if (ret)
+ 			return ret;
++
++		usbss->usb_routed = true;
+ 	}
+ 
++aux:
+ 	/* Enable DP AUX muxes */
+ 	if (enable_dp) {
+ 		/* Update Leakage Canceller Coefficient for AUXP pins */
+@@ -523,6 +551,8 @@ static int wcd939x_usbss_set(struct wcd939x_usbss *usbss)
+ 		ret = regmap_set_bits(usbss->regmap, WCD_USBSS_SWITCH_SETTINGS_ENABLE,
+ 				      WCD_USBSS_SWITCH_SETTINGS_ENABLE_DP_AUXP_TO_MGX_SWITCHES |
+ 				      WCD_USBSS_SWITCH_SETTINGS_ENABLE_DP_AUXM_TO_MGX_SWITCHES);
++		if (ret)
++			return ret;
+ 
+ 		/* 15us to allow the SBU switch to turn on again */
+ 		usleep_range(15, 1000);
+@@ -539,12 +569,18 @@ static int wcd939x_usbss_switch_set(struct typec_switch_dev *sw,
+ 
+ 	mutex_lock(&usbss->lock);
+ 
+-	if (usbss->orientation != orientation) {
+-		usbss->orientation = orientation;
++	/* A detach can precede the HPD low event. Keep the last AUX polarity. */
++	if (orientation == TYPEC_ORIENTATION_NONE && usbss->svid)
++		goto unlock;
+ 
+-		ret = wcd939x_usbss_set(usbss);
++	if (usbss->dirty || usbss->orientation != orientation) {
++		usbss->orientation = orientation;
++		if (usbss->dirty || usbss->svid || usbss->mode == TYPEC_MODE_AUDIO) {
++			ret = wcd939x_usbss_set(usbss);
++			usbss->dirty = !!ret;
++		}
+ 	}
+-
++unlock:
+ 	mutex_unlock(&usbss->lock);
+ 
+ 	if (ret)
+@@ -558,19 +594,16 @@ static int wcd939x_usbss_mux_set(struct typec_mux_dev *mux,
+ 				 struct typec_mux_state *state)
+ {
+ 	struct wcd939x_usbss *usbss = typec_mux_get_drvdata(mux);
++	unsigned int svid = state->alt ? state->alt->svid : 0;
+ 	int ret = 0;
+ 
+ 	mutex_lock(&usbss->lock);
+ 
+-	if (usbss->mode != state->mode) {
++	if (usbss->dirty || usbss->mode != state->mode || usbss->svid != svid) {
+ 		usbss->mode = state->mode;
+-
+-		if (state->alt)
+-			usbss->svid = state->alt->svid;
+-		else
+-			usbss->svid = 0; // No SVID
+-
++		usbss->svid = svid;
+ 		ret = wcd939x_usbss_set(usbss);
++		usbss->dirty = !!ret;
+ 	}
+ 
+ 	mutex_unlock(&usbss->lock);
+@@ -582,6 +615,45 @@ static int wcd939x_usbss_mux_set(struct typec_mux_dev *mux,
+ 	return typec_mux_set(usbss->codec, state);
+ }
+ 
++/*
++ * On YLP the USB controller can already be using D+/D- when SE3 probes.
++ * Never reset a live route or fall back to full initialization on a failed
++ * read. The USB and AUX switches share registers, but not their masks.
++ */
++static int wcd939x_usbss_check_usb(struct wcd939x_usbss *usbss)
++{
++	unsigned int data = WCD_USBSS_SWITCH_SETTINGS_ENABLE_DNL_SWITCHES |
++			    WCD_USBSS_SWITCH_SETTINGS_ENABLE_DPR_SWITCHES;
++	unsigned int settings, sel, ctrl;
++	int ret;
++
++	ret = regmap_read(usbss->regmap, WCD_USBSS_SWITCH_SETTINGS_ENABLE, &settings);
++	if (ret)
++		return ret;
++	if (!(settings & WCD_USBSS_SWITCH_SETTINGS_ENABLE_DEVICE_ENABLE) || !(settings & data))
++		return 0;
++
++	ret = regmap_read(usbss->regmap, WCD_USBSS_SWITCH_SELECT0, &sel);
++	if (ret)
++		return ret;
++	ret = regmap_read(usbss->regmap, WCD_USBSS_USB_SS_CNTL, &ctrl);
++	if (ret)
++		return ret;
++
++	/* Don't overwrite an active accessory or an ambiguous partial route. */
++	if ((settings & data) != data ||
++	    FIELD_GET(WCD_USBSS_SWITCH_SELECT0_DNL_SWITCHES, sel) !=
++		WCD_USBSS_SWITCH_SELECT0_DNL_SWITCH_DN ||
++	    FIELD_GET(WCD_USBSS_SWITCH_SELECT0_DPR_SWITCHES, sel) !=
++		WCD_USBSS_SWITCH_SELECT0_DPR_SWITCH_DP ||
++	    FIELD_GET(WCD_USBSS_USB_SS_CNTL_USB_SS_MODE, ctrl) !=
++		WCD_USBSS_USB_SS_CNTL_USB_SS_MODE_USB)
++		return -EBUSY;
++
++	usbss->usb_routed = true;
++	return 0;
++}
++
+ static int wcd939x_usbss_probe(struct i2c_client *client)
+ {
+ 	struct device *dev = &client->dev;
+@@ -640,6 +712,23 @@ static int wcd939x_usbss_probe(struct i2c_client *client)
+ 
+ 	msleep(20);
+ 
++	if (!usbss->reset_gpio && of_machine_is_compatible("honor,ylp-w00")) {
++		ret = wcd939x_usbss_check_usb(usbss);
++		if (ret) {
++			dev_err_probe(dev, ret, "failed to verify existing USB route\n");
++			goto err_regulator_disable;
++		}
++
++		/*
++		 * YLP routes ordinary USB events to the SS PHY only. PAN can
++		 * return to USB without a subsequent WCD detach notification.
++		 * Keep the USB2 EQ as found or initialized by SAFE below.
++		 */
++		usbss->preserve_usb = true;
++		if (usbss->usb_routed)
++			goto setup;
++	}
++
+ 	/* Disable standby */
+ 	ret = regmap_clear_bits(usbss->regmap, WCD_USBSS_USB_SS_CNTL,
+ 				WCD_USBSS_USB_SS_CNTL_STANDBY_STATE);
+@@ -695,6 +784,7 @@ static int wcd939x_usbss_probe(struct i2c_client *client)
+ 	if (ret)
+ 		goto err_regulator_disable;
+ 
++setup:
+ 	/* Setup in SAFE mode */
+ 	ret = wcd939x_usbss_set(usbss);
+ 	if (ret)
+diff --git a/drivers/usb/typec/ucsi/ucsi.c b/drivers/usb/typec/ucsi/ucsi.c
+index 70eda946def6556546d64ef608c3442c7ba6fdae..1787fae64599a488f730447279e3d5bd538b7916 100644
+--- a/drivers/usb/typec/ucsi/ucsi.c
++++ b/drivers/usb/typec/ucsi/ucsi.c
+@@ -1313,7 +1313,8 @@ static void ucsi_unregister_partner(struct ucsi_connector *con)
+ 	if (!con->partner)
+ 		return;
+ 
+-	typec_set_mode(con->port, TYPEC_STATE_SAFE);
++	if (!(con->ucsi->quirks & UCSI_GLUE_HANDLES_MUX))
++		typec_set_mode(con->port, TYPEC_STATE_SAFE);
+ 	if (con->ucsi->ops->remove_partner_altmodes)
+ 		con->ucsi->ops->remove_partner_altmodes(con);
+ 
+@@ -1373,7 +1374,8 @@ static void ucsi_partner_change(struct ucsi_connector *con)
+ 			typec_set_mode(con->port, TYPEC_MODE_AUDIO);
+ 			break;
+ 		default:
+-			if (UCSI_CONSTAT(con, PARTNER_FLAG_USB) &&
++			if (!(con->ucsi->quirks & UCSI_GLUE_HANDLES_MUX) &&
++			    UCSI_CONSTAT(con, PARTNER_FLAG_USB) &&
+ 			    !UCSI_CONSTAT(con, PARTNER_FLAG_ALT_MODE))
+ 				typec_set_mode(con->port, TYPEC_STATE_USB);
+ 		}
+diff --git a/drivers/usb/typec/ucsi/ucsi.h b/drivers/usb/typec/ucsi/ucsi.h
+index d81ca5e25464d1ec3343301f98b6babcef3fcc48..2a6d5b771e1f736b5a5e719a4268337cc5932cf6 100644
+--- a/drivers/usb/typec/ucsi/ucsi.h
++++ b/drivers/usb/typec/ucsi/ucsi.h
+@@ -520,6 +520,8 @@ struct ucsi {
+ #define UCSI_REQUIRE_USB_DATA	BIT(3)
+ /* Connector updates can synchronously switch a suspendable PHY. */
+ #define UCSI_FREEZE_PORT_WORK	BIT(4)
++/* The connector_status callback arbitrates this port's USB mux with firmware. */
++#define UCSI_GLUE_HANDLES_MUX	BIT(5)
+ };
+ 
+ #define UCSI_MAX_DATA_LENGTH(u) (((u)->version < UCSI_VERSION_2_0) ? 0x10 : 0xff)
+diff --git a/drivers/usb/typec/ucsi/ucsi_glink.c b/drivers/usb/typec/ucsi/ucsi_glink.c
+index 7e9751fc2d84e32e96981b8488d634d3c3e1c5f5..e715fc53fd5484223be8c0a16ca07138440d8f25 100644
+--- a/drivers/usb/typec/ucsi/ucsi_glink.c
++++ b/drivers/usb/typec/ucsi/ucsi_glink.c
+@@ -9,6 +9,7 @@
+ #include <linux/of_device.h>
+ #include <linux/property.h>
+ #include <linux/soc/qcom/pdr.h>
++#include <linux/usb/typec_altmode.h>
+ #include <linux/usb/typec_mux.h>
+ #include <linux/gpio/consumer.h>
+ #include <linux/soc/qcom/pmic_glink.h>
+@@ -64,6 +65,7 @@ struct pmic_glink_ucsi {
+ 	struct device *dev;
+ 
+ 	struct gpio_desc *port_orientation[PMIC_GLINK_MAX_PORTS];
++	struct pmic_glink_usb_port *pan;
+ 
+ 	struct pmic_glink_client *client;
+ 
+@@ -201,6 +203,8 @@ static void pmic_glink_ucsi_update_connector(struct ucsi_connector *con)
+ 	if (IS_ENABLED(CONFIG_BATTERY_QCOM_YLP_RO)) {
+ 		con->typec_cap.ops = NULL;
+ 		con->typec_cap.no_mode_control = true;
++		/* PAN owns SBU. Its supplier must not gate USB role changes. */
++		con->typec_cap.ss_switches_only = ucsi->pan && con->num == 1;
+ 	}
+ 
+ 	if (con->num > PMIC_GLINK_MAX_PORTS ||
+@@ -212,7 +216,7 @@ static void pmic_glink_ucsi_update_connector(struct ucsi_connector *con)
+ 	con->orientation_from_gpio = IS_ENABLED(CONFIG_BATTERY_QCOM_YLP_RO);
+ }
+ 
+-static void pmic_glink_ucsi_connector_status(struct ucsi_connector *con)
++static void pmic_glink_ucsi_orientation(struct ucsi_connector *con)
+ {
+ 	struct pmic_glink_ucsi *ucsi = ucsi_get_drvdata(con->ucsi);
+ 	int ret;
+@@ -246,6 +250,44 @@ static void pmic_glink_ucsi_connector_status(struct ucsi_connector *con)
+ 	}
+ }
+ 
++static void pmic_glink_ucsi_connector_status(struct ucsi_connector *con)
++{
++	struct pmic_glink_ucsi *ucsi = ucsi_get_drvdata(con->ucsi);
++	struct pmic_glink_usb_port *pan = ucsi->pan;
++	unsigned int partner;
++	int ret;
++
++	if (!pan || con->num != 1) {
++		pmic_glink_ucsi_orientation(con);
++		return;
++	}
++
++	/* A late UCSI partner update must not undo an earlier PAN assignment. */
++	guard(mutex)(&pan->lock);
++	pmic_glink_ucsi_orientation(con);
++	partner = UCSI_CONSTAT(con, PARTNER_TYPE);
++	pan->usb = !con->orientation_failed && UCSI_CONSTAT(con, CONNECTED) &&
++		   UCSI_CONSTAT(con, PARTNER_FLAG_USB) &&
++		   (partner == UCSI_CONSTAT_PARTNER_TYPE_UFP ||
++		    partner == UCSI_CONSTAT_PARTNER_TYPE_CABLE_AND_UFP ||
++		    partner == UCSI_CONSTAT_PARTNER_TYPE_DFP);
++	if (pan->dp_pin || con->orientation_failed)
++		return;
++
++	if (!UCSI_CONSTAT(con, CONNECTED))
++		ret = typec_set_mode(con->port, TYPEC_STATE_SAFE);
++	else if (pan->usb)
++		ret = typec_set_mode(con->port, TYPEC_STATE_USB);
++	else
++		return;
++
++	if (ret) {
++		/* Gate the data role and use the existing connector recheck. */
++		con->orientation_failed = true;
++		dev_err(ucsi->dev, "con%d: USB mux failed: %d\n", con->num, ret);
++	}
++}
++
+ static const struct ucsi_operations pmic_glink_ucsi_ops = {
+ 	.read_version = pmic_glink_ucsi_read_version,
+ 	.read_cci = pmic_glink_ucsi_read_cci,
+@@ -470,7 +512,14 @@ static int pmic_glink_ucsi_probe(struct auxiliary_device *adev,
+ 			continue;
+ 		}
+ 
+-		desc = devm_gpiod_get_index_optional(&adev->dev, "orientation", port, GPIOD_IN);
++		if (!port)
++			ucsi->pan = pmic_glink_get_usb_port(dev, port);
++		if (!port && ucsi->pan) {
++			desc = ucsi->pan->orientation;
++			ucsi->ucsi->quirks |= UCSI_GLUE_HANDLES_MUX;
++		} else {
++			desc = devm_gpiod_get_index_optional(dev, "orientation", port, GPIOD_IN);
++		}
+ 
+ 		/* If GPIO isn't found, continue */
+ 		if (!desc)
+diff --git a/include/drm/bridge/aux-bridge.h b/include/drm/bridge/aux-bridge.h
+index c2f5a855512f3691c9644600986d0c20fa3ac684..1e773597b6e55a3f4153793798066b3e432fd247 100644
+--- a/include/drm/bridge/aux-bridge.h
++++ b/include/drm/bridge/aux-bridge.h
+@@ -10,6 +10,7 @@
+ #include <drm/drm_connector.h>
+ 
+ struct auxiliary_device;
++struct drm_bridge;
+ 
+ #if IS_ENABLED(CONFIG_DRM_AUX_BRIDGE)
+ int drm_aux_bridge_register(struct device *parent);
+@@ -49,4 +50,13 @@ static inline void drm_aux_hpd_bridge_notify(struct device *dev, enum drm_connec
+ }
+ #endif
+ 
++#if IS_REACHABLE(CONFIG_DRM_AUX_HPD_BRIDGE)
++enum drm_connector_status drm_aux_hpd_bridge_get_status(struct drm_bridge *bridge);
++#else
++static inline enum drm_connector_status drm_aux_hpd_bridge_get_status(struct drm_bridge *bridge)
++{
++	return connector_status_unknown;
++}
++#endif
++
+ #endif
+diff --git a/include/linux/phy/phy-qcom-qmp-combo.h b/include/linux/phy/phy-qcom-qmp-combo.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a99282b9fa749a0b1412e57ff55213b2005c02a2
+--- /dev/null
++++ b/include/linux/phy/phy-qcom-qmp-combo.h
+@@ -0,0 +1,25 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __PHY_QCOM_QMP_COMBO_H
++#define __PHY_QCOM_QMP_COMBO_H
++
++#include <linux/kconfig.h>
++#include <linux/types.h>
++
++struct device;
++struct phy;
++
++/* Called under the combo mutex. The consumer must not re-enter the PHY. */
++typedef void (*qmp_pipe_clk_fn)(void *data, bool dp_only);
++
++#if IS_REACHABLE(CONFIG_PHY_QCOM_QMP_COMBO)
++int devm_qmp_combo_register_pipe_clk(struct device *dev, struct phy *phy,
++				    qmp_pipe_clk_fn set, void *data);
++#else
++static inline int devm_qmp_combo_register_pipe_clk(struct device *dev, struct phy *phy,
++						  qmp_pipe_clk_fn set, void *data)
++{
++	return 0;
++}
++#endif
++
++#endif
+diff --git a/include/linux/soc/qcom/pmic_glink.h b/include/linux/soc/qcom/pmic_glink.h
+index 00eda6d5051e5f8c922544fa74998e526ff7c68e..fc7df771f650a593fddbc10fe1150e7581f9b462 100644
+--- a/include/linux/soc/qcom/pmic_glink.h
++++ b/include/linux/soc/qcom/pmic_glink.h
+@@ -5,9 +5,25 @@
+ #ifndef __SOC_QCOM_PMIC_GLINK_H__
+ #define __SOC_QCOM_PMIC_GLINK_H__
+ 
++#include <linux/mutex.h>
++
++struct auxiliary_device;
++struct device;
++struct gpio_desc;
+ struct pmic_glink;
+ struct pmic_glink_client;
+ 
++/* UCSI and PAN can report the same Type-C attachment in either order. */
++struct pmic_glink_usb_port {
++	struct gpio_desc *orientation;
++	struct auxiliary_device *hpd_bridge; /* owned by the GLINK parent */
++	struct mutex lock;	/* serializes switch and mux updates by both clients */
++	u8 dp_pin;		/* firmware assignment, zero while UCSI owns the mux */
++	bool usb;		/* UCSI data partner, for return from DP */
++};
++
++struct pmic_glink_usb_port *pmic_glink_get_usb_port(struct device *dev, unsigned int port);
++
+ #define PMIC_GLINK_OWNER_BATTMGR	32778
+ #define PMIC_GLINK_OWNER_USBC		32779
+ #define PMIC_GLINK_OWNER_USBC_PAN	32780
+diff --git a/include/linux/usb/typec.h b/include/linux/usb/typec.h
+index 10a783b738efd984f4823e6d81cf3ae3ef79d62d..4209ee966adebb16f8adb5aa535f99a35569ca61 100644
+--- a/include/linux/usb/typec.h
++++ b/include/linux/usb/typec.h
+@@ -292,6 +292,8 @@ enum usb_pd_svdm_ver {
+  * @accessory: Supported Accessory Modes
+  * @usb_capability: Supported USB Modes
+  * @no_mode_control: Ability to manage Alternate Modes
++ * @ss_switches_only: Manage only the SuperSpeed path's orientation and mode
++ *	switches when a separate controller owns SBU routing
+  * @fwnode: Optional fwnode of the port
+  * @driver_data: Private pointer for driver specific info
+  * @pd: Optional USB Power Delivery Support
+@@ -310,6 +312,7 @@ struct typec_capability {
+ 	unsigned int		orientation_aware:1;
+ 	u8			usb_capability;
+ 	bool			no_mode_control;
++	bool			ss_switches_only;
+ 
+ 	struct fwnode_handle	*fwnode;
+ 	void			*driver_data;
+diff --git a/include/linux/ylp-dp.h b/include/linux/ylp-dp.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..7f2255a449d0dda2bc4c6772ee9c25c28265c08a
+--- /dev/null
++++ b/include/linux/ylp-dp.h
+@@ -0,0 +1,30 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _LINUX_YLP_DP_H
++#define _LINUX_YLP_DP_H
++
++#include <linux/device.h>
++#include <linux/of.h>
++
++static inline bool ylp_dp_output(const struct device_node *np)
++{
++	return np && IS_ENABLED(CONFIG_DRM_MSM_YLP_DAILYUSE) &&
++		of_device_is_compatible(np, "qcom,kaanapali-dp") &&
++		of_machine_is_compatible("honor,ylp-w00");
++}
++
++#if IS_ENABLED(CONFIG_DRM_MSM_YLP_DAILYUSE)
++bool ylp_dp_video_ready(void);
++bool ylp_dp_wait_for_output(struct device *consumer, bool audio, bool ready);
++#else
++static inline bool ylp_dp_video_ready(void)
++{
++	return true;
++}
++
++static inline bool ylp_dp_wait_for_output(struct device *consumer, bool audio, bool ready)
++{
++	return false;
++}
++#endif
++
++#endif

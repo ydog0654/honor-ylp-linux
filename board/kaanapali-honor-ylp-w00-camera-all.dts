@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Validate all three sensor links before adding AF to the combined graph. */
+#include "kaanapali-honor-ylp-w00-camera-main.dts"
+#include "honor-ylp-w00-camera-front.dtsi"
+#include "honor-ylp-w00-camera-macro.dtsi"

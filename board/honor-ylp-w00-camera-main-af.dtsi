@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: BSD-3-Clause
+&cci0_i2c1 {
+	gt9772: lens@c {
+		compatible = "honor,c923qcp-m190-vcm", "giantec,gt9772";
+		reg = <0x0c>;
+		dovdd-supply = <&l8b>;
+		afvdd-supply = <&l16b>;
+		ls1-supply = <&ls1b>;
+		ls2-supply = <&ls2b>;
+		nvmem-cells = <&m190_af>;
+		nvmem-cell-names = "focus";
+	};
+};
+
+&main_camera {
+	lens-focus = <&gt9772>;
+};

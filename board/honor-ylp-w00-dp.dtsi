@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/* VB board, after the dual-PHY graph. GPIO60 remains the orientation input. */
+#include "kaanapali-dp.dtsi"
+
+&{/pmic-glink/connector@0} {
+	data-role = "dual";
+	power-role = "dual";
+
+	ports {
+		port@2 {
+			reg = <2>;
+
+			ylp_connector_sbu: endpoint {
+				remote-endpoint = <&ylp_usbss_sbu>;
+			};
+		};
+	};
+};
+
+&gpi_dma1 {
+	status = "okay";
+};
+
+&i2c3 {
+	clock-frequency = <100000>;
+	status = "okay";
+
+	typec-mux@e {
+		compatible = "qcom,wcd9390-usbss";
+		reg = <0x0e>;
+		vdd-supply = <&l15b>;
+		mode-switch;
+		orientation-switch;
+
+		/* SP4 uses the USBSS block for SBU, with no separate reset GPIO. */
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+
+				ylp_usbss_sbu: endpoint {
+					remote-endpoint = <&ylp_connector_sbu>;
+				};
+			};
+		};
+	};
+};
+
+&mdss {
+	status = "okay";
+};
+
+&mdss_dp0 {
+	status = "okay";
+};
+
+&mdss_dp0_out {
+	/* DP 1.2 SST, up to HBR2. Pin assignment limits the active lanes. */
+	link-frequencies = /bits/ 64 <1620000000 2700000000 5400000000>;
+};
+
+&qup_i2c3_data_clk {
+	bias-pull-up = <2200>;
+};
+
+&qupv3_1 {
+	status = "okay";
+};
+
+&usb {
+	dr_mode = "otg";
+	role-switch-default-mode = "peripheral";
+};

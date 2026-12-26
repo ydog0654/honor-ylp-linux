@@ -1,0 +1,3 @@
+// SPDX-License-Identifier: BSD-3-Clause
+#include "kaanapali-honor-ylp-w00-camera-main.dts"
+#include "honor-ylp-w00-camera-main-cal.dtsi"

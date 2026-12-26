@@ -22,6 +22,15 @@ case "${YLP_TRACE:-0}" in
   1) trace=y; stats=y; "$src/scripts/config" --file "$out/.config" -e YLP_SLEEP_TRACE ;;
   *) echo "YLP_TRACE must be 0, stats or 1" >&2; exit 2 ;;
 esac
+case "${YLP_JOINT:-0}" in
+  0) ;;
+  1)
+    : "${YLP_USB:=otg}"
+    [[ $YLP_USB == otg ]] || { echo "YLP_JOINT=1 requires OTG" >&2; exit 2; }
+    "$src/scripts/kconfig/merge_config.sh" -m -O "$out" "$out/.config" "$root/kernel/joint.config"
+    ;;
+  *) echo "YLP_JOINT must be 0 or 1" >&2; exit 2 ;;
+esac
 usb=(USB_DWC3_GADGET PHY_QCOM_QMP_COMBO)
 extra=()
 case "${YLP_USB:-peripheral}" in
@@ -88,6 +97,35 @@ for required in IP_ADVANCED_ROUTER IP_MULTIPLE_TABLES IPV6_MULTIPLE_TABLES FIB_R
 done
 grep -qx 'CONFIG_EXTRA_FIRMWARE=""' "$out/.config"
 if grep -Eq '^CONFIG_(DEBUG_FS|DYNAMIC_DEBUG|YLP_STAGE_DISPLAY|DRM_MSM_GPU_STATE)=y' "$out/.config"; then exit 1; fi
+if [[ ${YLP_JOINT:-0} == 1 ]]; then
+    while read -r setting; do
+        case "$setting" in
+            CONFIG_*|'# CONFIG_'*) grep -Fxq "$setting" "$out/.config" || {
+                echo "Lost joint setting $setting" >&2
+                exit 1
+            } ;;
+        esac
+    done < "$root/kernel/joint.config"
+    extra+=(
+        qcom/kaanapali-honor-ylp-w00-{camera-joint-front,dp}.dtb
+        drivers/clk/qcom/{camcc-kaanapali,cambistmclkcc-kaanapali,clk-alpha-pll,common}.o
+        drivers/dma/qcom/gpi.o drivers/i2c/busses/i2c-qcom-cci.o
+        drivers/leds/flash/leds-qcom-flash.o drivers/media/i2c/{gt9772,ov08x40,ov13b10,sc202cs}.o
+        drivers/media/platform/qcom/camss/ drivers/media/v4l2-core/{v4l2-device,v4l2-flash-led-class}.o
+        drivers/nvmem/honor-c923qcp.o drivers/phy/qualcomm/phy-qcom-mipi-csi2-{core,3ph-dphy}.o
+        drivers/regulator/qcom-rpmh-regulator.o drivers/remoteproc/qcom_q6v5_pas.o
+        drivers/soc/qcom/ylp-camera-{owner,pd,ssr}.o
+        drivers/iio/accel/ylp-qsh/client.o drivers/input/touchscreen/ylp-t174/{core,report}.o
+        drivers/gpu/drm/msm/{msm_gpu_devfreq,msm_drv,ylp_dp}.o drivers/gpu/drm/msm/dp/dp_{aux,ctrl,debug,display,drm,link,panel,audio,utils}.o
+        drivers/gpu/drm/bridge/aux-hpd-bridge.o drivers/gpu/drm/display/drm_bridge_connector.o
+        drivers/gpu/drm/msm/disp/dpu1/dpu_rm.o drivers/soc/qcom/pmic_glink_altmode.o
+        drivers/usb/typec/{class,mux,mux/wcd939x-usbss}.o
+        sound/soc/codecs/{hdmi-codec,lpass-tx-macro,wcd-mbhc-v2,wcd939x}.o
+        sound/soc/qcom/{qdsp6/audioreach,qdsp6/topology,sc8280xp,common}.o sound/soc/soc-core.o
+    )
+    dtc -@ -I dts -O dtb -o "$out/ylp-mic-array.dtbo" \
+        "$src/arch/arm64/boot/dts/qcom/kaanapali-honor-ylp-w00-mic-array.dtso"
+fi
 dtb=qcom/kaanapali-honor-ylp-w00.dtb
 objects=(
     net/ipv4/inet_diag.o net/ipv4/udp_diag.o net/sched/sch_ingress.o net/sched/cls_bpf.o net/sched/act_bpf.o

@@ -8,9 +8,9 @@ patch series, build and verification record.
 | Input | Revision |
 | --- | --- |
 | Linux v7.4 | `87b69755cfd30f028f8f8822a7f1ea88036f7d88` |
-| Linux port main | `d9832d7e89c8a592426983c74147b07fadb66975` |
-| Integration main at export | `093993541cfcb34454ae5cccb7b2b098ed715654` |
-| Previous public snapshot | `d66189d61f3025127b9cd5477b6e8d60dcfbd093` |
+| Linux port main | `5e924399eb31610b1fd94aea4043543c5c6fd8a8` |
+| Integration main at export | `977e0c7fa3632fd5cfc9d9ebf2df8da4bbe94023` |
+| Previous public snapshot | `de749ef512b1c437d2ea15ebb98530cb902c49a1` |
 
 The two port hashes identify source snapshots in separate repositories.
 Only the [upstream commit](../kernel/upstream) is needed to build this
@@ -207,7 +207,40 @@ clock and RPMh sampling from the suspend path. The default retains the
 idle guard, GIC redistributor failure propagation, shared memory power
 floor and per-cycle result. See [build profiles](build.md#sleep-diagnostics).
 
+## Camera, audio, active power and DisplayPort
+
+| Patch | Changes relative to the previous snapshot |
+| --- | --- |
+| [0084](../kernel/0084-ylp-camera.patch) | CAMSS, CSID and VFE 1080, PHY, clocks, CCI, GENI, sensor and focus drivers, power suppliers and shared camera ownership. L2F stays outside synchronous display probing. |
+| [0085](../kernel/0085-ylp-audio-routes.patch) | WCD939x, LPASS and AudioReach. Three-channel MM3 capture and optional stereo MM5 playback have separate format and completion handling. |
+| [0086](../kernel/0086-ylp-active-power.patch) | GPU boost release, T174 and QSH. See also the [Pogo service](../pogo/auto.py). |
+| [0087](../kernel/0087-ylp-dp-altmode.patch) | PMIC GLINK, UCSI, WCD939x USB switch, shared QMP lanes, DWC3 and MSM display drivers for DisplayPort. |
+
+[Credits](../kernel/CREDITS) identify the 21 upstream camera backports.
+The board files include separate [three-camera](../board/kaanapali-honor-ylp-w00-camera-joint-front.dts)
+and [DP](../board/kaanapali-honor-ylp-w00-dp.dts) trees plus the
+[three-microphone overlay](../board/kaanapali-honor-ylp-w00-mic-array.dtso).
+The [PCM40 cancellation fix](../kernel/pcm40/cancel-start.patch) applies to
+the separate speaker module. The [media components](../nixos/media/)
+include the camera utility, on-demand voice tools, V9 filter and AudioReach
+topology source. The integrated desktop configuration, modified camera
+stack, device-specific tuning and Droidloom Codec2 service are separate.
+
 ## Public verification
+
+The full series of **86 patches** applied to Linux v7.4. All **595** source
+digests matched. The joint ARM64 object and DT checks, Pogo replay and host
+media build passed. The dual topology reproduced three-channel capture
+and stereo playback. The [build guide](build.md#joint-camera-and-audio-checks)
+lists the optional inputs. These checks did not boot the preview.
+
+The integrated candidate at the revisions above passed offline checks for
+the combined device tree, 37 bundled modules, 66 stage 2 modules, two
+topologies and four boot payloads. The [hardware results](hardware.md)
+identify which individual builds ran on the device. No combined image,
+firmware or private boot inputs are published.
+
+### Sleep diagnostics snapshot (0083)
 
 All 82 patches applied against Linux v7.4 and 477 source digests matched.
 The default, statistics and tracing ARM64 `check` builds passed the USB,

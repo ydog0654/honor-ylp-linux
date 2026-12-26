@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/* Common rear-module I/O rail and divided XO clock outputs. */
+#include <dt-bindings/clock/qcom,kaanapali-camcc.h>
+#include <dt-bindings/clock/qcom,rpmh.h>
+#include <dt-bindings/spmi/spmi.h>
+#include "honor-ylp-w00-camera-flash.dtsi"
+
+/* Keep late unused-clock cleanup off the unclaimed front PHY. */
+&camcc {
+	protected-clocks = <CAM_CC_CSI4PHYTIMER_CLK>,
+			   <CAM_CC_CSI4PHYTIMER_CLK_SRC>,
+			   <CAM_CC_CSIPHY4_CLK>;
+};
+
+&apps_rsc {
+	regulators-0 {
+		l8b: ldo8 {
+			regulator-name = "pmh0101_l8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-allow-set-load;
+			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM RPMH_REGULATOR_MODE_AUTO>;
+		};
+	};
+};
+
+&spmi_bus0 {
+	pmic@0 {
+		ylp_pmk_gpios: gpio@b800 {
+			compatible = "qcom,pmk8850-gpio", "qcom,spmi-gpio";
+			reg = <0xb800>;
+			gpio-controller;
+			gpio-ranges = <&ylp_pmk_gpios 0 0 8>;
+			#gpio-cells = <2>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+		};
+	};
+};

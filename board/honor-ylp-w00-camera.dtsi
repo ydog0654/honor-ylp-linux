@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/* Shared by the opt-in camera variants. No identity mapping or RAM carveout. */
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/regulator/qcom,rpmh-regulator.h>
+
+&camcc {
+	status = "okay";
+};
+
+&camss {
+	/* Keep the low MiB out of 32-bit DMA without adding a RAM carveout. */
+	iommu-ranges = <0x0 0x00100000 0x0 0xfff00000>;
+	status = "okay";
+};
+
+&l1d {
+	regulator-allow-set-load;
+	regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM RPMH_REGULATOR_MODE_AUTO>;
+};

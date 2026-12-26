@@ -1,0 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/* Both rear modules with calibrated AF. No front sensor or SE8 handoff. */
+#include "kaanapali-honor-ylp-w00-camera-main-af.dts"
+#include "honor-ylp-w00-camera-macro.dtsi"

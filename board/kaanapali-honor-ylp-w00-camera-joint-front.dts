@@ -1,0 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* All three sensors and calibrated rear AF. Cold AP profile, no AON client. */
+#include "kaanapali-honor-ylp-w00-camera-joint.dts"
+#include "honor-ylp-w00-camera-front.dtsi"

@@ -28,6 +28,25 @@ results are identified separately in the hardware document.
 - Document the later PCM40 daily-volume boot/module-registration result
   without claiming that playback or rejection recovery was tested.
 
+## 2026-12-26
+
+- Publish [patches 0084 to 0087](docs/sources.md#camera-audio-active-power-and-displayport),
+  a [joint build profile](docs/build.md#joint-camera-and-audio-checks),
+  standalone media sources and the separate PCM40 cancellation guard.
+- Extend the [Linux and board sources](docs/sources.md) for three camera
+  sensors, the main camera focus actuator and three-channel capture.
+  Keep the flash disabled.
+- Add DisplayPort Alt Mode support for video and stereo playback. The
+  [external display path](docs/hardware.md#displayport-alt-mode) awaits
+  device testing.
+- Reduce redundant work in touch, sensor and Pogo processing and release
+  an expired GPU frequency request. The [screen-on measurements](docs/hardware.md#screen-on-power-and-video)
+  do not establish a net power saving.
+- Record [separate hardware tests](docs/hardware.md#subsystem-tests)
+  of RAW capture, software ISP, PipeWire, GNOME Snapshot, on-demand
+  microphone processing, V9 speaker playback and a version-specific
+  Codec2 change. The combined build has offline coverage only.
+
 ## 2026-12-25
 
 - [Boot architecture and partition/image formats](docs/boot-layout.md)
@@ -67,6 +86,7 @@ Earlier development and exact per-subsystem changes are recorded in
 
 ## 中文索引
 
+- 12 月 26 日合入三摄、三麦、扬声器 V9、亮屏优化和 DP 外接显示相关适配。各项[实测范围](docs/zh-CN.md#2026-12-26-更新)分开记录，DP 和联合构建待实机验收。
 - 12 月 25 日：补充中英文启动链、分区与镜像格式。
 - 12 月 24 日：原生 s2idle、RTC、双 PHY OTG、UFS MCQ、165 Hz 显示修正、Android 容器内核选项、文件系统及 PCM40 采样修正。
 - 12 月 22–23 日：7.4 正式版、独立 U-Boot 源码移植、显示管线与传感器集成。

@@ -1,0 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/* Standalone wiring check. The paired volume also contains the dual DSI panel. */
+#include "kaanapali-honor-ylp-w00-ss.dts"
+#include "honor-ylp-w00-dp.dtsi"

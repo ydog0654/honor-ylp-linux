@@ -15,36 +15,42 @@ and personal desktop. There is no flashable image. Keep the base DTB off
 a working tablet. See [boot and partition formats](docs/boot-layout.md)
 for the integrated system and how the artifacts relate to one another.
 
-## Current hardware status (2026-12-25)
+## Current hardware status (2026-12-26)
 
-The integrated NixOS system on one YLP-W00 VB supports daily desktop use.
-Highlights include:
+These results come from several NixOS builds on one YLP-W00 VB.
+**The combined build has only been checked offline.**
 
 - Native UFS boot, MCQ and hardware-accelerated Wayland at 3200 × 2136,
   120/165 Hz.
-- Touch, Pogo keyboard and touchpad, wireless, speaker playback,
-  stereo recording and hardware video decoding.
+- Touch, Pogo keyboard and touchpad, wireless and hardware video decoding.
+- [Three cameras](docs/hardware.md#cameras) delivered RAW frames, software
+  ISP output and PipeWire video. The main camera passed an autofocus scan.
+  GNOME Snapshot previewed the front camera. The flash stays disabled
+  and the software ISP uses an uncalibrated profile.
+- [Three microphones and six speakers](docs/hardware.md#audio). Voice
+  enhancement runs on request. The integrated desktop enables the V9
+  speaker effect by default. Listening tests covered low volume.
 - [Earlier touchscreen startup and adaptive backlight](docs/hardware.md#desktop-startup).
-  On the latest measured boot, touch input was ready before the login shell.
+  On the December 25 test boot, touch input was ready before the login shell.
 - USB-C dual role, including 480 Mbps NCM peripheral and 5 Gbps Host
   mass storage (negotiated USB link rate, not disk throughput).
 - Battery-only s2idle wake, including an overnight 7 h 15 min run with
   83% → 81% indicated charge (about **135 mW** estimated average).
-- An owner-reported successful Droidloom test on the integrated system.
+- [Screen-on power measurements and HEVC tests](docs/hardware.md#screen-on-power-and-video)
+  with Droidloom. A temporary Codec2 build passed the 8-bit and 10-bit
+  output comparisons. The original service remains the default.
 
-These are integrated-device results, not tests of the public base DTB.
-The [current hardware status and evidence](docs/hardware.md) are the
-authoritative reference for working, partially validated and remaining
-features. Camera, three-microphone processing and external DisplayPort
-are not complete. Sleep reliability and display artifacts remain under
-observation.
+**[DisplayPort Alt Mode](docs/hardware.md#displayport-alt-mode) is implemented
+and awaits hardware testing.** See [hardware status](docs/hardware.md) for
+the test conditions, open issues and details of each build.
 
 ## What the source includes
 
 | Area | Status |
 | --- | --- |
-| Kernel and board | [82 patches](kernel/series) and [21 board files](board/). A clean replay matched [477 source digests](kernel/files.sha256). [Sleep diagnostics](docs/build.md#sleep-diagnostics) are optional. |
+| Kernel and board | [Ordered patches](kernel/series), [board files](board/) and [source checksums](kernel/files.sha256). See the [patch guide](docs/sources.md) for revisions and replay results. [Sleep diagnostics](docs/build.md#sleep-diagnostics) are optional. |
 | USB and storage | [Optional device trees](docs/integration.md#native-usb-rtc-and-ufs) for PMIC RTC, UCSI, dual-PHY OTG and UFS MCQ. Use the corresponding kernel and tree together. |
+| Camera and audio | [Build the optional profile](docs/build.md#joint-camera-and-audio-checks) or test [media components](nixos/media/) on the host. These include the camera utility, three-microphone processing, the V9 speaker filter and MM3/MM5 topology source. |
 | Desktop power management | [Optional NixOS sources](nixos/desktop/) use standard systemd suspend with a single `freeze` target. The separate [PCM40 sleep client](kernel/pcm40/) requires the integrated sound card driver. The minimal example leaves both disabled. |
 | Android container prerequisites | The [optional ARM64 profile](docs/build.md#droidloom-on-arm64) includes Binder, PSI, DMA-BUF heaps, filesystem and network prerequisites. |
 | U-Boot | [Five patches](u-boot/README.md) reproduce 68 port files. The board ELF links and the in-memory read test passes. The tablet uses a separate integration. |
@@ -65,7 +71,7 @@ observation.
 
 | Directory | Contents |
 | --- | --- |
-| [board](board/) | Base DTS, PMIC and PHY wiring, optional radio and audio fragments |
+| [board](board/) | Base DTS, PMIC and PHY wiring, optional radio, audio, camera and DisplayPort fragments |
 | [kernel](kernel/) | [Ordered patches](kernel/series), preview configuration, [source checksums](kernel/files.sha256) and [credits](kernel/CREDITS) |
 | [u-boot](u-boot/) | Board patches, defconfig, AArch64 ELF build and mock read test |
 | [pogo](pogo/) | UART relay client, UHID keyboard and touchpad, cover and display handling |

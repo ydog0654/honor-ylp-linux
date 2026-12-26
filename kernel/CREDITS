@@ -169,3 +169,183 @@ drm/msm/dsi: fix AHB clock staying enabled across suspend
 Source: Linux 5d803e18119669a0bf4dcba88c6ff11f89a58831
 Link: https://github.com/torvalds/linux/commit/5d803e18119669a0bf4dcba88c6ff11f89a58831
 Patch 0069 adapts the header context to preserve YLP supply tracking.
+
+Camera backports in 0084 (original contributions, with contact details omitted)
+
+Hangxiang Ma
+dt-bindings: phy: qcom,x1e80100-csi2-phy: Add Kaanapali CSI2 PHY
+Source: Linux 846aacbf8322a2e395dcadbfb866ba500bb4358c
+Reviewed-by: Bryan O'Donoghue
+Acked-by: Krzysztof Kozlowski
+Signed-off-by: Hangxiang Ma
+Signed-off-by: Vinod Koul
+
+Hangxiang Ma
+phy: qcom-mipi-csi2: Parametrise the common status register offset
+Source: Linux 478577f3db4a929c5a68a79828cb607feb6acfd6
+Reviewed-by: Bryan O'Donoghue
+Reviewed-by: Abel Vesa
+Signed-off-by: Hangxiang Ma
+Signed-off-by: Vinod Koul
+
+Hangxiang Ma
+phy: qcom-mipi-csi2: Add Kaanapali support
+Source: Linux 00926bc50707312038be9a2c8035198f6a868260
+Reviewed-by: Bryan O'Donoghue
+Reviewed-by: Abel Vesa
+Signed-off-by: Hangxiang Ma
+Signed-off-by: Vinod Koul
+
+Hangxiang Ma
+media: dt-bindings: Add CAMSS device for Kaanapali
+Source: Linux 9676266fcb3e39602b86b35e5500d92404a0cfba
+Reviewed-by: Bryan O'Donoghue
+Reviewed-by: Rob Herring (Arm)
+Signed-off-by: Hangxiang Ma
+Signed-off-by: Bryan O'Donoghue
+
+Hangxiang Ma
+arm64: dts: qcom: kaanapali: Add CAMSS and CSIPHY block definitions
+Source: Linux 3810c7556340dcf8d7b6a0bd61b98f846c86fafd
+Reviewed-by: Konrad Dybcio
+Reviewed-by: Abel Vesa
+Signed-off-by: Hangxiang Ma
+Signed-off-by: Bjorn Andersson
+
+Hangxiang Ma
+arm64: dts: qcom: kaanapali: Add CCI controller nodes
+Source: Linux d513c05149ce11cea79b3d9d0dcd3729ea6a9848
+Reviewed-by: Vladimir Zapolskiy
+Acked-by: Konrad Dybcio
+Reviewed-by: Abel Vesa
+Reviewed-by: Loic Poulain
+Signed-off-by: Hangxiang Ma
+Signed-off-by: Bjorn Andersson
+
+Hangxiang Ma
+arm64: dts: qcom: kaanapali: Add camera MCLK pinctrl
+Source: Linux c7ee50e7cb9e9005f034f4890261bcaeb5f7de11
+Reviewed-by: Konrad Dybcio
+Reviewed-by: Vladimir Zapolskiy
+Signed-off-by: Hangxiang Ma
+Signed-off-by: Bjorn Andersson
+
+Robert Ijtsma
+media: qcom: camss: csid: release parent device on power-on failure
+Source: Linux e7c03fedf123a1c36d3bf031cfdac5f5442f9d85
+Reviewed-by: Loic Poulain
+Reviewed-by: Bryan O'Donoghue
+Signed-off-by: Robert Ijtsma
+Signed-off-by: Bryan O'Donoghue
+
+Robert Ijtsma
+media: qcom: camss: vfe: destroy mutexes after unregistering entities
+Source: Linux 219cdb69090cee4ec6f9eacd315925b17f04e8b0
+Reviewed-by: Loic Poulain
+Reviewed-by: Bryan O'Donoghue
+Signed-off-by: Robert Ijtsma
+Signed-off-by: Bryan O'Donoghue
+
+Bryan O'Donoghue
+media: qcom: camss: Fix CSID to VFE routing for non ISPIF platforms
+Source: Linux 4425733e3521f617d9bf6882c4047df3fd508fb1
+Signed-off-by: Bryan O'Donoghue
+Reviewed-by: Loic Poulain
+Reviewed-by: Gjorgji Rosikopulos
+Reviewed-by: Vladimir Zapolskiy
+Signed-off-by: Bryan O'Donoghue
+
+Atanas Filipov
+media: qcom: camss: factor out the VFE minimum clock rate
+Source: Linux 6f40b979d8e54aed68d71cfd08d1eafb98751433
+Signed-off-by: Atanas Filipov
+Reviewed-by: Bryan O'Donoghue
+Reviewed-by: Loic Poulain
+Tested-by: Gjorgji Rosikopulos
+Signed-off-by: Bryan O'Donoghue
+
+Atanas Filipov
+media: qcom: camss: clamp VFE clock rates to the highest level
+Source: Linux 546e9ba0862589c726571703b95f5c8c5d9d25d8
+Signed-off-by: Atanas Filipov
+Reviewed-by: Loic Poulain
+Tested-by: Gjorgji Rosikopulos
+Signed-off-by: Bryan O'Donoghue
+Signed-off-by: Bryan O'Donoghue
+
+Atanas Filipov
+media: qcom: camss: share VFE clock sources by the highest rate
+Source: Linux b3c9799138d8b822b49fee12dce25a6a605ffb5c
+Suggested-by: Bryan O'Donoghue
+Signed-off-by: Atanas Filipov
+Reviewed-by: Loic Poulain
+Tested-by: Gjorgji Rosikopulos
+Signed-off-by: Bryan O'Donoghue
+Signed-off-by: Bryan O'Donoghue
+
+Bryan O'Donoghue
+media: qcom: camss: Introduce CPU latency QoS during streaming
+Source: Linux b2aa42597d06aabfe1b1208a45a20d718a24e6e0
+Signed-off-by: Bryan O'Donoghue
+Reviewed-by: Loic Poulain
+Tested-by: Gjorgji Rosikopulos
+Signed-off-by: Bryan O'Donoghue
+
+Hangxiang Ma
+media: qcom: camss: Add addr_update hooks and guard CSID reg_update
+Source: Linux 5baf6b62a891b8252bf8ac0155816ef99d434fcc
+Reviewed-by: Bryan O'Donoghue
+Reviewed-by: Loic Poulain
+Signed-off-by: Hangxiang Ma
+Signed-off-by: Bryan O'Donoghue
+
+Hangxiang Ma
+media: qcom: camss: Add Kaanapali compatible
+Source: Linux 0e78a1ec067877980cbb7a643c91c414e234a35e
+Reviewed-by: Bryan O'Donoghue
+Reviewed-by: Loic Poulain
+Signed-off-by: Hangxiang Ma
+Signed-off-by: Bryan O'Donoghue
+
+Hangxiang Ma
+media: qcom: camss: Add PM clock definitions for Kaanapali
+Source: Linux f072ecea36b8a5469dc6b585b8cd297777f3b957
+Reviewed-by: Bryan O'Donoghue
+Signed-off-by: Hangxiang Ma
+Signed-off-by: Bryan O'Donoghue
+
+Vladimir Zapolskiy
+media: qcom: camss: Allow CSI2 PHY devices without CSIPHY resources
+Source: Linux c2df446dddb0edbe487acb198881d21a34b058b7
+Reviewed-by: Bryan O'Donoghue
+Reviewed-by: Loic Poulain
+Reviewed-by: Frank Li
+Signed-off-by: Vladimir Zapolskiy
+Signed-off-by: Hangxiang Ma
+Signed-off-by: Bryan O'Donoghue
+
+Hangxiang Ma
+media: qcom: camss: csid: Add support for CSID 1080
+Source: Linux 49f1b6431cc9dd5816e01e2d463bc83a24b5f2e5
+Reviewed-by: Bryan O'Donoghue
+Co-developed-by: Atiya Kailany
+Signed-off-by: Atiya Kailany
+Signed-off-by: Hangxiang Ma
+Signed-off-by: Bryan O'Donoghue
+
+Hangxiang Ma
+media: qcom: camss: vfe: Add support for VFE 1080
+Source: Linux 63bb1037ec6e6e531d764802fad168cd06bfdb8b
+Reviewed-by: Bryan O'Donoghue
+Tested-by: Nihal Kumar Gupta
+Co-developed-by: Atiya Kailany
+Signed-off-by: Atiya Kailany
+Signed-off-by: Hangxiang Ma
+Signed-off-by: Bryan O'Donoghue
+
+Hangxiang Ma
+media: qcom: camss: tpg: Add support for v2.4.0 TPG
+Source: Linux 4f1d0c235f121046fb1dea61d8a5dd66963deaf5
+Reviewed-by: Bryan O'Donoghue
+Signed-off-by: Hangxiang Ma
+Signed-off-by: Bryan O'Donoghue

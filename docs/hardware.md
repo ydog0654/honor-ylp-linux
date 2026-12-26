@@ -2,38 +2,132 @@
 
 [Overview](../README.md) · [Getting started](getting-started.md) · [Build scope](build.md) · [Integration](integration.md) · [Patch guide](sources.md) · [中文历史回执](history.zh-CN.md)
 
-## Latest integrated daily-use results (2026-12-25)
+<a id="latest-integrated-daily-use-results-2026-12-25"></a>
 
-This is the current hardware-status reference for the integrated
-YLP-W00 VB system. The public source preview has offline verification only.
-Results below refer to one device, with the appropriate private
-boot integration, device tree, firmware, modules and userspace.
+## Integrated system status (2026-12-26)
+
+**The combined build and the public source preview have offline coverage
+only.** Each hardware result below comes from a specific build on one
+YLP-W00 VB with its own boot integration, device tree, firmware, modules
+and userspace. The [source guide](sources.md) identifies what is public.
 
 | Area | Observed on the integrated device | Remaining limits |
 | --- | --- | --- |
 | Boot and storage | NixOS from UFS; MCQ and post-suspend storage recovery. | Public preview is not a deployable boot image; separate public U-Boot ELF not boot-tested. |
 | Display and GPU | Native dual-DSI 3200 × 2136 at 120/165 Hz and hardware-accelerated Wayland. | [165 Hz fix](#165-hz-peak-bandwidth) followed by no further artifacts reported in daily use; root cause and long-term reliability not established. |
-| Touch and Pogo | Touchscreen, keyboard and touchpad function. | Escape does not respond; separate pen pressure/hover not supported. |
+| Touch and Pogo | Touchscreen, keyboard and touchpad work. The live keymap now maps the Pogo Esc scan to Escape and preserves Back. | Physical Esc after the remap and Android app delivery await testing. Pen pressure and hover are unsupported. |
 | Wi-Fi, Bluetooth and sensors | Wireless traffic, Bluetooth and motion/light sensing demonstrated. | Reconnection and automatic brightness not fully validated; desktop auto-rotation not implemented. |
-| Audio and media | Speaker playback, stereo microphone capture and hardware video decode demonstrated on earlier integrated builds. | Capture level, third microphone, spatial noise reduction, general analog headset route, and latest PCM40 recovery behavior. |
-| USB-C | NCM peripheral at 480 Mbps; USB 3.0 storage enumerated at 5000 Mbps, partitions/labels visible and mounted. | USB 2 path error at insertion; USB 2-only Host, both orientations, reconnect/role changes and 10 Gbps not fully validated. No DP Alt Mode. |
+| [Audio](#audio) | Three-channel capture, on-demand speech processing and V9 speaker playback at low volume. | Array synchronization, calibrated audio, analog headsets and PCM40 recovery after a temperature-read rejection. |
+| USB-C | NCM peripheral at 480 Mbps. USB 3.0 storage mounted at a negotiated link rate of 5 Gbps. | An insertion produced a USB 2 path error. USB 2-only Host, both orientations, role changes and 10 Gbps await further testing. |
+| [DisplayPort Alt Mode](#displayport-alt-mode) | Implemented and checked offline. | No on-device negotiation, external picture or sound verified. |
 | Power and suspend | [Battery-only wake](#battery-only-resume) and overnight suspend succeeded; about 135 mW average estimated from the battery gauge. | Exact wake failure mechanism, deep-resource state and repeatability remain open. Peak charge negotiation not characterized. |
-| Android apps | Owner confirmed an integrated Droidloom test passed. | Android userspace not packaged here; GPU/media coverage and resident power not independently measured. |
-| Cameras | No working capture pipeline established. | Front/rear/macro cameras and flash remain development work. |
+| [Android apps and video](#screen-on-power-and-video) | Droidloom ran on the tablet. A temporary Codec2 build delivered HEVC 8-bit and 10-bit frames matching reference samples. | Surface output, HDR, application decoder selection and net power savings remain unverified. |
+| [Cameras](#cameras) | Three RAW streams tested separately, main autofocus, CPU software ISP and PipeWire. GNOME Snapshot previewed the front camera. | Flash disabled. Uncalibrated ISP. No saved-photo, image-quality or long-run test. |
 | Backlight efficiency | Manual brightness and [Medium CABL](integration.md#optional-desktop-sources) demonstrated. | Savings vary with content. Brightness restoration across different saved levels needs further testing. |
 
-The latest recorded daily kernel is Linux 7.4, port revision
-`d9832d7e8`, with the 165 Hz peak-bandwidth change and matching board
-tree and modules. It also includes ARM64 BPF JIT, IPv4/IPv6 policy
-routing, socket diagnostics and BPF traffic control. The USB number above
-is the negotiated link rate, not measured transfer throughput; no Gen 2
-test device was available.
+### Combined candidate checked offline
+
+The [paired revisions](sources.md) produced the same 64 MiB recovery
+volume on the integration branch and on main. A readback of the local
+ext4 file matched all four payloads. The compressed initramfs used
+33,076,417 bytes of its 32 MiB limit. It contains the V9-tested PCM40
+module and the updated FastRPC, T174 and QSH modules. The microphone
+graph and the graph with optional DP audio both specify three capture
+channels. The latter adds two playback channels.
+
+The desktop delta preserves the camera configuration and V9 Standard.
+It changes the capture rules, combined UCM profile and suspend check.
+A simulated transfer covered seven paths. No hardware commands ran.
+These results do not demonstrate that the combined system boots or that
+the external display works.
+
+## Subsystem tests
+
+The following runs used separate Linux 7.4 builds on 2026-12-26. The short
+revisions identify the Linux port used for each test. They do not identify
+the combined source revision.
+
+### Cameras
+
+On `43ab6615b`, each sensor delivered four consecutive packed RAW10
+frames. CPU SoftISP produced four RGB888 frames per sensor. PipeWire
+then delivered four 640 × 480 RGBA frames per sensor and end of stream.
+
+| Sensor | RAW10 | Software ISP |
+| --- | --- | --- |
+| OV08X40 front | 1920 × 1200 | 1280 × 800 |
+| OV13B10 main | 4208 × 3120 | 1280 × 960 |
+| SC202CS macro | 1600 × 1200 | 1280 × 960 |
+
+The GT9772 actuator completed a 12-step contrast autofocus scan on the
+main camera. Switching from macro back to main yielded 16 more frames.
+A competing capture request returned `EBUSY`. The monitored resources
+returned to baseline after each stage. One early PHY initialization
+error was logged before all three paths bound and streamed.
+
+GNOME Snapshot 51.0 previewed the front camera. The test observed 72
+Wayland buffer submissions. It did not save a photo or switch between
+cameras inside Snapshot. Libcamera 0.8.0 used its uncalibrated software
+ISP profile for all three sensors. Color accuracy, manual color
+temperature and operation across suspend remain open. The PMH0101 flash
+controller and lamp nodes stayed disabled.
+
+### Audio
+
+**Microphones.** On `4cbac876a`, one 18-second recording at 48 kHz
+produced 864,000 frames of three-channel signed 16-bit audio. The
+on-demand speech processor combines a three-channel mask, RNNoise and
+automatic gain control. On the same recording, enabling gain control
+raised the selected louder and quieter speech windows by 22.50 and
+23.36 dB respectively. It left both quiet end windows at unity gain.
+These are level changes. They do not measure noise rejection or prove
+physical synchronization, microphone positions or beamforming. Normal
+recording does not start the processor.
+
+**Speakers.** On `d9832d7e8`, the six-speaker output passed left/right
+checks and a low-volume comparison with the effect off, V8 and V9.
+Mode changes, mute and short-stream cleanup worked. One USB-connected
+suspend resumed with V9 active. The integrated desktop subsequently
+switched the default to V9 Standard, retaining the existing limits and
+protection. A virtual sink verified the new default. Its first physical
+playback after boot, individual speaker response and high-volume
+performance remain unverified.
+
+### Screen-on power and video
+
+The `0fb95fce1` build reduced redundant Pogo, touch and sensor work and
+updated how the GPU releases a temporary frequency request. The display
+ran at 165 Hz with Medium CABL and backlight level 442. Over three
+120-second static windows, estimated system power averaged 3.660 W with
+Droidloom stopped, 3.884 W with it resident and 3.715 W after stopping
+it. The estimate subtracts signed battery charging power from USB input.
+Wi-Fi traffic varied and the difference was within the observed scatter.
+There was no matched comparison against the previous kernel. No net
+power saving or isolated container cost has been established.
+
+A temporary Codec2 service built for Droidloom 0.1.0-73 decoded two
+320 × 240 HEVC clips through Iris. With explicit ByteBuffer output,
+all 460,800 YUV samples per clip matched the reference over four frames
+each, using NV12 for Main and P010 for Main 10. Both reached end of
+stream. The test restored the original service. It did not establish
+Surface or HDR output, nor a change in how often apps use the decoder.
+
+### DisplayPort Alt Mode
+
+**Implemented, pending hardware verification.** The integrated path
+connects Type-C mode notifications, lane switching and hot-plug events
+to MSM DRM. It targets DisplayPort 1.2 SST up to HBR2, with a separate
+stereo playback route. Offline checks covered the code and device tree.
+A real sink is still needed to verify orientation, EDID, link training,
+video alongside the internal panel, audio, USB coexistence, unplug and
+suspend recovery. The earlier 5 Gbps USB test did not exercise DP.
 
 ### Desktop startup
 
-On 2026-12-25 the integrated kernel booted with detailed sleep statistics
-disabled. The image readback, kernel configuration and 37 modules matched
-the build. The earlier overnight power measurement used a different build.
+On 2026-12-25 the integrated kernel `d9832d7e8` booted with detailed
+sleep statistics disabled. The image readback, kernel configuration and
+37 modules matched the build. The earlier overnight power measurement
+used a different build.
 
 An unrelated network service delayed the graphical target on a previous
 boot. Touch started streaming at 17.46 s. With the revised dependencies,
@@ -55,8 +149,9 @@ manifest in the initramfs. The integrated system booted, the running module
 Build ID matched the supplied module, and the YLPSpk40 sound card registered
 with no latched fault. No playback or failure was deliberately triggered.
 The [sampling and recovery changes](integration.md#optional-desktop-sources)
-have offline coverage; the new build's actual speaker playback and response
-to a naturally occurring temperature-read rejection remain to be validated.
+have offline coverage. The [later V9 run](#audio) exercised playback on
+a different build. Recovery from a naturally occurring temperature-read
+rejection remains unverified.
 
 The following sections retain individual historical test results. A limitation
 reported in an earlier snapshot should be read in the context of that build,
@@ -126,7 +221,7 @@ Earlier integrated builds also returned from two USB-connected cycles.
 The power key and RTC runs recorded 82.190066 s and 74.999254 s of APSS
 residency respectively. Those builds used an earlier userspace writer.
 The dual-PHY peripheral connected at 480 Mbps in either orientation.
-The [later Host test](#latest-integrated-daily-use-results-2026-12-25)
+The [later Host test](#integrated-system-status-2026-12-26)
 established 5 Gbps mass-storage enumeration.
 
 ## Dual DSI display
@@ -258,11 +353,9 @@ a deepest-state return. The optional SoCCP `0x0f` notification stayed off.
   subsequent timing, pipe-ownership and peak-bandwidth fixes improved the
   situation; no further artifact was reported in the latest daily observation.
   The exact cause and long-term reliability are not proven.
-- **Microphone level.** Two six-second recordings produced the expected byte
-  count. Speech remained quiet or unclear. The next comparison is routing,
-  gain and channel mapping. The sample count alone cannot establish voice
-  quality. Third-microphone routing and spatial noise reduction remain open.
-  Recordings were discarded.
+- **Microphone level.** Two six-second stereo recordings produced the
+  expected byte count but quiet or unclear speech. The [subsequent
+  three-channel test](#audio) measured voice gain on a separate build.
 
 ## Other limits
 
@@ -273,10 +366,8 @@ validated fallback. There was no destructive error injection or extended
 stress soak. The overnight battery observation above is separate from
 the historical fifth-run measurements.
 
-The current integration does not provide a camera pipeline, independent
-pen pressure or hover, automatic desktop rotation, a general analog headset
-route, DisplayPort Alt Mode or a complete Linux-controlled fast-charge policy.
-The owner observed different charging power using different chargers at
-roughly 80% charge; peak fast-charge capability has not been characterized.
-Content-adaptive backlight remains a future optimization.
-Iris handles memory-to-memory video and does not establish camera support.
+The current integration lacks independent pen pressure and hover, automatic
+desktop rotation, a general analog headset route and a complete Linux
+fast-charge policy. The owner observed different charging power using
+different chargers at roughly 80% charge. Peak charging power remains
+uncharacterized.

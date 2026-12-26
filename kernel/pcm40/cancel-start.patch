@@ -1,0 +1,51 @@
+Subject: [PATCH] ASoC: ylp-pcm40: Recheck playback before VA and PA activation
+
+Recheck the existing playback gate after IV setup, reset settling, ID
+and defaults verification. Keep the current rollback owner for every
+attempted transition. Never interrupt a chip_on sequence halfway through.
+
+--- a/sequence.h
++++ b/sequence.h
+@@ -237,0 +238,13 @@
++static bool cancel36;
++
++/* Only the playback worker records a clean cancellation. A failed hardware
++ * operation still wins over a concurrent STOP.
++ */
++static int check_start16(void)
++{
++	if (requested36())
++		return 0;
++	cancel36 = true;
++	return -ECANCELED;
++}
++
+@@ -260,0 +274,2 @@
++	/* The shared reset may have slept through STOP or suspend. */
++	TRY(check_start16());
+@@ -276,0 +292 @@
++	TRY(check_start16());
+@@ -300,0 +317,2 @@
++	/* Until chip_on, stop16 verifies idle without issuing a live stop. */
++	TRY(check_start16());
+@@ -604 +621,0 @@
+-static bool cancel36;
+@@ -606,4 +623 @@
+-	if (!requested36()) { \
+-		cancel36 = true; \
+-		return -ECANCELED; \
+-	} \
++	TRY(check_start16()); \
+@@ -611,0 +626,8 @@
++
++static int enable_va16(void)
++{
++	/* A partial pinctrl transition still needs the idle path. */
++	state.va = true;
++	return va16(true);
++}
++
+@@ -633,2 +655 @@
+-	s->va = true;
+-	PHASE(va16(true));
++	START_PHASE(enable_va16());

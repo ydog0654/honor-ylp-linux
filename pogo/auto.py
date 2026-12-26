@@ -101,6 +101,15 @@ class Inputs:
         self.cover = self.high = self.live_high = None
         self.next = 0
 
+    def poll_timeout(self, s, c):
+        # While the stock relay masks the contact IRQ, the heartbeat owns
+        # removal. Endpoint still polls UART/UHID and clips protocol timers.
+        if (c.get('stock') and c['irq_masked'] and s.verified and s.connected
+                and s.interactive and not s.monitor.asleep
+                and s.monitor.beat is not None and s.pending is None):
+            return max(0, self.next - now())
+        return 5
+
     def update(self, s, c, stamp):
         if c.get('timeout'):
             raise TimeoutError('OEM handshake state 8')
@@ -177,8 +186,11 @@ def attachment(inputs, relay, uhid):
         controller.event(CONNECTED)
         s = controller.endpoint.session
         reported = set()
-        while inputs.update(s, read_counts(), now()):
-            controller.step(5)
+        while True:
+            counts = read_counts()
+            if not inputs.update(s, counts, now()):
+                break
+            controller.step(inputs.poll_timeout(s, counts))
             if not linked and s.connected and s.ready and s.monitor.check is None:
                 confirm_event('linked')
                 s.verified = linked = True

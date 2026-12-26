@@ -3,15 +3,17 @@
 This collection has no single repository-wide license. Keep the original
 notices, copyright lines and SPDX identifiers with each file.
 
-* **board/** — Twenty DTS, DTSI and overlay files specify BSD-3-Clause.
+* **board/** — See the SPDX tag on each device tree file. Most specify
+  BSD-3-Clause. Some camera descriptions use GPL-2.0-only. The microphone
+  overlay offers GPL-2.0-only or BSD-2-Clause.
   `honor-ylp-w00-reserved.dtsi` has no standalone SPDX declaration.
   It is included as Linux board source under the kernel's default
   GPL-2.0-only terms. No separate BSD grant is asserted for that file.
 * **kernel/** — Apply patches under the terms of each affected Linux file.
   The upstream [COPYING](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/COPYING?h=v7.4)
   and LICENSES directory explain the kernel default and exceptions.
-  The separate PCM40 sleep client and the target of its registration patch
-  use GPL-2.0-only.
+  The separate PCM40 sleep client, registration target and the startup
+  cancellation patch for sequence.h use GPL-2.0-only.
   Preserve dual-license choices in bindings, BSD-3-Clause-Clear in wireless
   code and GPL version choices where specified. The config, series and
   checksums describe the build. [CREDITS](kernel/CREDITS) records original
@@ -26,7 +28,13 @@ notices, copyright lines and SPDX identifiers with each file.
 * **pogo/** — GPL-2.0-only as marked in the Python sources.
 * **tools/** — The preparation, build, DT check and test scripts specify
   GPL-2.0-only. The diagnostic helper has no separate license declaration.
-* **nixos/** — The USB compatibility module, its mock and test script,
+* **nixos/media/** — The microphone array, PipeWire bridge and voice
+  engine use [MIT](LICENSES/MIT). The speaker filter and its C tests use
+  [LGPL-2.1-or-later](LICENSES/LGPL-2.1). The session control, RAW camera
+  utility and standalone build expression use GPL-2.0-only. AudioReach
+  topology input uses BSD-3-Clause. External dependencies, including
+  the AudioReach macros, keep their own terms.
+* **Other nixos/ files** — The USB compatibility module, its mock and test script,
   the brightness test and the Python helpers and tests carrying SPDX
   identifiers specify GPL-2.0-only. Other files, including the desktop
   sleep policy and guard, carry no separate license declaration.

@@ -12,6 +12,15 @@
 
 [GNOME 亮度模块](../nixos/desktop/brightness.nix)默认启用 Medium 内容自适应背光（CABL），可用 `services.ylp-cabl.enable = false;` 关闭。集成系统在 165 Hz、亮度请求 1052/4095 的静态桌面实测整机节电 0.350 W（7.65%），机主未发现画面异常。收益随内容和亮度变化。最小预览系统不加载该桌面模块。
 
+### 2026-12-26 更新
+
+**本次联合构建只做了离线检查，尚未试启。** [联合内核与项目提交](sources.md)配对制卷，开发线和 main 的 64 MiB 卷逐字节一致，四项载荷与模拟队列通过。[公开构建](build.md#joint-camera-and-audio-checks)可选 `YLP_JOINT=1`，另提供[媒体组件源码](../nixos/media/)。 下列实测来自同一台平板上的不同专项版本。集成桌面用到的固件、校准和完整用户配置不随源码分发。
+
+- [三摄](hardware.md#cameras)均通过 RAW10 采集、CPU SoftISP 和 PipeWire 输出。主摄完成对比度自动对焦扫描，GNOME Snapshot 以前摄预览。未保存照片，软件 ISP 仍用未校准配置，闪光灯禁用。
+- [三麦与六扬声器](hardware.md#audio)分别通过 48 kHz 三路录音及弱声增益对照、低音量试听及一次插线休眠恢复。语音处理按需运行，未验证物理同步与阵列几何。集成桌面默认开启 V9，保留原有保护。默认开启后的首次实体输出仍待核验。
+- [亮屏与视频](hardware.md#screen-on-power-and-video)保留 165 Hz、CABL Medium 和原休眠策略。三段静态测量不足以证明净节电。Droidloom 0.1.0-73 临时 Codec2 修复通过 HEVC 8/10 位 ByteBuffer 逐样本比对，验收后恢复原服务。Surface 和 HDR 待验。
+- [USB-C DP Alt Mode](hardware.md#displayport-alt-mode)已实现并完成离线检查，外屏协商、画面、双声道音频、USB 共存、热插拔和休眠恢复均待实机验收。
+
 ### 2026-12-25 更新
 
 - 日用和专项调试共用一份内核源码。[默认构建](build.md#sleep-diagnostics)保留休眠结果、失败回传和供电保护，关闭详细采样。`YLP_TRACE=stats` 开启统计，`YLP_TRACE=1` 另加逐事件追踪。更换配置时请重新配对模块。
@@ -27,8 +36,7 @@
 - 拔线 s2idle 唤醒成功，过夜 7 小时 15 分钟掉电 2 个百分点，按约 49 Wh 名义容量估算平均 135 mW。
 - 机主确认集成版 Droidloom 实机测试通过。
 
-最新 PCM40 温度采样修复已确认模块加载及声卡注册；实际播放和自然故障恢复尚未单独验收。
-目前主要缺口仍为摄像头、第三麦克风及空间降噪、DP 外接显示；显示稳定性、睡眠重复性、USB 兼容性及其他限制见[统一硬件状态与实测证据](hardware.md#latest-integrated-daily-use-results-2026-12-25)。
+PCM40 在温度读取被拒后的自然恢复、显示稳定性、睡眠重复性和 USB 兼容性仍待观察。详见[硬件状态与实测证据](hardware.md)。
 
 ## 从哪里开始
 

@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Use only with AP ownership of SE8, GPIO7 and PHY4. No AON client. */
+#include <dt-bindings/clock/qcom,kaanapali-cambistmclkcc.h>
+#include <dt-bindings/clock/qcom,kaanapali-camcc.h>
+
+/* The combined test graph includes the rear layer first. */
+&camcc {
+	/delete-property/ protected-clocks;
+};
+
+&cambistmclkcc {
+	status = "okay";
+};
+
+&apps_rsc {
+	regulators-0 {
+		l6b: ldo6 {
+			regulator-name = "pmh0101_l6";
+			regulator-min-microvolt = <2860000>;
+			regulator-max-microvolt = <2860000>;
+			regulator-allow-set-load;
+			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM RPMH_REGULATOR_MODE_AUTO>;
+		};
+
+		l11b: ldo11 {
+			regulator-name = "pmh0101_l11";
+			regulator-min-microvolt = <1130000>;
+			regulator-max-microvolt = <1130000>;
+			regulator-allow-set-load;
+			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM RPMH_REGULATOR_MODE_AUTO>;
+		};
+	};
+
+	regulators-2 {
+		l2f: ldo2 {
+			regulator-name = "pmh0110_f_l2";
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1200000>;
+			regulator-allow-set-load;
+			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM RPMH_REGULATOR_MODE_AUTO>;
+		};
+	};
+};
+
+&ylp_l3d {
+	regulator-allow-set-load;
+	regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM RPMH_REGULATOR_MODE_AUTO>;
+};
+
+&tlmm {
+	front_reset: front-reset-state {
+		pins = "gpio7";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		output-low;
+	};
+
+	front_idle: front-idle-state {
+		reset-pins {
+			pins = "gpio7";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-pull-down;
+			output-low;
+		};
+
+		clock-pins {
+			pins = "gpio93";
+			function = "cam_asc_mclk4";
+			drive-strength = <4>;
+			bias-pull-down;
+		};
+	};
+
+	front_remote: front-remote-state {
+		pins = "gpio7";
+		function = "egpio";
+	};
+
+	front_bus_remote: front-bus-remote-state {
+		pins = "gpio0", "gpio1";
+		function = "egpio";
+	};
+
+	front_bus_idle: front-bus-idle-state {
+		pins = "gpio0", "gpio1";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		output-disable;
+	};
+};
+
+&cam_mclk4_default {
+	drive-strength = <4>;
+};
+
+&qup_i2c8_data_clk {
+	bias-pull-up = <2200>;
+};
+
+&i2c8 {
+	clock-frequency = <400000>;
+	pinctrl-names = "default", "idle", "sleep", "init";
+	pinctrl-0 = <&qup_i2c8_data_clk>;
+	pinctrl-1 = <&front_bus_idle>;
+	pinctrl-2 = <&front_bus_remote>;
+	pinctrl-3 = <>;
+	status = "okay";
+
+	front_camera: camera@36 {
+		compatible = "ovti,ov08x40";
+		reg = <0x36>;
+		/* SE8 does not supply the camera domain like the rear CCI buses. */
+		power-domains = <&camcc CAM_CC_TITAN_TOP_GDSC>;
+		clocks = <&cambistmclkcc CAM_BIST_MCLK_CC_MCLK4_CLK>;
+		assigned-clocks = <&cambistmclkcc CAM_BIST_MCLK_CC_MCLK4_CLK>;
+		assigned-clock-rates = <24000000>;
+		avdd-supply = <&l6b>;
+		dovdd-supply = <&l2f>;
+		dvdd-supply = <&l11b>;
+		reset-gpios = <&tlmm 7 GPIO_ACTIVE_LOW>;
+		pinctrl-names = "default", "idle", "sleep", "init";
+		pinctrl-0 = <&front_reset &cam_mclk4_default>;
+		pinctrl-1 = <&front_idle>;
+		pinctrl-2 = <&front_remote>;
+		pinctrl-3 = <>;
+		orientation = <0>;
+		rotation = <270>;
+
+		port {
+			front_out: endpoint {
+				remote-endpoint = <&phy4_in>;
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <500000000>;
+			};
+		};
+	};
+};
+
+&csiphy4 {
+	vdda-1p2-supply = <&l1d>;
+	vdda-0p9-supply = <&ylp_l3d>;
+	status = "okay";
+};
+
+&csiphy4_in_port {
+	phy4_in: endpoint {
+		data-lanes = <1 2 3 4>;
+		remote-endpoint = <&front_out>;
+	};
+};
+
+&csiphy4_out_port {
+	phy4_out: endpoint {
+		remote-endpoint = <&ylp_camss4_in>;
+	};
+};
+
+&camss_csiphy4_in_port {
+	ylp_camss4_in: endpoint {
+		data-lanes = <1 2 3 4>;
+		remote-endpoint = <&phy4_out>;
+	};
+};

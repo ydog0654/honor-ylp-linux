@@ -1,0 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include "kaanapali-honor-ylp-w00.dts"
+#include "honor-ylp-w00-camera.dtsi"
+#include "honor-ylp-w00-camera-front.dtsi"

@@ -1,0 +1,1564 @@
+diff --git a/include/sound/soc.h b/include/sound/soc.h
+index f6b98324f3464be64ca21cd3cdf3cc35dd2d4cc0..193e0452800e5a4e6e9548539d2ebd63e518fda2 100644
+--- a/include/sound/soc.h
++++ b/include/sound/soc.h
+@@ -796,6 +796,10 @@ struct snd_soc_dai_link {
+ 	/* Do not create a PCM for this DAI link (Backend link) */
+ 	unsigned int ignore:1;
+ 
++	/* One optional backend and its dependent topology frontends. */
++	unsigned int optional_codec:1;
++	unsigned int optional_tplg_failed:1;
++
+ #ifdef CONFIG_SND_SOC_TOPOLOGY
+ 	struct snd_soc_dobj dobj; /* For topology */
+ #endif
+diff --git a/sound/soc/codecs/hdmi-codec.c b/sound/soc/codecs/hdmi-codec.c
+index bc59da295370c416838c9d3cfee9dc9ec06c4f85..dea74d80be49bc11349372c88012b0987db7e426 100644
+--- a/sound/soc/codecs/hdmi-codec.c
++++ b/sound/soc/codecs/hdmi-codec.c
+@@ -1112,6 +1112,9 @@ static void hdmi_remove(struct snd_soc_component *component)
+ 	if (hcp->hcd.ops->hook_plugged_cb)
+ 		hcp->hcd.ops->hook_plugged_cb(component->dev->parent,
+ 					      hcp->hcd.data, NULL, NULL);
++
++	/* A new hook may report HPD before the next card installs its jack. */
++	hcp->jack = NULL;
+ }
+ 
+ static const struct snd_soc_component_driver hdmi_driver = {
+diff --git a/sound/soc/codecs/lpass-tx-macro.c b/sound/soc/codecs/lpass-tx-macro.c
+index f23d5ade6ddf9b161c599081a44e7422082e3e65..32d8e501e806e09a40990834244e65c0e419eb12 100644
+--- a/sound/soc/codecs/lpass-tx-macro.c
++++ b/sound/soc/codecs/lpass-tx-macro.c
+@@ -187,6 +187,10 @@
+ #define CDC_TX7_TX_PATH_SEC5		(0x07A4)
+ #define CDC_TX7_TX_PATH_SEC6		(0x07A8)
+ #define TX_MAX_OFFSET			(0x07A8)
++#define CDC_TXn_RESET_MASK		BIT(6)
++#define TX_DEC_STRIDE			0x80
++#define TX_AMIC_CTL			0x430
++#define TX_YLP_MAX_OFFSET		(0x838 + TX_DEC_STRIDE * 3)
+ 
+ #define TX_MACRO_RATES (SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000 |\
+ 			SNDRV_PCM_RATE_32000 | SNDRV_PCM_RATE_48000 |\
+@@ -279,7 +283,8 @@ struct tx_macro {
+ 	struct clk *dcodec;
+ 	struct clk *fsgen;
+ 	struct clk_hw hw;
+-	bool dec_active[NUM_DECIMATORS];
++	bool ylp_amic;
++	unsigned int ylp_active;
+ 	int tx_mclk_users;
+ 	bool bcs_enable;
+ 	int dec_mode[NUM_DECIMATORS];
+@@ -596,6 +601,55 @@ static bool tx_is_rw_register(struct device *dev, unsigned int reg)
+ 	return false;
+ }
+ 
++/*
++ * Kaanapali has a second register window per decimator. These are the
++ * YLP-W00 SWR AMIC settings, in power-up order. The final seven bytes
++ * are the board's TX macro adapt-tuning values. Do not cache the new
++ * registers: they must be programmed on the powered path before CLK_EN.
++ */
++static const struct {
++	u16 reg;
++	u8 value;
++} tx_ylp_amic_settings[] = {
++	{ 0x834, 0x59 }, { 0x838, 0x06 }, { CDC_TX0_TX_PATH_CFG0, 0x00 },
++	{ 0x800, 0x41 }, { TX_AMIC_CTL, 0x01 },
++	{ 0x810, 0x4c }, { 0x814, 0x1d }, { 0x818, 0x7c }, { 0x81c, 0x3c },
++	{ 0x820, 0x67 }, { 0x824, 0x16 }, { 0x828, 0x03 },
++};
++
++static bool tx_ylp_extra_register(unsigned int reg)
++{
++	unsigned int i, dec;
++
++	/* The normal and adapt windows each have eight 0x80-byte slots. */
++	if (reg < TX_AMIC_CTL + TX_DEC_STRIDE || reg > TX_YLP_MAX_OFFSET)
++		return false;
++
++	dec = (reg / TX_DEC_STRIDE) % NUM_DECIMATORS;
++	if (dec < TX_MACRO_DEC1 || dec > TX_MACRO_DEC3)
++		return false;
++
++	reg -= dec * TX_DEC_STRIDE;
++	if (reg < 0x800)
++		return reg == TX_AMIC_CTL;
++
++	for (i = 0; i < ARRAY_SIZE(tx_ylp_amic_settings); i++)
++		if (reg == tx_ylp_amic_settings[i].reg)
++			return true;
++
++	return false;
++}
++
++static bool tx_ylp_rw_register(struct device *dev, unsigned int reg)
++{
++	return tx_is_rw_register(dev, reg) || tx_ylp_extra_register(reg);
++}
++
++static bool tx_ylp_volatile_register(struct device *dev, unsigned int reg)
++{
++	return tx_is_volatile_register(dev, reg) || tx_ylp_extra_register(reg);
++}
++
+ static const struct regmap_config tx_regmap_config = {
+ 	.name = "tx_macro",
+ 	.reg_bits = 16,
+@@ -774,30 +828,6 @@ static void tx_macro_update_smic_sel_v9(struct snd_soc_component *component,
+ 	}
+ }
+ 
+-static void tx_macro_update_smic_sel_v9_2(struct snd_soc_component *component,
+-					  struct snd_soc_dapm_widget *widget,
+-					  struct tx_macro *tx, u16 mic_sel_reg,
+-					  unsigned int val)
+-{
+-	unsigned int dmic;
+-	u16 dmic_clk_reg;
+-
+-	if (widget->shift) {
+-		/* MSM DMIC */
+-		snd_soc_component_write_field(component, mic_sel_reg,
+-					      CDC_TXn_ADC_DMIC_SEL_MASK, 1);
+-
+-		dmic = TX_ADC_TO_DMIC(val);
+-		dmic_clk_reg = CDC_TX_TOP_CSR_SWR_DMICn_CTL(dmic);
+-		snd_soc_component_write_field(component, dmic_clk_reg,
+-					      CDC_TX_SWR_DMIC_CLK_SEL_MASK,
+-					      CDC_TX_SWR_MIC_CLK_DEFAULT);
+-	} else {
+-		snd_soc_component_write_field(component, mic_sel_reg,
+-					      CDC_TXn_ADC_DMIC_SEL_MASK, 0);
+-	}
+-}
+-
+ static int tx_macro_put_dec_enum(struct snd_kcontrol *kcontrol,
+ 				 struct snd_ctl_elem_value *ucontrol)
+ {
+@@ -843,15 +873,19 @@ static int tx_macro_put_dec_enum(struct snd_kcontrol *kcontrol,
+ 	}
+ 
+ 	if (val != 0) {
+-		if (widget->shift) /* MSM DMIC */
+-			snd_soc_component_write_field(component, mic_sel_reg,
+-						      CDC_TXn_ADC_DMIC_SEL_MASK, 1);
+-		else if (tx->data->ver <= LPASS_VER_9_0_0)
++		int ret;
++
++		/* v9.2 SWR inputs are all analog. MSM DMICs use shift 4. */
++		if (widget->shift || tx->data->ver > LPASS_VER_9_0_0) {
++			ret = snd_soc_component_write_field(component, mic_sel_reg,
++							    CDC_TXn_ADC_DMIC_SEL_MASK,
++							    !!widget->shift);
++			if (ret < 0)
++				return ret;
++		} else {
+ 			tx_macro_update_smic_sel_v9(component, widget, tx,
+ 						    mic_sel_reg, val);
+-		else
+-			tx_macro_update_smic_sel_v9_2(component, widget, tx,
+-						      mic_sel_reg, val);
++		}
+ 	}
+ 
+ 	return snd_soc_dapm_put_enum_double(kcontrol, ucontrol);
+@@ -915,6 +949,60 @@ static void tx_macro_mute_dec(struct tx_macro *tx, unsigned int decimator, bool
+ 				      CDC_TXn_PGA_MUTE_MASK, mute ? CDC_TXn_PGA_MUTE_MASK : 0);
+ }
+ 
++static int tx_ylp_amic_start(struct tx_macro *tx, unsigned int dec)
++{
++	unsigned int i, reg;
++	int ret;
++
++	if (!tx->ylp_amic || dec < TX_MACRO_DEC1 || dec > TX_MACRO_DEC3 ||
++	    tx->bcs_enable || tx->dec_mode[dec])
++		return 0;
++
++	ret = regmap_read(tx->regmap, CDC_TX_INP_MUX_ADC_MUXn_CFG1(dec), &reg);
++	if (ret)
++		return ret;
++	if ((reg & GENMASK(1, 0)) != SWR_MIC)
++		return 0;
++
++	/* POST_PMD also unwinds a partially configured path. */
++	tx->ylp_active |= BIT(dec);
++	usleep_range(5000, 5050);
++	for (i = 0; i < ARRAY_SIZE(tx_ylp_amic_settings); i++) {
++		reg = tx_ylp_amic_settings[i].reg + dec * TX_DEC_STRIDE;
++		ret = regmap_update_bits(tx->regmap, reg, 0xff, tx_ylp_amic_settings[i].value);
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++
++static int tx_ylp_amic_stop(struct tx_macro *tx, unsigned int dec)
++{
++	unsigned int ctl = CDC_TXn_TX_PATH_CTL(dec);
++	int ret, err;
++
++	/* Pulse the local reset only after the decimator clock is off. */
++	ret = regmap_update_bits(tx->regmap, ctl, CDC_TXn_CLK_EN_MASK, 0);
++	if (ret)
++		return ret;
++	ret = regmap_update_bits(tx->regmap, ctl, CDC_TXn_RESET_MASK, CDC_TXn_RESET_MASK);
++	err = regmap_update_bits(tx->regmap, ctl, CDC_TXn_RESET_MASK, 0);
++	if (!ret)
++		ret = err;
++	err = regmap_update_bits(tx->regmap, CDC_TXn_TX_PATH_CFG0(dec), CDC_TXn_ADC_MODE_MASK, 0);
++	if (!ret)
++		ret = err;
++	err = regmap_update_bits(tx->regmap, ctl, CDC_TXn_PGA_MUTE_MASK | CDC_TXn_PCM_RATE_MASK, 4);
++	if (!ret)
++		ret = err;
++	err = regmap_update_bits(tx->regmap, TX_AMIC_CTL + dec * TX_DEC_STRIDE, 0xff, 3);
++	if (!ret)
++		ret = err;
++	if (!ret)
++		tx->ylp_active &= ~BIT(dec);
++	return ret;
++}
++
+ static int tx_macro_enable_dec(struct snd_soc_dapm_widget *w,
+ 			       struct snd_kcontrol *kcontrol, int event)
+ {
+@@ -926,6 +1014,7 @@ static int tx_macro_enable_dec(struct snd_soc_dapm_widget *w,
+ 	int unmute_delay = TX_MACRO_DMIC_UNMUTE_DELAY_MS;
+ 	u16 adc_mux_reg, adc_reg, adc_n, dmic;
+ 	u16 dmic_clk_reg;
++	int ret;
+ 	struct tx_macro *tx = snd_soc_component_get_drvdata(component);
+ 
+ 	decimator = w->shift;
+@@ -936,6 +1025,12 @@ static int tx_macro_enable_dec(struct snd_soc_dapm_widget *w,
+ 
+ 	switch (event) {
+ 	case SND_SOC_DAPM_PRE_PMU:
++		if (tx->ylp_active & BIT(decimator)) {
++			/* Finish a failed power-down before the next power-up. */
++			ret = tx_ylp_amic_stop(tx, decimator);
++			if (ret)
++				return ret;
++		}
+ 		adc_mux_reg = CDC_TX_INP_MUX_ADC_MUXn_CFG1(decimator);
+ 		if (snd_soc_component_read(component, adc_mux_reg) & SWR_MIC) {
+ 			adc_reg = CDC_TX_INP_MUX_ADC_MUXn_CFG0(decimator);
+@@ -953,16 +1048,24 @@ static int tx_macro_enable_dec(struct snd_soc_dapm_widget *w,
+ 							CDC_TX_SWR_MIC_CLK_DEFAULT);
+ 			}
+ 		}
+-		snd_soc_component_write_field(component, dec_cfg_reg,
+-					      CDC_TXn_ADC_MODE_MASK,
+-					      tx->dec_mode[decimator]);
++		ret = snd_soc_component_write_field(component, dec_cfg_reg, CDC_TXn_ADC_MODE_MASK,
++						    tx->dec_mode[decimator]);
++		if (ret < 0)
++			return ret;
+ 		/* Enable TX PGA Mute */
+-		snd_soc_component_write_field(component, tx_vol_ctl_reg,
+-					      CDC_TXn_PGA_MUTE_MASK, 0x1);
++		ret = snd_soc_component_write_field(component, tx_vol_ctl_reg,
++						    CDC_TXn_PGA_MUTE_MASK, 1);
++		if (ret < 0)
++			return ret;
+ 		break;
+ 	case SND_SOC_DAPM_POST_PMU:
+-		snd_soc_component_write_field(component, tx_vol_ctl_reg,
+-					     CDC_TXn_CLK_EN_MASK, 0x1);
++		ret = tx_ylp_amic_start(tx, decimator);
++		if (ret)
++			return ret;
++		ret = snd_soc_component_write_field(component, tx_vol_ctl_reg,
++						    CDC_TXn_CLK_EN_MASK, 1);
++		if (ret < 0)
++			return ret;
+ 		if (!is_amic_enabled(component, tx, decimator)) {
+ 			snd_soc_component_update_bits(component, hpf_gate_reg, 0x01, 0x00);
+ 			/* Minimum 1 clk cycle delay is required as per HW spec */
+@@ -1057,6 +1160,8 @@ static int tx_macro_enable_dec(struct snd_soc_dapm_widget *w,
+ 		}
+ 		break;
+ 	case SND_SOC_DAPM_POST_PMD:
++		if (tx->ylp_active & BIT(decimator))
++			return tx_ylp_amic_stop(tx, decimator);
+ 		snd_soc_component_write_field(component, tx_vol_ctl_reg,
+ 					      CDC_TXn_CLK_EN_MASK, 0x0);
+ 		snd_soc_component_write_field(component, dec_cfg_reg,
+@@ -1169,10 +1274,14 @@ static int tx_macro_hw_params(struct snd_pcm_substream *substream,
+ 		return -EINVAL;
+ 	}
+ 
+-	for_each_set_bit(decimator, &tx->active_ch_mask[dai->id], TX_MACRO_DEC_MAX)
+-		snd_soc_component_update_bits(component, CDC_TXn_TX_PATH_CTL(decimator),
+-					      CDC_TXn_PCM_RATE_MASK,
+-					      tx_fs_rate);
++	for_each_set_bit(decimator, &tx->active_ch_mask[dai->id], TX_MACRO_DEC_MAX) {
++		int ret;
++
++		ret = snd_soc_component_update_bits(component, CDC_TXn_TX_PATH_CTL(decimator),
++						    CDC_TXn_PCM_RATE_MASK, tx_fs_rate);
++		if (ret < 0)
++			return ret;
++	}
+ 	return 0;
+ }
+ 
+@@ -1463,19 +1572,22 @@ static const struct snd_soc_dapm_widget tx_macro_dapm_widgets[] = {
+ 			   TX_MACRO_DEC1, 0,
+ 			   &tx_dec1_mux, tx_macro_enable_dec,
+ 			   SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMU |
+-			   SND_SOC_DAPM_PRE_PMD | SND_SOC_DAPM_POST_PMD),
++			   SND_SOC_DAPM_PRE_PMD | SND_SOC_DAPM_POST_PMD |
++			   SND_SOC_DAPM_CHECK_CAPTURE),
+ 
+ 	SND_SOC_DAPM_MUX_E("TX DEC2 MUX", SND_SOC_NOPM,
+ 			   TX_MACRO_DEC2, 0,
+ 			   &tx_dec2_mux, tx_macro_enable_dec,
+ 			   SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMU |
+-			   SND_SOC_DAPM_PRE_PMD | SND_SOC_DAPM_POST_PMD),
++			   SND_SOC_DAPM_PRE_PMD | SND_SOC_DAPM_POST_PMD |
++			   SND_SOC_DAPM_CHECK_CAPTURE),
+ 
+ 	SND_SOC_DAPM_MUX_E("TX DEC3 MUX", SND_SOC_NOPM,
+ 			   TX_MACRO_DEC3, 0,
+ 			   &tx_dec3_mux, tx_macro_enable_dec,
+ 			   SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMU |
+-			   SND_SOC_DAPM_PRE_PMD | SND_SOC_DAPM_POST_PMD),
++			   SND_SOC_DAPM_PRE_PMD | SND_SOC_DAPM_POST_PMD |
++			   SND_SOC_DAPM_CHECK_CAPTURE),
+ 
+ 	SND_SOC_DAPM_MUX_E("TX DEC4 MUX", SND_SOC_NOPM,
+ 			   TX_MACRO_DEC4, 0,
+@@ -2243,6 +2355,7 @@ static const struct snd_soc_component_driver tx_macro_component_drv = {
+ 
+ static int tx_macro_probe(struct platform_device *pdev)
+ {
++	struct regmap_config config = tx_regmap_config;
+ 	struct device *dev = &pdev->dev;
+ 	struct device_node *np = dev->of_node;
+ 	struct tx_macro *tx;
+@@ -2301,7 +2414,16 @@ static int tx_macro_probe(struct platform_device *pdev)
+ 		}
+ 	}
+ 
+-	tx->regmap = devm_regmap_init_mmio(dev, base, &tx_regmap_config);
++	if (of_machine_is_compatible("honor,ylp-w00") &&
++	    of_device_is_compatible(np, "qcom,kaanapali-lpass-tx-macro")) {
++		tx->ylp_amic = true;
++		config.max_register = TX_YLP_MAX_OFFSET;
++		config.writeable_reg = tx_ylp_rw_register;
++		config.readable_reg = tx_ylp_rw_register;
++		config.volatile_reg = tx_ylp_volatile_register;
++	}
++
++	tx->regmap = devm_regmap_init_mmio(dev, base, &config);
+ 	if (IS_ERR(tx->regmap)) {
+ 		ret = PTR_ERR(tx->regmap);
+ 		goto err;
+diff --git a/sound/soc/codecs/wcd-mbhc-v2.c b/sound/soc/codecs/wcd-mbhc-v2.c
+index 850be84d65cebe28133ebd945a21175eeb5b3805..7c3070f1847996a2efa9b997e9bd335d40ac9112 100644
+--- a/sound/soc/codecs/wcd-mbhc-v2.c
++++ b/sound/soc/codecs/wcd-mbhc-v2.c
+@@ -1622,9 +1622,10 @@ void wcd_mbhc_deinit(struct wcd_mbhc *mbhc)
+ 	free_irq(mbhc->intr_ids->mbhc_btn_press_intr, mbhc);
+ 	free_irq(mbhc->intr_ids->mbhc_sw_intr, mbhc);
+ 
+-	mutex_lock(&mbhc->lock);
+-	wcd_cancel_hs_detect_plug(mbhc,	&mbhc->correct_plug_swch);
++	/* This worker takes the lock and may queue more detection work. */
+ 	cancel_work_sync(&mbhc->mbhc_plug_detect_work);
++	mutex_lock(&mbhc->lock);
++	wcd_mbhc_cancel_pending_work(mbhc);
+ 	mutex_unlock(&mbhc->lock);
+ 
+ 	kfree(mbhc);
+diff --git a/sound/soc/codecs/wcd939x.c b/sound/soc/codecs/wcd939x.c
+index fce1f993ad0e3539d44c8976053906d3b263e190..055ab42da48963836e5cd5536c465300ea51ee5b 100644
+--- a/sound/soc/codecs/wcd939x.c
++++ b/sound/soc/codecs/wcd939x.c
+@@ -1059,6 +1059,26 @@ static int wcd939x_get_adc_mode(int val)
+ 	return ret;
+ }
+ 
++/* The TX clock is shared. Each active ADC takes one slot at the
++ * fastest active mode, up to the SoundWire clock limit. Exclude the
++ * transitioning slot from the saved set, including on a DAPM retry.
++ */
++static int wcd939x_tx_clk_rate(struct wcd939x_priv *wcd939x, int slot, int rate)
++{
++	int count = !!rate;
++	int i;
++
++	for (i = 0; i < TX_ADC_MAX; i++) {
++		if (i == slot || !wcd939x->adc_rate[i])
++			continue;
++
++		count++;
++		rate = max(rate, wcd939x->adc_rate[i]);
++	}
++
++	return min(count * rate, SWR_CLK_RATE_9P6MHZ);
++}
++
+ static int wcd939x_codec_enable_adc(struct snd_soc_dapm_widget *w,
+ 				    struct snd_kcontrol *kcontrol, int event)
+ {
+@@ -1066,36 +1086,35 @@ static int wcd939x_codec_enable_adc(struct snd_soc_dapm_widget *w,
+ 	struct wcd939x_priv *wcd939x = snd_soc_component_get_drvdata(component);
+ 	unsigned int mask = WCD939X_CDC_ANA_CLK_CTL_ANA_TX_CLK_EN |
+ 			    WCD939X_CDC_ANA_CLK_CTL_ANA_TX_DIV2_CLK_EN;
+-	int rate = 0, other = 0, i, ret;
++	int rate = 0, bus_rate, ret;
+ 
+ 	guard(mutex)(&wcd939x->micb_lock);
+ 	/* Mixers run before ADC power-up. Use each ADC's own transition. */
+ 	if (event == SND_SOC_DAPM_PRE_PMU)
+ 		rate = wcd939x_get_clk_rate(wcd939x->tx_mode[w->shift]);
+ 
+-	for (i = 0; i < TX_ADC_MAX; i++)
+-		if (i != w->shift)
+-			other = max(other, wcd939x->adc_rate[i]);
+-
+-	if (rate || other) {
+-		ret = wcd939x_set_swr_clk_rate(component, max(rate, other));
++	bus_rate = wcd939x_tx_clk_rate(wcd939x, w->shift, rate);
++	if (bus_rate) {
++		ret = wcd939x_set_swr_clk_rate(component, bus_rate);
+ 		if (ret < 0)
+ 			return ret;
+ 	}
+ 
+ 	/* A previous disable may have reached the codec without an ACK. */
+-	if (rate || !other) {
++	if (rate || !bus_rate) {
+ 		ret = snd_soc_component_update_bits(component, WCD939X_DIGITAL_CDC_ANA_CLK_CTL,
+ 						    mask, rate ? mask : 0);
+ 		if (ret < 0) {
+-			if (rate)
+-				wcd939x_set_swr_clk_rate(component, other);
++			if (rate) {
++				bus_rate = wcd939x_tx_clk_rate(wcd939x, w->shift, 0);
++				wcd939x_set_swr_clk_rate(component, bus_rate);
++			}
+ 			return ret;
+ 		}
+ 	}
+ 
+ 	wcd939x->adc_rate[w->shift] = rate;
+-	if (!rate && !other) {
++	if (!bus_rate) {
+ 		ret = wcd939x_set_swr_clk_rate(component, 0);
+ 		if (ret < 0)
+ 			return ret;
+diff --git a/sound/soc/qcom/common.c b/sound/soc/qcom/common.c
+index 5dc954dc1cb21cf40c358c85404e5a2179b990a7..878698118d5c0a0c35f0bab0f527e6b1364b95f9 100644
+--- a/sound/soc/qcom/common.c
++++ b/sound/soc/qcom/common.c
+@@ -4,6 +4,8 @@
+ 
+ #include <dt-bindings/sound/qcom,q6afe.h>
+ #include <linux/module.h>
++#include <linux/platform_device.h>
++#include <linux/ylp-dp.h>
+ #include <sound/jack.h>
+ #include <linux/input-event-codes.h>
+ #include "common.h"
+@@ -178,13 +180,105 @@ int qcom_snd_apply_dai_tdm_slots(struct snd_soc_pcm_runtime *rtd)
+ }
+ EXPORT_SYMBOL_GPL(qcom_snd_apply_dai_tdm_slots);
+ 
++enum qcom_dp_link {
++	QCOM_DP_DEFAULT,
++	QCOM_DP_OPTIONAL,
++	QCOM_DP_SKIP,
++};
++
++/*
++ * APM populates its backend before the MM3 frontend. If the card goes on
++ * ASoC's unbound list in that interval, rebinding reuses the old links.
++ * Keep the machine probe retryable until the mandatory frontend exists.
++ * The frontend registers a component with no static DAIs.
++ */
++static bool qcom_snd_ylp_capture_pending(struct device *dev)
++{
++	struct device_node *link __free(device_node) =
++		of_get_child_by_name(dev->of_node, "wcd-capture-dai-link");
++
++	if (!of_device_is_available(link))
++		return false;
++
++	struct device_node *platform __free(device_node) = of_get_child_by_name(link, "platform");
++
++	if (!platform)
++		return false;
++
++	struct device_node *apm __free(device_node) = of_parse_phandle(platform, "sound-dai", 0);
++
++	if (!of_device_is_available(apm))
++		return false;
++
++	struct device_node *fe __free(device_node) =
++		of_get_compatible_child(apm, "qcom,q6apm-dais");
++
++	if (!of_device_is_available(fe))
++		return false;
++
++	struct device *dai __free(put_device) = bus_find_device_by_of_node(&platform_bus_type, fe);
++
++	return !dai || !snd_soc_component_lookup(dai, NULL);
++}
++
++/*
++ * YLP's DP codec is a child of the DRM connector, not a prerequisite
++ * for the microphone. Do not drop this link on normal probe ordering.
++ * Check the static backend before acquiring any of its DAI references.
++ */
++static int qcom_snd_ylp_dp(struct device *dev, struct device_node *np)
++{
++	struct snd_soc_dai_link_component dlc = {};
++	struct device_node *codec __free(device_node) = NULL;
++	struct of_phandle_args args;
++	int ret;
++
++	if (!np || !of_device_is_available(np) ||
++	    !of_device_is_compatible(dev->of_node, "qcom,kaanapali-sndcard") ||
++	    !of_machine_is_compatible("honor,ylp-w00"))
++		return QCOM_DP_DEFAULT;
++
++	codec = of_get_child_by_name(np, "codec");
++	if (!codec)
++		return -EINVAL;
++
++	ret = of_parse_phandle_with_args(codec, "sound-dai", "#sound-dai-cells", 0, &args);
++	if (ret)
++		return ret;
++	if (!ylp_dp_output(args.np)) {
++		of_node_put(args.np);
++		return QCOM_DP_DEFAULT;
++	}
++
++	ret = ylp_dp_video_ready() ? snd_soc_get_dlc(&args, &dlc) : -EPROBE_DEFER;
++	of_node_put(args.np);
++	if (ret == -EPROBE_DEFER && qcom_snd_ylp_capture_pending(dev))
++		return -EPROBE_DEFER;
++	if (ylp_dp_wait_for_output(dev, true, ret != -EPROBE_DEFER))
++		return -EPROBE_DEFER;
++	if (ret) {
++		dev_dbg(dev, "DP codec not ready on this probe: %d\n", ret);
++		return QCOM_DP_SKIP;
++	}
++
++	return QCOM_DP_OPTIONAL;
++}
++
+ int qcom_snd_parse_of(struct snd_soc_card *card)
+ {
+ 	struct device *dev = card->dev;
+ 	struct snd_soc_dai_link *link;
+ 	struct of_phandle_args args;
+ 	struct snd_soc_dai_link_component *dlc;
+-	int ret, num_links;
++	struct device_node *dp __free(device_node) = NULL;
++	int ret, num_links, dp_link = QCOM_DP_DEFAULT;
++
++	if (IS_ENABLED(CONFIG_DRM_MSM_YLP_DAILYUSE)) {
++		dp = of_get_child_by_name(dev->of_node, "dp0-dai-link");
++		dp_link = qcom_snd_ylp_dp(dev, dp);
++		if (dp_link < 0)
++			return dp_link;
++	}
+ 
+ 	ret = snd_soc_of_parse_card_name(card, "model");
+ 	if (ret == 0 && !card->name)
+@@ -234,6 +328,12 @@ int qcom_snd_parse_of(struct snd_soc_card *card)
+ 	link = card->dai_link;
+ 
+ 	for_each_available_child_of_node_scoped(dev->of_node, np) {
++		if (np == dp && dp_link == QCOM_DP_SKIP) {
++			card->num_links--;
++			continue;
++		}
++		link->optional_codec = np == dp && dp_link == QCOM_DP_OPTIONAL;
++
+ 		dlc = devm_kzalloc_objs(dev, *dlc, 2);
+ 		if (!dlc)
+ 			return -ENOMEM;
+@@ -270,6 +370,8 @@ int qcom_snd_parse_of(struct snd_soc_card *card)
+ 		}
+ 
+ 		link->id = args.args[0];
++		if (link->optional_codec && link->id != DISPLAY_PORT_RX_0)
++			return -EINVAL;
+ 
+ 		if (link->id >= LPASS_MAX_PORT) {
+ 			dev_err(dev, "%s: Invalid cpu dai id %d\n", link->name, link->id);
+@@ -318,6 +420,10 @@ int qcom_snd_parse_of(struct snd_soc_card *card)
+ 		link++;
+ 	}
+ 
++	/* A retry for a missing capture DAI can still pick up a late codec. */
++	if (dp_link == QCOM_DP_SKIP)
++		dev_warn(dev, "DP codec unavailable, keeping the original card\n");
++
+ 	if (!card->dapm_widgets) {
+ 		card->dapm_widgets = qcom_jack_snd_widgets;
+ 		card->num_dapm_widgets = ARRAY_SIZE(qcom_jack_snd_widgets);
+@@ -346,6 +452,8 @@ static int qcom_snd_headset_jack_init(struct snd_soc_card *card,
+ 	int rval;
+ 
+ 	if (!*jack_setup) {
++		/* A rebind reuses the machine data but creates a fresh ALSA jack. */
++		jack->status = 0;
+ 		rval = snd_soc_card_jack_new_pins(card, "Headset Jack",
+ 					     SND_JACK_HEADSET | SND_JACK_LINEOUT |
+ 					     SND_JACK_MECHANICAL |
+diff --git a/sound/soc/qcom/qdsp6/audioreach.c b/sound/soc/qcom/qdsp6/audioreach.c
+index b198835ca9e52fea81118866566929868bad337f..5ef8dc559f2280fa928a75f2f4f4990d2a42a742 100644
+--- a/sound/soc/qcom/qdsp6/audioreach.c
++++ b/sound/soc/qcom/qdsp6/audioreach.c
+@@ -10,6 +10,7 @@
+ #include <sound/pcm.h>
+ #include <sound/pcm_params.h>
+ #include <dt-bindings/soc/qcom,gpr.h>
++#include <dt-bindings/sound/qcom,q6dsp-lpass-ports.h>
+ #include "q6apm.h"
+ #include "audioreach.h"
+ 
+@@ -764,9 +765,13 @@ static int audioreach_codec_dma_set_media_format(struct q6apm_graph *graph,
+ 	param_data->param_size = pm_sz - APM_MODULE_PARAM_DATA_SIZE;
+ 	pm_cfg->power_mode.power_mode = 0;
+ 
+-	/* AGM describes the payload, not the padding to the next 8-byte boundary. */
+-	if (module->module_id == MODULE_ID_CODEC_DMA_SOURCE && graph->id == 120 &&
++	if (module->module_id == MODULE_ID_CODEC_DMA_SOURCE && graph->id == TX_CODEC_DMA_TX_3 &&
+ 	    of_machine_is_compatible("honor,ylp-w00")) {
++		if (cfg->num_channels != YLP_MM3_CHANNELS ||
++		    intf_cfg->cfg.active_channels_mask != YLP_TX3_DEC_MASK)
++			return -EINVAL;
++
++		/* AGM describes the payload, not the padding to the next 8-byte boundary. */
+ 		hw_cfg->param_data.param_size = sizeof(hw_cfg->mf);
+ 		fs_cfg->param_data.param_size = sizeof(fs_cfg->frame_size_factor);
+ 		intf_cfg->param_data.param_size = sizeof(intf_cfg->cfg);
+diff --git a/sound/soc/qcom/qdsp6/q6apm-dai.c b/sound/soc/qcom/qdsp6/q6apm-dai.c
+index bc86ae968ef6b546dfc6deaa4c88a975b93a734e..7a2d10ced557567c4ffcec3f5eecfe2bb44ec844 100644
+--- a/sound/soc/qcom/qdsp6/q6apm-dai.c
++++ b/sound/soc/qcom/qdsp6/q6apm-dai.c
+@@ -22,6 +22,7 @@
+ #include <asm/div64.h>
+ #include <asm/dma.h>
+ #include "q6apm.h"
++#include "q6dsp-common.h"
+ 
+ #define DRV_NAME "q6apm-dai"
+ #define POS_BUFFER_BYTES	4096
+@@ -97,11 +98,11 @@ struct q6apm_dai_rtd {
+ 	struct q6apm_graph *graph;
+ 	spinlock_t lock;
+ 	bool notify_on_drain;
+-	bool capture_triggered;
++	bool pcm_triggered;
+ 	bool prime_on_start;
+-	struct work_struct capture_work;
++	struct work_struct period_work;
+ 	unsigned int completed;
+-	bool capture_xrun;
++	bool pcm_xrun;
+ };
+ 
+ struct q6apm_dai_data {
+@@ -242,38 +243,38 @@ static const struct snd_pcm_hardware q6apm_dai_hardware_playback = {
+ 	.fifo_size =            0,
+ };
+ 
+-static void q6apm_capture_trigger(struct q6apm_dai_rtd *prtd, bool start)
++static void q6apm_pcm_trigger(struct q6apm_dai_rtd *prtd, bool start)
+ {
+-	if (!prtd->graph->ylp_mm3) {
+-		WRITE_ONCE(prtd->capture_triggered, start);
++	if (!prtd->graph->ylp_mm3 && !prtd->graph->ylp_mm5) {
++		WRITE_ONCE(prtd->pcm_triggered, start);
+ 		return;
+ 	}
+ 
+ 	guard(mutex)(&prtd->graph->lock);
+-	prtd->capture_triggered = start;
++	prtd->pcm_triggered = start;
+ 	prtd->completed = 0;
+-	prtd->capture_xrun = false;
++	prtd->pcm_xrun = false;
+ }
+ 
+-static void q6apm_mm3_queue(struct q6apm_dai_rtd *prtd, u32 slot,
+-			    const struct ylp_mm3_rd_done *done)
++static void q6apm_period_queue(struct q6apm_dai_rtd *prtd, u32 slot, bool valid)
+ {
+-	struct audioreach_graph_data *tx = &prtd->graph->tx_data;
+-	unsigned int periods = tx->num_periods;
+-	unsigned int ptr = atomic_read(&tx->hw_ptr);
++	struct q6apm_graph *graph = prtd->graph;
++	struct audioreach_graph_data *data = graph->ylp_mm5 ? &graph->rx_data : &graph->tx_data;
++	unsigned int periods = data->num_periods;
++	unsigned int ptr = atomic_read(&data->hw_ptr);
+ 
+ 	lockdep_assert_held(&prtd->graph->lock);
+-	if (!prtd->capture_triggered || prtd->capture_xrun)
++	if (!prtd->pcm_triggered || prtd->pcm_xrun)
+ 		return;
+ 
+-	if (!done || !periods || periods != prtd->substream->runtime->periods ||
++	if (!valid || !periods || periods != prtd->substream->runtime->periods ||
+ 	    ptr > periods || prtd->completed >= periods ||
+-	    slot != (ptr + prtd->completed) % periods || done->size != prtd->pcm_count) {
+-		prtd->capture_xrun = true;
++	    slot != (ptr + prtd->completed) % periods) {
++		prtd->pcm_xrun = true;
+ 	} else {
+ 		prtd->completed++;
+ 	}
+-	schedule_work(&prtd->capture_work);
++	schedule_work(&prtd->period_work);
+ }
+ 
+ /*
+@@ -281,28 +282,28 @@ static void q6apm_mm3_queue(struct q6apm_dai_rtd *prtd, u32 slot,
+  * Take the stream lock here, never on that queue. Keep it across the PCM
+  * notification and refill so a STOP cannot race the next READ.
+  */
+-static void q6apm_mm3_work(struct work_struct *work)
++static void q6apm_period_work(struct work_struct *work)
+ {
+-	struct q6apm_dai_rtd *prtd = container_of(work, struct q6apm_dai_rtd, capture_work);
++	struct q6apm_dai_rtd *prtd = container_of(work, struct q6apm_dai_rtd, period_work);
+ 	struct snd_pcm_substream *substream = prtd->substream;
+ 	struct q6apm_graph *graph = prtd->graph;
+-	struct audioreach_graph_data *tx = &graph->tx_data;
++	struct audioreach_graph_data *data = graph->ylp_mm5 ? &graph->rx_data : &graph->tx_data;
+ 	bool xrun;
+ 	int ret;
+ 
+ 	for (;;) {
+ 		guard(pcm_stream_lock)(substream);
+ 		scoped_guard(mutex, &graph->lock) {
+-			if (!prtd->capture_triggered || !snd_pcm_running(substream))
++			if (!prtd->pcm_triggered || !snd_pcm_running(substream))
+ 				return;
+ 
+-			xrun = prtd->capture_xrun;
++			xrun = prtd->pcm_xrun;
+ 			if (!xrun) {
+ 				if (!prtd->completed)
+ 					return;
+ 				prtd->completed--;
+-				atomic_set(&tx->hw_ptr,
+-					   atomic_read(&tx->hw_ptr) % tx->num_periods + 1);
++				atomic_set(&data->hw_ptr,
++					   atomic_read(&data->hw_ptr) % data->num_periods + 1);
+ 			}
+ 		}
+ 		if (xrun) {
+@@ -313,6 +314,8 @@ static void q6apm_mm3_work(struct work_struct *work)
+ 		snd_pcm_period_elapsed_under_stream_lock(substream);
+ 		if (!snd_pcm_running(substream))
+ 			return;
++		if (graph->ylp_mm5)
++			continue;
+ 		ret = q6apm_read(graph);
+ 		if (ret < 0) {
+ 			dev_err(graph->dev, "MIC8 requeue rc=%d\n", ret);
+@@ -337,11 +340,17 @@ static void event_handler(uint32_t opcode, uint32_t token, void *payload, void *
+ 	case APM_CLIENT_EVENT_DATA_WRITE_DONE:
+ 		snd_pcm_period_elapsed(substream);
+ 
++		break;
++	case APM_CLIENT_EVENT_YLP_MM5_WRITE_DONE:
++		q6apm_period_queue(prtd, token, !!payload);
+ 		break;
+ 	case APM_CLIENT_EVENT_YLP_MM3_READ_ERROR:
+-	case APM_CLIENT_EVENT_YLP_MM3_READ_DONE:
+-		q6apm_mm3_queue(prtd, token, payload);
++	case APM_CLIENT_EVENT_YLP_MM3_READ_DONE: {
++		const struct ylp_mm3_rd_done *done = payload;
++
++		q6apm_period_queue(prtd, token, done && done->size == prtd->pcm_count);
+ 		break;
++	}
+ 	case APM_CLIENT_EVENT_DATA_READ_DONE: {
+ 		const struct data_cmd_rsp_rd_sh_mem_ep_data_buffer_done_v2 *done = payload;
+ 		int state = READ_ONCE(prtd->state);
+@@ -438,7 +447,7 @@ static int q6apm_prime_capture(struct q6apm_dai_rtd *prtd, unsigned int periods)
+ 		if (ret < 0) {
+ 			dev_err(graph->dev, "MIC5 initial read index=%u rc=%d\n", i, ret);
+ 			if (graph->ylp_mm3) {
+-				q6apm_capture_trigger(prtd, false);
++				q6apm_pcm_trigger(prtd, false);
+ 				if (!i) {
+ 					/* No READ reached the DSP. START may retry. */
+ 					prtd->prime_on_start = true;
+@@ -473,16 +482,26 @@ static int q6apm_dai_prepare(struct snd_soc_component *component,
+ 		return -EINVAL;
+ 	}
+ 
++	if (prtd->graph->ylp_mm3 && runtime->channels != YLP_MM3_CHANNELS)
++		return -EINVAL;
++
+ 	cfg.direction = substream->stream;
+ 	cfg.sample_rate = runtime->rate;
+ 	cfg.num_channels = runtime->channels;
+ 	cfg.bit_width = prtd->bits_per_sample;
+ 	cfg.fmt = SND_AUDIOCODEC_PCM;
+-	q6apm_capture_trigger(prtd, false);
+-	if (prtd->graph->ylp_mm3)
+-		cancel_work_sync(&prtd->capture_work);
++	q6apm_pcm_trigger(prtd, false);
++	if (prtd->graph->ylp_mm3 || prtd->graph->ylp_mm5)
++		cancel_work_sync(&prtd->period_work);
+ 	prtd->prime_on_start = false;
+-	audioreach_set_default_channel_mapping(cfg.channel_map, runtime->channels);
++	/* MM3 carries three microphone slots in DEC order, without an LFE. */
++	if (prtd->graph->ylp_mm3) {
++		ret = q6dsp_map_channels(cfg.channel_map, runtime->channels);
++		if (ret)
++			return ret;
++	} else {
++		audioreach_set_default_channel_mapping(cfg.channel_map, runtime->channels);
++	}
+ 	if (prtd->state) {
+ 		ret = q6apm_graph_stop(prtd->graph);
+ 		if (ret)
+@@ -491,6 +510,8 @@ static int q6apm_dai_prepare(struct snd_soc_component *component,
+ 		prtd->state = Q6APM_STREAM_IDLE;
+ 	}
+ 
++	if (prtd->graph->ylp_mm5)
++		prtd->queue_ptr = 0;
+ 	prtd->last_pos_index = 0;
+ 	prtd->pcm_count = snd_pcm_lib_period_bytes(substream);
+ 	if (q6apm_is_graph_in_push_pull_mode(prtd->graph)) {
+@@ -585,14 +606,28 @@ static int q6apm_dai_ack(struct snd_soc_component *component, struct snd_pcm_sub
+ 		return 0;
+ 
+ 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
+-		avail_periods = (runtime->control->appl_ptr - prtd->queue_ptr)/runtime->period_size;
++		snd_pcm_uframes_t frames = runtime->control->appl_ptr - prtd->queue_ptr;
++
++		if (prtd->graph->ylp_mm5) {
++			/* Pre-filled data belongs to the next START, not prepare. */
++			if (!prtd->pcm_triggered)
++				return 0;
++			if (runtime->control->appl_ptr < prtd->queue_ptr)
++				frames += runtime->boundary;
++			if (frames > runtime->buffer_size)
++				return -EPIPE;
++		}
++		avail_periods = frames / runtime->period_size;
+ 		for (i = 0; i < avail_periods; i++) {
+ 			ret = q6apm_write_async(prtd->graph, prtd->pcm_count, 0, 0, NO_TIMESTAMP);
+ 			if (ret < 0) {
+ 				dev_err(component->dev, "Error queuing playback buffer %d\n", ret);
+-				return ret;
++				/* ALSA rolls back appl_ptr, not already submitted buffers. */
++				return prtd->graph->ylp_mm5 && i ? -EPIPE : ret;
+ 			}
+ 			prtd->queue_ptr += runtime->period_size;
++			if (prtd->graph->ylp_mm5 && prtd->queue_ptr == runtime->boundary)
++				prtd->queue_ptr = 0;
+ 		}
+ 	}
+ 
+@@ -610,12 +645,24 @@ static int q6apm_dai_trigger(struct snd_soc_component *component,
+ 	case SNDRV_PCM_TRIGGER_START:
+ 	case SNDRV_PCM_TRIGGER_RESUME:
+ 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
++		if (prtd->graph->ylp_mm5) {
++			if (cmd != SNDRV_PCM_TRIGGER_START || prtd->state != Q6APM_STREAM_RUNNING)
++				return -EPIPE;
++			q6apm_pcm_trigger(prtd, true);
++			ret = q6apm_dai_ack(component, substream);
++			if (ret) {
++				q6apm_pcm_trigger(prtd, false);
++				if (prtd->queue_ptr)
++					prtd->state = Q6APM_STREAM_STOPPED;
++			}
++			return ret;
++		}
+ 		if (substream->stream == SNDRV_PCM_STREAM_CAPTURE) {
+ 			if (prtd->graph->ylp_mm3 &&
+ 			    (cmd != SNDRV_PCM_TRIGGER_START || !prtd->prime_on_start ||
+ 			     prtd->state != Q6APM_STREAM_RUNNING))
+ 				return -EPIPE;
+-			q6apm_capture_trigger(prtd, true);
++			q6apm_pcm_trigger(prtd, true);
+ 			if (cmd == SNDRV_PCM_TRIGGER_START && prtd->prime_on_start) {
+ 				prtd->prime_on_start = false;
+ 				ret = q6apm_prime_capture(prtd, runtime->periods);
+@@ -623,7 +670,7 @@ static int q6apm_dai_trigger(struct snd_soc_component *component,
+ 		}
+ 		break;
+ 	case SNDRV_PCM_TRIGGER_STOP:
+-		q6apm_capture_trigger(prtd, false);
++		q6apm_pcm_trigger(prtd, false);
+ 		/* ALSA rolls back even a START with zero submissions. */
+ 		if (prtd->graph->ylp_mm3 && prtd->prime_on_start)
+ 			break;
+@@ -632,7 +679,7 @@ static int q6apm_dai_trigger(struct snd_soc_component *component,
+ 		prtd->last_pos_index = 0;
+ 		break;
+ 	case SNDRV_PCM_TRIGGER_SUSPEND:
+-		q6apm_capture_trigger(prtd, false);
++		q6apm_pcm_trigger(prtd, false);
+ 		break;
+ 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
+ 		break;
+@@ -668,7 +715,7 @@ static int q6apm_dai_open(struct snd_soc_component *component,
+ 		return -ENOMEM;
+ 
+ 	spin_lock_init(&prtd->lock);
+-	INIT_WORK(&prtd->capture_work, q6apm_mm3_work);
++	INIT_WORK(&prtd->period_work, q6apm_period_work);
+ 	prtd->substream = substream;
+ 	prtd->graph = q6apm_graph_open(dev, event_handler, prtd, graph_id, substream->stream);
+ 	if (IS_ERR(prtd->graph)) {
+@@ -682,11 +729,20 @@ static int q6apm_dai_open(struct snd_soc_component *component,
+ 	else if (substream->stream == SNDRV_PCM_STREAM_CAPTURE)
+ 		runtime->hw = q6apm_dai_hardware_capture;
+ 
+-	/* MM3 has no DSP pause command or resume-time ring restoration. */
+-	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE && graph_id == 2 &&
+-	    of_machine_is_compatible("honor,ylp-w00"))
++	/* Neither PCM has a DSP pause command or resume-time ring restoration. */
++	if (prtd->graph->ylp_mm5 ||
++	    (substream->stream == SNDRV_PCM_STREAM_CAPTURE && graph_id == 2 &&
++	     of_machine_is_compatible("honor,ylp-w00")))
+ 		runtime->hw.info &= ~(SNDRV_PCM_INFO_PAUSE | SNDRV_PCM_INFO_RESUME);
+ 
++	/* DPCM derives runtime->hw from the topology after open. */
++	if (prtd->graph->ylp_mm3) {
++		ret = snd_pcm_hw_constraint_single(runtime, SNDRV_PCM_HW_PARAM_CHANNELS,
++						   YLP_MM3_CHANNELS);
++		if (ret < 0)
++			goto err;
++	}
++
+ 	/* Ensure that buffer size is a multiple of period size */
+ 	ret = snd_pcm_hw_constraint_integer(runtime, SNDRV_PCM_HW_PARAM_PERIODS);
+ 	if (ret < 0) {
+@@ -753,9 +809,9 @@ static int q6apm_dai_close(struct snd_soc_component *component,
+ 	struct q6apm_dai_rtd *prtd = runtime->private_data;
+ 	int ret;
+ 
+-	q6apm_capture_trigger(prtd, false);
+-	if (prtd->graph->ylp_mm3)
+-		cancel_work_sync(&prtd->capture_work);
++	q6apm_pcm_trigger(prtd, false);
++	if (prtd->graph->ylp_mm3 || prtd->graph->ylp_mm5)
++		cancel_work_sync(&prtd->period_work);
+ 	WRITE_ONCE(prtd->state, Q6APM_STREAM_STOPPED);
+ 	ret = q6apm_graph_stop(prtd->graph);
+ 	ret = q6apm_graph_close(prtd->graph) ?: ret;
+diff --git a/sound/soc/qcom/qdsp6/q6apm.c b/sound/soc/qcom/qdsp6/q6apm.c
+index 5a8db71cd99c92be51a62d84496fd3fed25841fe..3b1c8a52d380edcb99d629d63054f1a06c96a28e 100644
+--- a/sound/soc/qcom/qdsp6/q6apm.c
++++ b/sound/soc/qcom/qdsp6/q6apm.c
+@@ -904,8 +904,16 @@ int q6apm_write_async(struct q6apm_graph *graph, uint32_t len, uint32_t msw_ts,
+ 		mutex_unlock(&graph->lock);
+ 		return -EINVAL;
+ 	}
+-	pkt->hdr.token = graph->rx_data.dsp_buf | (len << APM_WRITE_TOKEN_LEN_SHIFT);
+ 	ab = &graph->rx_data.buf[graph->rx_data.dsp_buf];
++	if (graph->ylp_mm5) {
++		if (ab->io_pending) {
++			mutex_unlock(&graph->lock);
++			return -EBUSY;
++		}
++		pkt->hdr.token = atomic_inc_return(&apm_token);
++	} else {
++		pkt->hdr.token = graph->rx_data.dsp_buf | (len << APM_WRITE_TOKEN_LEN_SHIFT);
++	}
+ 
+ 	write_buffer->buf_addr_lsw = lower_32_bits(ab->phys);
+ 	write_buffer->buf_addr_msw = upper_32_bits(ab->phys);
+@@ -917,8 +925,14 @@ int q6apm_write_async(struct q6apm_graph *graph, uint32_t len, uint32_t msw_ts,
+ 
+ 	pkt->hdr.dest_domain = audioreach_gpr_dest_domain(graph->apm->gdev);
+ 	ret = gpr_send_port_pkt(graph->port, pkt);
+-	if (ret >= 0 && ++graph->rx_data.dsp_buf >= graph->rx_data.num_periods)
+-		graph->rx_data.dsp_buf = 0;
++	if (ret >= 0) {
++		if (graph->ylp_mm5) {
++			ab->io_token = pkt->hdr.token;
++			ab->io_pending = true;
++		}
++		if (++graph->rx_data.dsp_buf >= graph->rx_data.num_periods)
++			graph->rx_data.dsp_buf = 0;
++	}
+ 	mutex_unlock(&graph->lock);
+ 
+ 	return ret < 0 ? ret : 0;
+@@ -949,7 +963,7 @@ int q6apm_read(struct q6apm_graph *graph)
+ 	ab = &port->buf[port->dsp_buf];
+ 	if (graph->ylp_mm3) {
+ 		/* Slot, address and mapping all recur after a prepare or wrap. */
+-		if (ab->read_pending)
++		if (ab->io_pending)
+ 			return -EBUSY;
+ 		pkt->hdr.token = atomic_inc_return(&apm_token);
+ 	} else {
+@@ -967,8 +981,8 @@ int q6apm_read(struct q6apm_graph *graph)
+ 		return ret;
+ 
+ 	if (graph->ylp_mm3) {
+-		ab->read_token = pkt->hdr.token;
+-		ab->read_pending = true;
++		ab->io_token = pkt->hdr.token;
++		ab->io_pending = true;
+ 	}
+ 	if (++port->dsp_buf >= port->num_periods)
+ 		port->dsp_buf = 0;
+@@ -1011,12 +1025,12 @@ static void ylp_mm3_read_done(struct q6apm_graph *graph, const struct gpr_resp_p
+ 
+ 	for (slot = 0; slot < tx->num_periods; slot++) {
+ 		buf = &tx->buf[slot];
+-		if (buf->read_pending && buf->read_token == token)
++		if (buf->io_pending && buf->io_token == token)
+ 			break;
+ 	}
+ 	if (slot == tx->num_periods)
+ 		return;
+-	buf->read_pending = false;
++	buf->io_pending = false;
+ 
+ 	if (data->hdr.opcode == GPR_BASIC_RSP_RESULT) {
+ 		const struct gpr_ibasic_rsp_result_t *result = data->payload;
+@@ -1053,6 +1067,39 @@ static void ylp_mm3_read_done(struct q6apm_graph *graph, const struct gpr_resp_p
+ 		graph->cb(APM_CLIENT_EVENT_YLP_MM3_READ_ERROR, slot, NULL, graph->priv);
+ }
+ 
++/* Match the submission, not just a ring slot reused after a prepare. */
++static void ylp_mm5_write_done(struct q6apm_graph *graph, const struct gpr_resp_pkt *data)
++{
++	const struct data_cmd_rsp_wr_sh_mem_ep_data_buffer_done_v2 *done = data->payload;
++	struct audioreach_graph_data *rx = &graph->rx_data;
++	struct audio_buffer *buf;
++	bool valid;
++	u32 slot;
++
++	guard(mutex)(&graph->lock);
++	if (!rx->buf || !graph->cb)
++		return;
++
++	for (slot = 0; slot < rx->num_periods; slot++) {
++		buf = &rx->buf[slot];
++		if (buf->io_pending && buf->io_token == data->hdr.token)
++			break;
++	}
++	if (slot == rx->num_periods)
++		return;
++
++	buf->io_pending = false;
++	valid = data->hdr.opcode == DATA_CMD_RSP_WR_SH_MEM_EP_DATA_BUFFER_DONE_V2 &&
++		done && data->payload_size >= (int)offsetofend(typeof(*done), status) &&
++		!done->status && done->mem_map_handle == graph->info->mem_map_handle &&
++		done->buf_addr_lsw == lower_32_bits(buf->phys) &&
++		done->buf_addr_msw == upper_32_bits(buf->phys);
++	if (!valid)
++		dev_err(graph->dev, "MM5 rejected write completion token=%u\n", data->hdr.token);
++	graph->cb(APM_CLIENT_EVENT_YLP_MM5_WRITE_DONE, slot,
++		  valid ? data->payload : NULL, graph->priv);
++}
++
+ static int graph_callback(const struct gpr_resp_pkt *data, void *priv, int op)
+ {
+ 	struct data_cmd_rsp_rd_sh_mem_ep_data_buffer_done_v2 *rd_done;
+@@ -1082,6 +1129,10 @@ static int graph_callback(const struct gpr_resp_pkt *data, void *priv, int op)
+ 	case DATA_CMD_RSP_WR_SH_MEM_EP_DATA_BUFFER_DONE_V2:
+ 		if (!graph->ar_graph)
+ 			break;
++		if (graph->ylp_mm5) {
++			ylp_mm5_write_done(graph, data);
++			break;
++		}
+ 		client_event = APM_CLIENT_EVENT_DATA_WRITE_DONE;
+ 		mutex_lock(&graph->lock);
+ 		token = hdr->token & APM_WRITE_TOKEN_MASK;
+@@ -1148,6 +1199,10 @@ static int graph_callback(const struct gpr_resp_pkt *data, void *priv, int op)
+ 		if (result->opcode == DATA_CMD_RD_SH_MEM_EP_DATA_BUFFER_V2) {
+ 			if (result->status && graph->ylp_mm3)
+ 				ylp_mm3_read_done(graph, data);
++		} else if (graph->ylp_mm5 &&
++			   result->opcode == DATA_CMD_WR_SH_MEM_EP_DATA_BUFFER_V2) {
++			if (result->status)
++				ylp_mm5_write_done(graph, data);
+ 		} else {
+ 			q6apm_cmd_done(&graph->cmd, data);
+ 		}
+@@ -1258,6 +1313,9 @@ struct q6apm_graph *q6apm_graph_open(struct device *dev, q6apm_cb cb,
+ 	if (iid > 0)
+ 		graph->shm_iid = iid;
+ 
++	graph->ylp_mm5 = dir == SNDRV_PCM_STREAM_PLAYBACK && graph->id == 4 &&
++			 graph->shm_iid && !graph->info->is_push_pull_mode &&
++			 of_machine_is_compatible("honor,ylp-w00");
+ 	graph->ylp_mm3 = dir == SNDRV_PCM_STREAM_CAPTURE && graph->id == 2 &&
+ 			 graph->shm_iid == 24612 && of_machine_is_compatible("honor,ylp-w00");
+ 	mutex_init(&graph->lock);
+diff --git a/sound/soc/qcom/qdsp6/q6apm.h b/sound/soc/qcom/qdsp6/q6apm.h
+index 20a6477389e3580d0ebaad8f09a243c711f4ad91..d16b91fcd37ae5317acf5659263bea8e73e475a3 100644
+--- a/sound/soc/qcom/qdsp6/q6apm.h
++++ b/sound/soc/qcom/qdsp6/q6apm.h
+@@ -46,6 +46,11 @@
+ #define APM_CLIENT_EVENT_WATERMARK_EVENT	0x100b
+ #define APM_CLIENT_EVENT_YLP_MM3_READ_DONE	0x100c
+ #define APM_CLIENT_EVENT_YLP_MM3_READ_ERROR	0x100d
++#define APM_CLIENT_EVENT_YLP_MM5_WRITE_DONE	0x100e
++
++/* YLP-W00 MM3 and its TX3 backend share one DEC1/2/3 capture route. */
++#define YLP_MM3_CHANNELS	3
++#define YLP_TX3_DEC_MASK	GENMASK(3, 1)
+ 
+ /* YLP-W00 MM3: SPF RD_SH_MEM_EP_DATA_BUFFER_DONE_V2, no offset word. */
+ struct ylp_mm3_rd_done {
+@@ -99,6 +104,7 @@ struct q6apm {
+ 	struct snd_pcm_substream *ylp_capture;
+ 	struct device_node *dais_node;
+ 	struct list_head widget_list;
++	struct list_head control_list;
+ 	struct idr graph_idr;
+ 	struct idr graph_info_idr;
+ 	struct idr sub_graphs_idr;
+@@ -109,8 +115,8 @@ struct q6apm {
+ struct audio_buffer {
+ 	phys_addr_t phys;
+ 	uint32_t size;		/* size of buffer */
+-	u32 read_token;
+-	bool read_pending;
++	u32 io_token;
++	bool io_pending;
+ };
+ 
+ struct audioreach_graph_data {
+@@ -150,6 +156,7 @@ struct q6apm_graph {
+ 	struct mutex lock;
+ 	bool started;
+ 	bool ylp_mm3;
++	bool ylp_mm5;
+ 	struct audioreach_graph *ar_graph;
+ 	struct audioreach_graph_info *info;
+ };
+diff --git a/sound/soc/qcom/qdsp6/topology.c b/sound/soc/qcom/qdsp6/topology.c
+index e19041dabee89a638826b89ad5752eb2d9f48471..74a3ffa04887285c9aafb12da2e72f0ad875acb3 100644
+--- a/sound/soc/qcom/qdsp6/topology.c
++++ b/sound/soc/qcom/qdsp6/topology.c
+@@ -14,6 +14,7 @@
+ #include <uapi/sound/snd_ar_tokens.h>
+ #include <linux/kernel.h>
+ #include <linux/wait.h>
++#include <dt-bindings/sound/qcom,q6dsp-lpass-ports.h>
+ #include "q6apm.h"
+ #include "audioreach.h"
+ 
+@@ -1217,6 +1218,9 @@ static int audioreach_link_load(struct snd_soc_component *component, int index,
+ 
+ 	link->nonatomic = true;
+ 	link->dynamic = true;
++	/* MM5 exists solely for the optional DP codec on YLP. */
++	if (link->id == 4 && of_machine_is_compatible("honor,ylp-w00"))
++		link->optional_codec = true;
+ 	/* YLP MM3: the TX DMA start must complete before the first RD_SH_MEM. */
+ 	if (link->id == 2 && of_machine_is_compatible("honor,ylp-w00"))
+ 		link->trigger[SNDRV_PCM_STREAM_CAPTURE] = SND_SOC_DPCM_TRIGGER_POST;
+@@ -1371,10 +1375,11 @@ static int audioreach_control_load(struct snd_soc_component *scomp, int index,
+ 				   struct snd_kcontrol_new *kc,
+ 				   struct snd_soc_tplg_ctl_hdr *hdr)
+ {
++	struct q6apm *apm = dev_get_drvdata(scomp->dev);
+ 	struct snd_ar_control *scontrol;
+ 	struct soc_mixer_control *sm;
+ 	struct snd_soc_dobj *dobj;
+-	int ret = 0;
++	int ret;
+ 
+ 	scontrol = kzalloc_obj(*scontrol);
+ 	if (!scontrol)
+@@ -1387,6 +1392,10 @@ static int audioreach_control_load(struct snd_soc_component *scomp, int index,
+ 		sm = (struct soc_mixer_control *)kc->private_value;
+ 		dobj = &sm->dobj;
+ 		ret = audioreach_control_load_mix(scomp, scontrol, kc, hdr);
++		if (ret) {
++			kfree(scontrol);
++			return ret;
++		}
+ 		break;
+ 	case SND_SOC_AR_TPLG_VOL_CTL:
+ 		sm = (struct soc_mixer_control *)kc->private_value;
+@@ -1399,8 +1408,10 @@ static int audioreach_control_load(struct snd_soc_component *scomp, int index,
+ 		return -EINVAL;
+ 	}
+ 
++	/* Widget controls do not receive a separate control_unload callback. */
++	list_add_tail(&scontrol->node, &apm->control_list);
+ 	dobj->private = scontrol;
+-	return ret;
++	return 0;
+ }
+ 
+ static int audioreach_control_unload(struct snd_soc_component *scomp,
+@@ -1408,6 +1419,8 @@ static int audioreach_control_unload(struct snd_soc_component *scomp,
+ {
+ 	struct snd_ar_control *scontrol = dobj->private;
+ 
++	list_del(&scontrol->node);
++	dobj->private = NULL;
+ 	kfree(scontrol);
+ 
+ 	return 0;
+@@ -1443,11 +1456,18 @@ void audioreach_tplg_cleanup(struct q6apm *apm)
+ 	struct audioreach_graph_info *info;
+ 	struct audioreach_container *cont;
+ 	struct audioreach_sub_graph *sg;
++	struct snd_ar_control *control, *next;
+ 	int id;
+ 
+ 	of_node_put(apm->dais_node);
+ 	apm->dais_node = NULL;
+ 
++	/* Includes controls allocated before their widget could be registered. */
++	list_for_each_entry_safe(control, next, &apm->control_list, node) {
++		list_del(&control->node);
++		kfree(control);
++	}
++
+ 	/* A failed widget can leave parents that never acquired a module. */
+ 	guard(mutex)(&apm->lock);
+ 	idr_destroy(&apm->modules_idr);
+@@ -1462,17 +1482,38 @@ void audioreach_tplg_cleanup(struct q6apm *apm)
+ 	idr_destroy(&apm->graph_info_idr);
+ }
+ 
++/* Only instantiate the MM5 graph when the card includes its DP backend. */
++static struct snd_soc_dai_link *audioreach_ylp_dp_backend(struct snd_soc_card *card)
++{
++	struct snd_soc_dai_link *link;
++	int i;
++
++	if (!of_machine_is_compatible("honor,ylp-w00"))
++		return NULL;
++
++	for_each_card_prelinks(card, i, link) {
++		if (link->no_pcm && !link->ignore && link->id == DISPLAY_PORT_RX_0)
++			return link;
++	}
++
++	return NULL;
++}
++
+ int audioreach_tplg_init(struct snd_soc_component *component)
+ {
+ 	struct q6apm *apm = dev_get_drvdata(component->dev);
+ 	struct snd_soc_card *card = component->card;
+ 	struct device *dev = component->dev;
++	struct snd_soc_dai_link *dp = audioreach_ylp_dp_backend(card);
++	const char *suffix = dp ? "-dp" : "";
+ 	int ret;
+ 
+ 	/* Inline with Qualcomm UCM configs and linux-firmware path */
+-	char *tplg_fw_name __free(kfree) = kasprintf(GFP_KERNEL, "qcom/%s/%s-tplg.bin",
++	char *tplg_fw_name __free(kfree) = kasprintf(GFP_KERNEL, "qcom/%s/%s%s-tplg.bin",
+ 						     card->driver_name,
+-						     card->name);
++						     card->name, suffix);
++	if (dp)
++		dp->optional_tplg_failed = false;
+ 	if (!tplg_fw_name)
+ 		return -ENOMEM;
+ 
+@@ -1480,11 +1521,12 @@ int audioreach_tplg_init(struct snd_soc_component *component)
+ 	ret = request_firmware(&fw, tplg_fw_name, dev);
+ 	if (ret < 0) {
+ 		dev_err(dev, "tplg firmware loading %s failed %d\n", tplg_fw_name, ret);
+-		return ret;
++		goto out;
+ 	}
+ 
+ 	/* Also covers a link that fails before entering the core unload list. */
+ 	apm->dais_node = of_get_compatible_child(dev->of_node, "qcom,q6apm-dais");
++	INIT_LIST_HEAD(&apm->control_list);
+ 	ret = snd_soc_tplg_component_load(component, &audioreach_tplg_ops, fw);
+ 	if (ret < 0) {
+ 		audioreach_tplg_cleanup(apm);
+@@ -1492,6 +1534,10 @@ int audioreach_tplg_init(struct snd_soc_component *component)
+ 			dev_err(dev, "tplg component load failed: %d\n", ret);
+ 	}
+ 
++out:
++	if (dp && ret < 0 && ret != -EPROBE_DEFER)
++		dp->optional_tplg_failed = true;
++
+ 	return ret;
+ }
+ EXPORT_SYMBOL_GPL(audioreach_tplg_init);
+diff --git a/sound/soc/qcom/sc8280xp.c b/sound/soc/qcom/sc8280xp.c
+index 649625b66915bed62fe00e0aa95726763b50c6e9..32262d3fa391831ad6a6cce350312c6c48250eed 100644
+--- a/sound/soc/qcom/sc8280xp.c
++++ b/sound/soc/qcom/sc8280xp.c
+@@ -289,6 +289,36 @@ static int sc8280xp_snd_init(struct snd_soc_pcm_runtime *rtd)
+ 	}
+ }
+ 
++/*
++ * Check DEC1/2/3 before configuring SoundWire and again before preparing
++ * the DMA source, since the active TX AIF1 mixer inputs can change.
++ */
++static int ylp_check_wcd_tx(struct snd_soc_pcm_runtime *rtd, unsigned int channels)
++{
++	struct snd_soc_dai *codec;
++	unsigned int count = 0, mask = 0;
++	int i, ret;
++
++	if (channels != YLP_MM3_CHANNELS)
++		return -EINVAL;
++
++	for_each_rtd_codec_dais(rtd, i, codec) {
++		if (!of_device_is_compatible(codec->dev->of_node,
++					     "qcom,kaanapali-lpass-tx-macro"))
++			continue;
++		ret = snd_soc_dai_get_channel_map(codec, &count, &mask, NULL, NULL);
++		if (ret)
++			return ret;
++
++		if (count != channels || mask != YLP_TX3_DEC_MASK)
++			return -EINVAL;
++
++		return 0;
++	}
++
++	return -ENODEV;
++}
++
+ static int sc8280xp_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
+ 				     struct snd_pcm_hw_params *params)
+ {
+@@ -300,12 +330,19 @@ static int sc8280xp_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
+ 	struct snd_mask *fmt = hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT);
+ 
+ 	rate->min = rate->max = 48000;
+-	/* The YLP handset source is 24-bit stereo. MM3's MFC outputs S16_LE. */
++	/* Keep the FE channel count. MM3 converts S24_LE to S16_LE. */
+ 	if (cpu_dai->id == TX_CODEC_DMA_TX_3 &&
+ 	    of_machine_is_compatible("honor,ylp-w00")) {
++		int ret;
++
++		if (channels->min != channels->max)
++			return -EINVAL;
++		ret = ylp_check_wcd_tx(rtd, params_channels(params));
++		if (ret)
++			return ret;
++
+ 		snd_mask_none(fmt);
+ 		snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S24_LE);
+-		channels->min = channels->max = 2;
+ 		return 0;
+ 	}
+ 	snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S16_LE);
+@@ -480,29 +517,20 @@ static int ayaneo_ps2_snd_prepare(struct snd_pcm_substream *substream)
+ static int kaanapali_snd_prepare(struct snd_pcm_substream *substream)
+ {
+ 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+-	struct snd_soc_dai *cpu = snd_soc_rtd_to_cpu(rtd, 0), *codec;
+-	unsigned int map[8] = {}, count = 0, mask = 0;
+-	int i, ret;
++	struct snd_soc_dai *cpu = snd_soc_rtd_to_cpu(rtd, 0);
++	/* DEC order is the PCM order. These are transport IDs, not positions. */
++	unsigned int map[8] = { [1] = PCM_CHANNEL_FL, PCM_CHANNEL_FR, PCM_CHANNEL_FC };
++	int ret;
+ 
+ 	if (cpu->id != TX_CODEC_DMA_TX_3 || substream->stream != SNDRV_PCM_STREAM_CAPTURE ||
+ 	    !of_machine_is_compatible("honor,ylp-w00"))
+ 		return 0;
+ 
+-	for_each_rtd_codec_dais(rtd, i, codec) {
+-		if (!of_device_is_compatible(codec->dev->of_node,
+-					     "qcom,kaanapali-lpass-tx-macro"))
+-			continue;
+-		ret = snd_soc_dai_get_channel_map(codec, &count, &mask, NULL, NULL);
+-		if (ret)
+-			return ret;
+-		if (count != 2 || hweight32(mask) != count || mask >= BIT(ARRAY_SIZE(map)))
+-			return -EINVAL;
+-		map[__ffs(mask)] = PCM_CHANNEL_FL;
+-		map[__fls(mask)] = PCM_CHANNEL_FR;
+-		ret = snd_soc_dai_set_channel_map(cpu, ARRAY_SIZE(map), map, 0, NULL);
++	ret = ylp_check_wcd_tx(rtd, substream->runtime->channels);
++	if (ret)
+ 		return ret;
+-	}
+-	return -ENODEV;
++
++	return snd_soc_dai_set_channel_map(cpu, ARRAY_SIZE(map), map, 0, NULL);
+ }
+ 
+ static int sc8280xp_snd_prepare(struct snd_pcm_substream *substream)
+@@ -538,7 +566,10 @@ static void sc8280xp_snd_exit(struct snd_soc_pcm_runtime *rtd)
+ 	const struct sc8280xp_dai_data *dai_data;
+ 
+ 	dai_data = sc8280xp_get_dai_data(data->priv, cpu_dai->id);
+-	if (dai_data && dai_data->jack_setup == SC8280XP_JACK_SETUP_CODEC) {
++	/* The YLP capture BE owns the headset jack across a DP fallback. */
++	if ((dai_data && dai_data->jack_setup == SC8280XP_JACK_SETUP_CODEC) ||
++	    (!dai_data && data->priv->wcd_jack && cpu_dai->id == TX_CODEC_DMA_TX_3 &&
++	     of_machine_is_compatible("honor,ylp-w00"))) {
+ 		qcom_snd_headset_jack_cleanup(rtd);
+ 		data->jack_setup = false;
+ 	}
+diff --git a/sound/soc/soc-core.c b/sound/soc/soc-core.c
+index 70398e866ff22f3bf59a0152c2ea71858ef58eb2..237a910bf319ea0366319311efbd691e76c163d3 100644
+--- a/sound/soc/soc-core.c
++++ b/sound/soc/soc-core.c
+@@ -1223,7 +1223,8 @@ static void soc_remove_link_dais(struct snd_soc_card *card)
+ 	}
+ }
+ 
+-static int soc_probe_link_dais(struct snd_soc_card *card)
++static int soc_probe_link_dais(struct snd_soc_card *card,
++			       struct snd_soc_dai_link **failed)
+ {
+ 	struct snd_soc_pcm_runtime *rtd;
+ 	int order, ret;
+@@ -1232,8 +1233,13 @@ static int soc_probe_link_dais(struct snd_soc_card *card)
+ 		for_each_card_rtds(card, rtd) {
+ 			/* probe all rtd connected DAIs in good order */
+ 			ret = snd_soc_pcm_dai_probe(rtd, order);
+-			if (ret)
++			if (ret) {
++				/* CPU DAIs are probed first and may be shared. */
++				if (rtd->dai_link->num_cpus == 1 &&
++				    snd_soc_rtd_to_cpu(rtd, 0)->probed)
++					*failed = rtd->dai_link;
+ 				return ret;
++			}
+ 		}
+ 	}
+ 
+@@ -1258,7 +1264,8 @@ static void soc_remove_link_components(struct snd_soc_card *card)
+ 	}
+ }
+ 
+-static int soc_probe_link_components(struct snd_soc_card *card)
++static int soc_probe_link_components(struct snd_soc_card *card,
++				     struct snd_soc_dai_link **failed)
+ {
+ 	struct snd_soc_component *component;
+ 	struct snd_soc_pcm_runtime *rtd;
+@@ -1271,8 +1278,12 @@ static int soc_probe_link_components(struct snd_soc_card *card)
+ 					continue;
+ 
+ 				ret = snd_soc_component_probe(component, card);
+-				if (ret < 0)
++				if (ret < 0) {
++					if (rtd->dai_link->num_codecs == 1 &&
++					    component == snd_soc_rtd_to_codec(rtd, 0)->component)
++						*failed = rtd->dai_link;
+ 					return ret;
++				}
+ 			}
+ 		}
+ 	}
+@@ -1682,14 +1693,46 @@ static void snd_soc_unbind_card(struct snd_soc_card *card)
+ 	}
+ }
+ 
++/*
++ * Only a static link survives topology cleanup. Never keep a pointer to
++ * a failed dynamic frontend, or guess between multiple optional codecs.
++ */
++static struct snd_soc_dai_link *soc_optional_backend(struct snd_soc_card *card,
++						     struct snd_soc_dai_link *failed,
++						     int err)
++{
++	struct snd_soc_dai_link *link, *backend = NULL;
++	int i;
++
++	for_each_card_prelinks(card, i, link) {
++		if (link->optional_codec && link->no_pcm && !link->ignore) {
++			if (backend)
++				return NULL;
++			backend = link;
++		}
++	}
++
++	if (!backend || err == -EPROBE_DEFER)
++		return NULL;
++
++	if (backend->optional_tplg_failed || failed == backend ||
++	    (failed && failed->dynamic && failed->optional_codec))
++		return backend;
++
++	return NULL;
++}
++
+ static int snd_soc_bind_card(struct snd_soc_card *card)
+ {
+ 	struct snd_soc_pcm_runtime *rtd;
+ 	struct snd_soc_component *component;
+ 	struct snd_soc_dapm_context *dapm = snd_soc_card_to_dapm(card);
++	struct snd_soc_dai_link *failed;
+ 	int ret;
+ 
+ 	snd_soc_card_mutex_lock_root(card);
++retry:
++	failed = NULL;
+ 	snd_soc_fill_dummy_dai(card);
+ 
+ 	snd_soc_dapm_init(dapm, card, NULL);
+@@ -1739,7 +1782,7 @@ static int snd_soc_bind_card(struct snd_soc_card *card)
+ 		goto probe_end;
+ 
+ 	/* probe all components used by DAI links on this card */
+-	ret = soc_probe_link_components(card);
++	ret = soc_probe_link_components(card, &failed);
+ 	if (ret < 0) {
+ 		if (ret != -EPROBE_DEFER) {
+ 			dev_err(card->dev,
+@@ -1757,7 +1800,7 @@ static int snd_soc_bind_card(struct snd_soc_card *card)
+ 	}
+ 
+ 	/* probe all DAI links on this card */
+-	ret = soc_probe_link_dais(card);
++	ret = soc_probe_link_dais(card, &failed);
+ 	if (ret < 0) {
+ 		dev_err(card->dev,
+ 			"ASoC: failed to instantiate card %d\n", ret);
+@@ -1766,8 +1809,10 @@ static int snd_soc_bind_card(struct snd_soc_card *card)
+ 
+ 	for_each_card_rtds(card, rtd) {
+ 		ret = soc_init_pcm_runtime(card, rtd);
+-		if (ret < 0)
++		if (ret < 0) {
++			failed = rtd->dai_link;
+ 			goto probe_end;
++		}
+ 	}
+ 
+ 	snd_soc_dapm_link_dai_widgets(card);
+@@ -1866,8 +1911,16 @@ static int snd_soc_bind_card(struct snd_soc_card *card)
+ 
+ probe_end:
+ 	if (ret < 0) {
++		failed = soc_optional_backend(card, failed, ret);
++
+ 		snd_soc_remove_device_links(card);
+ 		soc_cleanup_card_resources(card);
++		if (failed) {
++			dev_warn(card->dev, "retrying without optional backend %s: %d\n",
++				 failed->name, ret);
++			failed->ignore = true;
++			goto retry;
++		}
+ 	}
+ 
+ 	if (ret == -EPROBE_DEFER) {

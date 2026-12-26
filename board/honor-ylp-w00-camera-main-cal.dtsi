@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/* Only the model-specific AF cell. No export of module identity bytes. */
+&cci0_i2c1 {
+	m190_eeprom: eeprom@50 {
+		compatible = "honor,c923qcp-m190-eeprom";
+		reg = <0x50>;
+		dovdd-supply = <&l8b>;
+		ls1-supply = <&ls1b>;
+		ls2-supply = <&ls2b>;
+
+		nvmem-layout {
+			compatible = "fixed-layout";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			m190_af: focus@71a {
+				reg = <0x71a 5>;
+			};
+		};
+	};
+};

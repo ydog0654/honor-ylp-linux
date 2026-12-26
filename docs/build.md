@@ -22,7 +22,7 @@ tools/prepare.sh "$work/upstream" "$work/linux"
 An existing Linux Git repository with [the required commit](../kernel/upstream)
 works in place of `"$work/upstream"`. The script archives that commit
 without changing the input checkout. It applies the [series](../kernel/series)
-in file order, copies [the board sources](../board/) and checks all 477
+in file order, copies [the board sources](../board/) and checks all 595
 listed files. Look for `Verified Linux sources`. A missing commit, patch
 error or hash mismatch stops preparation. Use a fresh destination outside
 any Git checkout for each replay.
@@ -133,6 +133,44 @@ depend on host controller availability. This repository does not package the Dro
 The ARM64 preview enables BPF JIT by default and retains the interpreter.
 Check `/proc/sys/net/core/bpf_jit_enable` after boot. With the filesystem
 profile, UDF and the Pogo relay share the in-tree CRC-ITU-T module.
+
+### Joint camera and audio checks
+
+Use the [optional fragment](../kernel/joint.config) with the dual-role USB
+profile. The command selects OTG, builds the affected ARM64 objects and
+checks separate camera and DP device trees plus the microphone overlay.
+
+```sh
+YLP_JOINT=1 tools/build.sh "$work/linux" "$work/joint" check
+```
+
+The base tree still uses the inherited framebuffer. The integrated system
+combines dual DSI, camera, microphone and DP wiring in a different tree.
+Neither standalone DTB is a replacement for that tree.
+
+To build and test the [media components](../nixos/media/) on the host,
+run the following from the repository root with Nix available.
+
+```sh
+nix-build --no-out-link -E 'let pkgs = import (import ./shell.nix).nixpkgsSource {}; in pkgs.callPackage ./nixos/media {}'
+```
+
+For topology compilation, supply GNU m4, alsatplg and an [AudioReach](https://github.com/linux-msm/audioreach-topology)
+topology checkout at `35e482d209ecacdda205eea75866a957396e7b0a`.
+Set `TOPOLOGY` to the directory containing `audioreach/` and `util/`.
+
+```sh
+m4 -I "$TOPOLOGY" nixos/media/ylp.m4 > "$work/mm3.conf"
+m4 -I "$TOPOLOGY" -DWITH_DP nixos/media/ylp.m4 > "$work/mm3-mm5.conf"
+alsatplg -c "$work/mm3.conf" -o "$work/mm3.tplg"
+alsatplg -c "$work/mm3-mm5.conf" -o "$work/mm3-mm5.tplg"
+```
+
+Both variants require 48 kHz S16_LE capture on three channels. The second
+adds two-channel DP playback. The compiler may report unresolved
+`TX_CODEC_DMA_TX_3 Capture` and `DISPLAY_PORT_RX_0 Playback` endpoints.
+The matching DSP port driver supplies them at runtime. Device binding and
+external audio on the combined system remain untested.
 
 ## 3. Link the kernel and modules
 

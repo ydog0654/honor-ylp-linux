@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/* CCI0 master 1, PMK8850 clock output 1, PHY1. */
+&apps_rsc {
+	regulators-0 {
+		l9b: ldo9 {
+			regulator-name = "pmh0101_l9";
+			regulator-min-microvolt = <2800000>;
+			regulator-max-microvolt = <2800000>;
+			regulator-allow-set-load;
+			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		l16b: ldo16 {
+			regulator-name = "pmh0101_l16";
+			regulator-min-microvolt = <2950000>;
+			regulator-max-microvolt = <2950000>;
+			regulator-allow-set-load;
+			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM RPMH_REGULATOR_MODE_AUTO>;
+		};
+
+		ls1b: ls1 {
+			regulator-name = "pmh0101_ls1";
+		};
+
+		ls2b: ls2 {
+			regulator-name = "pmh0101_ls2";
+		};
+	};
+};
+
+&ylp_l3i {
+	regulator-allow-set-load;
+	regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM RPMH_REGULATOR_MODE_AUTO>;
+};
+
+&spmi_bus0 {
+	pmic@3 {
+		compatible = "qcom,pmh0110", "qcom,spmi-pmic";
+		reg = <3 SPMI_USID>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		ylp_pmh_d_gpios: gpio@8800 {
+			compatible = "qcom,pmh0110-gpio", "qcom,spmi-gpio";
+			reg = <0x8800>;
+			gpio-controller;
+			gpio-ranges = <&ylp_pmh_d_gpios 0 0 14>;
+			#gpio-cells = <2>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+
+			main_dvdd: camera-dvdd-state {
+				pins = "gpio7";
+				function = "normal";
+				power-source = <2>;
+				qcom,drive-strength = <2>;
+				input-disable;
+				output-low;
+			};
+		};
+	};
+};
+
+&ylp_pmk_gpios {
+	main_mclk: camera-mclk1-state {
+		pins = "gpio1";
+		function = "func2";
+		power-source = <0>;
+		output-enable;
+	};
+
+	main_mclk_sleep: camera-mclk1-sleep-state {
+		pins = "gpio1";
+		function = "func2";
+		bias-high-impedance;
+	};
+};
+
+&tlmm {
+	main_reset: main-reset-state {
+		pins = "gpio106";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		output-low;
+	};
+
+	main_reset_sleep: main-reset-sleep-state {
+		pins = "gpio106";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+		output-low;
+	};
+};
+
+/* SP4 uses the TLMM strong pull only while CCI owns the live bus. */
+&cci0_i2c1_default {
+	scl-pins {
+		/delete-property/ bias-disable;
+		bias-pull-up = <2200>;
+	};
+
+	sda-pins {
+		/delete-property/ bias-disable;
+		bias-pull-up = <2200>;
+	};
+};
+
+&cci0_i2c1_sleep {
+	scl-pins {
+		function = "cci_i2c_scl";
+	};
+
+	sda-pins {
+		function = "cci_i2c_sda";
+	};
+};
+
+&cci0 {
+	pinctrl-0 = <&cci0_i2c1_default>;
+	pinctrl-1 = <&cci0_i2c1_sleep>;
+	status = "okay";
+};
+
+&cci0_i2c0 {
+	status = "disabled";
+};
+
+&cci0_i2c1 {
+	clock-frequency = <400000>;
+
+	main_camera: camera@36 {
+		compatible = "ovti,ov13b10";
+		reg = <0x36>;
+		clocks = <&rpmhcc RPMH_DIV_CLK1>;
+		avdd-supply = <&l9b>;
+		dovdd-supply = <&l8b>;
+		afvdd-supply = <&l16b>;
+		ls1-supply = <&ls1b>;
+		ls2-supply = <&ls2b>;
+		reset-gpios = <&tlmm 106 GPIO_ACTIVE_LOW>;
+		enable-gpios = <&ylp_pmh_d_gpios 7 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default", "sleep";
+		pinctrl-0 = <&main_mclk &main_reset &main_dvdd>;
+		pinctrl-1 = <&main_mclk_sleep &main_reset_sleep &main_dvdd>;
+		orientation = <1>;
+		rotation = <90>;
+
+		port {
+			main_out: endpoint {
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <560000000>;
+				remote-endpoint = <&phy1_in>;
+			};
+		};
+	};
+};
+
+&csiphy1 {
+	vdda-1p2-supply = <&l1d>;
+	vdda-0p9-supply = <&ylp_l3i>;
+	status = "okay";
+};
+
+&csiphy1_in_port {
+	phy1_in: endpoint {
+		data-lanes = <1 2 3 4>;
+		remote-endpoint = <&main_out>;
+	};
+};
+
+&csiphy1_out_port {
+	phy1_out: endpoint {
+		remote-endpoint = <&ylp_camss1_in>;
+	};
+};
+
+&camss_csiphy1_in_port {
+	ylp_camss1_in: endpoint {
+		data-lanes = <1 2 3 4>;
+		remote-endpoint = <&phy1_out>;
+	};
+};

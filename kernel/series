@@ -80,3 +80,7 @@
 0081-ylp-cabl.patch
 0082-iris-gen2-decode.patch
 0083-ylp-sleep-diagnostics.patch
+0084-ylp-camera.patch
+0085-ylp-audio-routes.patch
+0086-ylp-active-power.patch
+0087-ylp-dp-altmode.patch
