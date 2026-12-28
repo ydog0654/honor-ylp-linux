@@ -1,0 +1,12 @@
+{
+  "components": ["daily", "browser", "media", "development"],
+  "hostname": "ylp-tablet",
+  "locale": "zh_CN.UTF-8",
+  "network": "dhcp",
+  "packages": [],
+  "password": true,
+  "profile": "gnome",
+  "ssh_key": null,
+  "timezone": "Asia/Shanghai",
+  "username": "tabletuser"
+}
