@@ -1,5 +1,14 @@
 # 荣耀 MagicPad 3 Pro 主线 Linux 适配
 
+## 首次安装 / Agent 接手
+
+> 已解锁且具备自定义系统启动条件的 YLP-W00 VB 方可使用。Use at your own risk；迁移会清除原 userdata。本仓只提供源码，不提供成品镜像。
+
+- **[从零复刻完整实施手册](reproduce-from-zero.zh-CN.md)**：首次安装主入口，包含 Windows/macOS/Linux 环境、原厂取件、NixOS 配置、产物与分区、首启排错。
+- [Agent 指南](agent-guide.zh-CN.md)：任务交接、版本和验收标准。
+- [构建入口索引](../reproduce/README.md)：原厂输入、板级源码、引导和根系统的参考实现。
+- [平板本机构建与更新](tablet-build.zh-CN.md)：已经安装的设备使用。
+
 [English](../README.md) · [快速开始](getting-started.md#中文快速开始) · [Agent 指南](agent-guide.zh-CN.md) · [从零复刻](reproduce-from-zero.zh-CN.md) · [硬件状态](hardware.md) · [启动链与分区](boot-layout.zh-CN.md) · [完整构建依赖](full-build.zh-CN.md) · [贡献指南](../CONTRIBUTING.md#中文) · [更新记录](../CHANGELOG.md)
 
 **YLP-W00 VB · SM8850P · Linux v7.4 · ARM64 · [v0.1.2 源码发布版](https://github.com/ydog0654/honor-ylp-linux/releases/tag/v0.1.2)**

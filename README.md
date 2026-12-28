@@ -2,6 +2,30 @@
 
 **YLP-W00 VB · SM8850P · Linux v7.4 · ARM64 · [v0.1.2 source release](https://github.com/ydog0654/honor-ylp-linux/releases/tag/v0.1.2)**
 
+## Start here / 从零安装必读
+
+> **Already-unlocked YLP-W00 VB only. Use at your own risk.** Migration erases Android userdata.
+> **仅适用于已解锁且具备自定义系统启动条件的 YLP-W00 VB。风险自担，迁移会清除原 userdata。** 源码发布，不提供刷机镜像或原厂私有输入。
+
+| What you want / 你的目标 | Start with / 首先阅读 |
+| --- | --- |
+| **Install Linux/NixOS from scratch / 从零安装完整架构** | **[完整中文实施手册](docs/reproduce-from-zero.zh-CN.md)** · **[English reproduction manual](docs/reproduce-from-zero.md)** |
+| **Give the whole task to an Agent / 交给编程 Agent** | [中文 Agent 指南](docs/agent-guide.zh-CN.md) · [English Agent guide](docs/agent-guide.md) |
+| Find exact stock inputs, build sources and formats / 查原厂取件、各组件构建入口 | [Reproduction workflow / 构建入口索引](reproduce/README.md) |
+| Already running Linux; update or maintain it / 平板已安装，从本机更新 | [Native build and updates](docs/tablet-build.md) · [平板本地构建](docs/tablet-build.zh-CN.md) |
+| Only inspect/compile the kernel preview / 只研究或预览编译 | [Preview build](docs/build.md) |
+
+**New devices:** start with the reproduction manual, not the preview build.
+It covers Windows/macOS/Linux host choices, input extraction, target-specific
+pairing, configurable NixOS, artifact-to-partition mapping, and staged
+diagnosis. Remaining prerequisites and validation limits are marked at
+their build stages. The new-device source entries are on main after the
+v0.1.2 release tag; use the exact reproducible snapshot listed in the manual.
+
+**第一次安装请先读完整实施手册（不是预览构建）。** 手册按原厂输入、独立引导、
+NixOS 自定义用户名/密码/桌面/软件、配对制卷、分区对应及首启排错逐项说明，并
+标出仍需的本地依赖与实机验收。不要直接检出旧 v0.1.2 标签后执行新增入口。
+
 [中文导览](docs/zh-CN.md) · [Getting started](docs/getting-started.md) · [Agent guide](docs/agent-guide.md) · [From zero](docs/reproduce-from-zero.md) · [Hardware status](docs/hardware.md) · [Build](docs/build.md) · [Full-system input checklist](docs/full-build.md) · [Boot layout](docs/boot-layout.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
 
 This independent port contains Linux patches, device trees, a U-Boot port,
@@ -9,7 +33,7 @@ Pogo keyboard and touchpad support, and a minimal NixOS stage 2 example.
 HONOR does not maintain it. Some changes are board-specific and remain outside
 upstream Linux.
 
-**Start with the [preview build](docs/build.md).** Its base device tree
+**For source exploration only, start with the [preview build](docs/build.md).** Its base device tree
 uses an inherited framebuffer. The preview omits boot integration,
 firmware, calibration and the personal desktop. There is no flashable image. Keep the base DTB off
 a working tablet. See [boot and partition formats](docs/boot-layout.md)
