@@ -7,17 +7,104 @@ This log tracks source releases. Dates use UTC+8. See the
 
 ## v0.1.2 · 2026-12-28
 
-- Default to [disconnected WCN7861 PDEV sleep](docs/integration.md#wcn7861-sleep)
-  on YLP-W00. Keep full shutdown selectable, WoW opt-in and residency diagnostics off.
-- Preserve the PCIe link and firmware context after a verified target ACK and
-  MHI M3. Pair M0 with a matching PDEV resume event before data IRQs resume.
-  Carry RC0's 80 µs power-on timing into the daily tree.
-- Integrate the [driver fixes](docs/sources.md#v012) for resource ownership,
-  DMA, UFS, USB-C, display, video, capture and input. Keep speaker protection
-  and wait for rendered audio before completing a full-period PCM40 drain.
-- [Tablet evidence](docs/hardware.md#v012) confirms same-generation resume
-  with no L2 timeout in the tested cycle. Actual L1.2 residency, sustained
-  power and repeatability remain open. No boot layout or firmware update.
+[Release](https://github.com/ydog0654/honor-ylp-linux/releases/tag/v0.1.2) ·
+[Compare v0.1.1…v0.1.2](https://github.com/ydog0654/honor-ylp-linux/compare/v0.1.1...v0.1.2) ·
+[中文详细变更](#v012-中文详细变更) · [Hardware evidence](docs/hardware.md#v012)
+
+This is a stability and efficiency release, not a new boot architecture.
+The internal Linux integration advanced by 127 commits from the v0.1.1
+kernel baseline. That count includes integration, corrections and reverts,
+not 127 distinct bugs or 127 public patch files. The public release adds
+three grouped patches (0098–0100) to the existing series: **99 patches,
+42 board files and 627 matching source-manifest entries** in total.
+
+### Wireless, PCIe and suspend
+
+[Patch 0100](kernel/0100-ylp-wcn-standby.patch) ·
+[Board tree](board/honor-ylp-w00-peach.dtsi) ·
+[Sleep policy](docs/integration.md#wcn7861-sleep)
+
+- Default to disconnected WCN7861 PDEV sleep during s2idle **on YLP-W00**.
+  With no WoW triggers, the station may disconnect; the firmware must
+  acknowledge PDEV suspend before the driver retains the PCIe link and
+  enters device MHI M3. Restore M0 and wait for the matching PDEV resume
+  event before resuming data interrupts. Reassociation is expected.
+- Retain the original full-stop path (explicitly select
+  `ath12k.pdev_sleep=N` with WoW triggers cleared); WoW is opt-in, and
+  residency diagnostics remain off by default.
+- Restore saved PCI state on aborted suspend, validate PM/config accesses,
+  MHI state and reset completion, and sequence MSI and bus ownership
+  through reset and resume. Reject inaccessible or already-lost links
+  instead of declaring a transition successful.
+- Preserve published MHI/QRTR DMA ownership across M3, serialize new
+  publications with the handoff, and handle terminal/error states;
+  avoid redundant cursor division and replenish consumed RX buffers
+  even when an aggregate is incomplete.
+- Validate HTC control lengths and distinguish ACK, NACK, send failure
+  and missing response. Keep WoW teardown, MAC station housekeeping
+  and wake interrupts paired with the active firmware generation.
+  A valid WoW NACK is not evidence of L1.2 failure.
+- Carry the existing RC0 80 µs L1SS power-on time through native board
+  composition. No unproven L23 register probes are included; the
+  full-stop L2 handshake remains a separate known issue.
+
+### System power, memory and buses
+
+[Patch 0098](kernel/0098-ylp-system-pm.patch)
+
+| Subsystem | Changes |
+| --- | --- |
+| CPU idle / SCMI | Remove stale resume checks and redundant channel waits; keep forced idle samples out of governor feedback. Separate optional PSCI/residency observations from full diagnostics. |
+| RPMh / interconnect / domains | Reuse batch storage and scalar votes, avoid redundant allocation and fixed-mask scans, update each port's QoS once, correct BWMON bandwidth units and shared-IRQ filtering, and avoid needless parent-domain locking. |
+| DMA / IPC / IOMMU | Order GPI events and GLINK shared-memory accesses according to producer ownership; avoid redundant coherent unmap translations and synchronizations; batch completed-intent reclamation; avoid clearing APR receive storage before copying. |
+| UFS | Serialize MCQ admission/accounting, derive queue depth from counters, check retained queues at Hibern8 resume, and resolve the variant's Hibern8 supplies directly. |
+| USB-C / UCSI | Preserve connector state on failed reads, retire delayed partner checks on detach, unwind incomplete registration, publish source PDOs only after a full read, and apply role/power changes once per snapshot. |
+| Thermal / PMIC | Program TSENS comparator windows as pairs, reuse the oldest CPU sample timestamp, group sensor fields, avoid needless cooling-state queries and poll the correct SPMI command channel. |
+
+### Display, media and input
+
+[Patch 0099](kernel/0099-ylp-media-input.patch) · [Pogo helper](pogo/auto.py)
+
+| Subsystem | Changes |
+| --- | --- |
+| DPU / CABL | Eliminate redundant frame-completion work, empty interrupt/flush reads and empty wait-queue locks; program mixer sources in one pass, avoid unnecessary SSPP clock forcing, keep the CABL LUT out of ordinary CRTC copies and reconcile backlight readback. |
+| Adreno / DRM memory | Order HFI responses against the producer index, preserve the next task's frequency hint at retirement, reuse fence samples, publish resident pages only after successful SG setup and reuse the active batch PM reference. |
+| Iris | Require firmware INIT and complete idle acknowledgements before collapse, retain fixed interconnect votes during DDR updates, share QBUF runtime-PM ownership with submission, and unlink completed buffers directly. |
+| Camera / capture | Pack CCI mode-table writes directly into queue words; validate the active MM3 capture period length. No new claim of camera calibration or external-display acceptance. |
+| T174 / QSH / Pogo | Use the appropriate CRC and word-wise frame checks, reuse contact visit marks, preserve the first sensor report event, and reuse open sysfs files for Pogo sensor and display snapshots. |
+
+### Audio and build pairing
+
+- PCM40: wait for actual rendered completion before declaring the final
+  full-period drain complete ([drain](kernel/pcm40/drain-rendered.patch)).
+  Separate monitoring and playback request storage
+  ([requests](kernel/pcm40/packets.patch)), build the monitor selector in
+  place ([monitor](kernel/pcm40/monitor.patch)), and skip unchanged report
+  copies ([snapshots](kernel/pcm40/scan-copy.patch)). The speaker protection
+  policy and v0.1.1 volume curve remain in place.
+- Pair the updated board fragment, complete kernel series, manifest and
+  [local daily composition](tools/daily/compose.py). Keep the existing
+  A/B boot-manager layout, fixed 165 Hz mode, CABL and desktop integration.
+  The release remains source-only; private device inputs must be obtained
+  locally as described in [full build](docs/full-build.md).
+
+### Validation and known limits
+
+- Offline: host and AArch64 policy replays, affected ARM64 objects and
+  module builds, source manifest replay (99 patches/42 board files/627
+  matching entries), PCM40/Pogo checks, and integrated DTB composition.
+  The workstation volume was built and read back offline.
+- Tablet: the opt-in PDEV precursor `473078a7` passed a 75.17 s
+  battery-only suspend, PDEV ACK, MHI M3 and same-generation resume
+  without L2 timeout in that cycle. Wi-Fi reassociated after approximately
+  8.89 s and bidirectional traffic passed. The release changes the
+  default selection and board eligibility; that change was checked offline
+  at release time.
+- Long-duration power, repeatability, actual PCIe L1.2 residency and
+  whole-SoC SS3 residency are not established by this run. Earlier
+  135 mW standby evidence predates PDEV. DP, USB 10 Gbps and the disabled
+  camera flash retain their existing acceptance limits; see the
+  [hardware status](docs/hardware.md).
 
 ## v0.1.1 · 2026-12-27
 
@@ -149,6 +236,32 @@ Earlier development and exact per-subsystem changes are recorded in
 [the patch guide](docs/sources.md) and Git history.
 
 ## 中文索引
+
+### v0.1.2 中文详细变更
+
+[正式发布](https://github.com/ydog0654/honor-ylp-linux/releases/tag/v0.1.2) ·
+[与 v0.1.1 对比](https://github.com/ydog0654/honor-ylp-linux/compare/v0.1.1...v0.1.2) ·
+[硬件实测范围](docs/hardware.md#v012)
+
+本版以稳定性和驱动效率为主，不更改启动架构。内部 Linux 从 v0.1.1 内核基线新增 **127 个提交**，包含修复、优化、整合和回退，不等同于 127 个独立 Bug。公开仓将最终源码差异整理为 **3 组新增补丁（0098–0100）**，完整源码序列共 99 份补丁、42 份板级文件，627 项文件摘要匹配。
+
+| 调用链 | 本次修复与优化 | 对应源码 |
+| --- | --- | --- |
+| 无线待机 | YLP-W00 默认非保联 PDEV 挂起，等待固件真实 ACK 后进入 MHI M3，同代 M0 恢复并确认 PDEV resume 后再恢复数据 IRQ。允许断联重连；保留全停回退，WoW 和驻留诊断默认非启用。 | [0100](kernel/0100-ylp-wcn-standby.patch)、[策略](docs/integration.md#wcn7861-sleep) |
+| PCIe / MHI / QRTR | 修复挂起中止时 PCI 配置恢复、配置读失败、MHI 状态与复位检查、MSI 顺序；M3 保留 DMA 归属和 QRTR 通道，避免未决请求与挂起交错，改善 RX 缓冲回收；RC0 80 µs 时序随组合板树保留。 | [0100](kernel/0100-ylp-wcn-standby.patch)、[板树](board/honor-ylp-w00-peach.dtsi) |
+| CPU / 电源域 / 互联 | 移除过期 SCMI 检查与重复等待，修正 governor 统计；减少 RPMh 临时分配、重复 QoS 写入、空闲域锁竞争，修正 BWMON 单位与共享中断判断。 | [0098](kernel/0098-ylp-system-pm.patch) |
+| IPC / DMA / IOMMU | 修正 GPI、GLINK 生产者与缓冲区归属的访问顺序，批量回收传输项，减少一致性 DMA 的重复转换、同步与 APR 缓冲预清零。 | [0098](kernel/0098-ylp-system-pm.patch) |
+| UFS 存储 | MCQ 派发记账与队列深度一致化；Hibern8 恢复核对保留队列并复用变体供电引用。 | [0098](kernel/0098-ylp-system-pm.patch) |
+| USB-C / 充电角色 | 修复状态读取失败导致缓存异常、拔出后的延迟检查及部分注册失败清理；完整读取后才发布供电能力，合并角色与电源状态更新。 | [0098](kernel/0098-ylp-system-pm.patch) |
+| 温控 / PMIC | 成组配置 TSENS 字段和窗口，复用样本时间戳，减少无效温控查询并修正 SPMI 命令通道轮询。 | [0098](kernel/0098-ylp-system-pm.patch) |
+| DPU / CABL 显示 | 去除重复帧完成工作、空闲 vblank 寄存器读取和空等待锁；合并 mixer 源配置，减少无条件 SSPP 时钟操作和 LUT 状态复制，校正背光回读。 | [0099](kernel/0099-ylp-media-input.patch) |
+| Adreno GPU | 修正 HFI 响应顺序、任务接续调频提示及 SG 建立成功后才发布驻留页；复用 fence 与活动批次 PM 引用。 | [0099](kernel/0099-ylp-media-input.patch) |
+| Iris 视频硬解 | 等待固件 INIT 和完整 idle 确认，保持变档时的必要带宽票，合并 QBUF 与 HFI 提交流程的 PM 引用，减少缓冲查找。 | [0099](kernel/0099-ylp-media-input.patch) |
+| 摄像头 / 麦克风 | CCI 模式表直接生成队列字，避免中间复制；校验 MM3 活动采集周期长度。 | [0099](kernel/0099-ylp-media-input.patch) |
+| 触控 / 传感器 / Pogo | 优化触控 CRC、帧校验和接触点标记，保留 QSH 首个事件；复用 Pogo 传感器与显示 sysfs 文件。 | [0099](kernel/0099-ylp-media-input.patch)、[Pogo](pogo/auto.py) |
+| PCM40 扬声器 | 整周期尾包必须等 DSP 确认渲染后才结束排空；监控与播放请求分离、原地生成监控选择器、不重复写等值快照。原扬声器保护和 0.1.1 低音量曲线保留。 | [PCM40 补丁](kernel/pcm40/) |
+
+**实机与离线范围：** 本机 PDEV 前置候选完成一次 75.17 秒拔线挂起，ACK、MHI M3、同代恢复正常，未见 L2 超时；Wi-Fi 约 8.89 秒重连且双向通信通过。正式版默认选择的变化经过离线回放和构建验证。源码重放、ARM64 定向检查、PCM40/Pogo 校验及组合 DTB 验证均已完成。实际 L1.2 驻留、整机 SS3 驻留及长时功耗仍待实测，不将离线效率改善折算为节电瓦数。全停的历史 L2 超时、DP、USB 10 Gbps 和闪光灯保留原有验证边界。
 
 - 12 月 27 日发布 [v0.1.0](https://github.com/ydog0654/honor-ylp-linux/releases/tag/v0.1.0)。提供[日用配置、第一阶段和离线制卷入口](docs/local-build.md)，合入驱动审计修复和 Iris 视频优化。见[正式卷首启与视频实测](docs/hardware.md#v010)。
 
