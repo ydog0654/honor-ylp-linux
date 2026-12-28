@@ -1,5 +1,7 @@
 # Getting started
 
+For first migration and a new device, see the [reproduction implementation manual](reproduce-from-zero.md) ([中文](reproduce-from-zero.zh-CN.md)).
+
 [中文快速开始](#中文快速开始) · [Overview](../README.md) · [Hardware status](hardware.md) · [Contributing](../CONTRIBUTING.md)
 
 ## 1. Choose your goal

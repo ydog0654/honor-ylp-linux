@@ -1,5 +1,7 @@
 # Full system build: inputs and reproducibility boundary
 
+For first migration and a new device, see the [reproduction implementation manual](reproduce-from-zero.md) ([中文](reproduce-from-zero.zh-CN.md)).
+
 [中文版](full-build.zh-CN.md) · [Public build](build.md) · [Boot layout](boot-layout.md) · [Integration](integration.md)
 
 This document distinguishes a clean-checkout source build from a complete

@@ -1,10 +1,12 @@
 # 面向 Agent 的构建与集成指南
 
-[English](agent-guide.md) · [项目导览](zh-CN.md) · [完整构建依赖](full-build.zh-CN.md) · [硬件验收](hardware.md)
+[English](agent-guide.md) · [项目导览](zh-CN.md) · [完整构建依赖](full-build.zh-CN.md) · [硬件验收](hardware.md) · [从零复刻实施手册](reproduce-from-zero.zh-CN.md)
 
 本页供接手本项目的编程 Agent 和开发者使用。目标是从公开源码独立复现可构建部分、识别日用系统所需的本地输入，并准确交付配对产物，而非猜测安装方法。当前公开版本是 **v0.1.2 源码发布版**，面向 HONOR MagicPad 3 Pro **YLP-W00 VB / SM8850P / ARM64**，Linux 基线为 v7.4。
 
 > 首次安装工具不公开。公开仓不提供可直接刷入的镜像。首次迁移会清除原 userdata，可能无法启动；用户必须自行备份、准备恢复路径并承担风险。不要在没有设备所有者明确授权的情况下操作真实分区。离线构建成功、QEMU 启动或历史同型号实测均不构成当前设备的实机验收。
+
+首次接手或迁移请先读[从零复刻实施手册](reproduce-from-zero.zh-CN.md)，包括原厂分区和文件来源、机主账户/桌面/软件选择、NixOS 构建、根盘独立配对和失败分层诊断。
 
 ## 1. 接手后先确定目标
 
@@ -31,7 +33,7 @@
 | boot_a | Android boot image v4，96 MiB | ARMd + BM01；公开 ELF 不能直接替代实际封装 |
 | boot_b | Android boot image v4，96 MiB | 独立 RAM 救援系统；成品未公开 |
 | recovery_a | 裸 ext4，64 MiB，4 KiB 块、无日志 | 主用内核卷 |
-| recovery_b | 同布局的可选 64 MiB Linux 卷 | 备用内核，实机启动未验收 |
+| recovery_b | 同布局的可选 64 MiB Linux 卷 | 备用内核，已实测手动选择 B 和返回 A；每台设备需单独验收 |
 | userdata | 裸 ext4，卷标 YLP-ROOTFS | 两个 Linux 内核共享的持久根文件系统、Nix Store、系统代及个人数据 |
 
 Linux A/B 只是内核卷选择，不等于 Android 固件活动槽。BM01 读取卷中的 Image、board.dtb、initramfs.cpio.gz、cmdline；Linux 不使用 kexec。保留 GPT 边界、其他分区和原厂启动链。详细格式、容量限制和可选版本清单见[启动链与分区](boot-layout.zh-CN.md)。

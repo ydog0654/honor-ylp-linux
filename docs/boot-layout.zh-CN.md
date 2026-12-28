@@ -61,7 +61,7 @@ v0.1.0 的[第一阶段](../stage1/fs18)在挂载根盘前调用[槽位检查程
 | `boot_a` | Android boot image v4，96 MiB | ARMd 与 BM01。封装记录两个内核分区和救援分区的 GUID 以及默认 Linux 选项。 |
 | `boot_b` | Android boot image v4，96 MiB | 独立 B2 救援内核，内建 initramfs。整区回读与 B2 一致。历史 B1 已进入 RAM 根并取得 SSH，确切取件槽未确认。 |
 | `recovery_a` | 裸 ext4，64 MiB | 已实测的主用 Linux 卷。BM01 要求文件系统状态干净、4 KiB 块、无日志。 |
-| `recovery_b` | 64 MiB | 可选的独立 Linux B 卷，采用相同 ext4 布局，已做主机回放。原厂 Android Recovery 内容无法直接充当 Linux 卷。 |
+| `recovery_b` | 64 MiB | 可选的独立 Linux B 卷，采用相同 ext4 布局，已做主机回放和开发机手动 B 启动及返回 A 实测。原厂 Android Recovery 内容无法直接充当 Linux 卷。 |
 | `userdata` | 裸 ext4，卷标 `YLP-ROOTFS`，容量依存储版本 | 持久 NixOS 根文件系统、Nix Store、系统代和个人数据。BM01 不读写此分区。从原 Android 格式迁移会清除旧内容。 |
 
 保留 ABL、EFISP、Gunyah、GPT 和其他分区。离机备份必要数据，保留同板已验证的恢复路径。本仓不提供解锁、修改校验策略、分区迁移或刷写工具。

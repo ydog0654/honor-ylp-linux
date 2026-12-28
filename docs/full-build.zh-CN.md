@@ -1,5 +1,7 @@
 # 完整构建：依赖清单与复现边界
 
+首次迁移与从零复刻：[原厂输入、NixOS 用户配置及分层诊断](reproduce-from-zero.zh-CN.md)。
+
 [English](full-build.md) · [公开构建指南](build.md) · [启动链及分区](boot-layout.zh-CN.md) · [板级集成](integration.md)
 
 **仅克隆 v0.1.2 源码无法复现完整日用系统。** 下表列出 YLP-W00 VB 各组件的构建入口和所需本地输入。本仓不提供安装器、成品刷机镜像和原厂私有输入。

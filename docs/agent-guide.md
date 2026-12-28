@@ -1,6 +1,6 @@
 # Agent guide: source build and integration
 
-[中文](agent-guide.zh-CN.md) · [Overview](../README.md) · [Full-system inputs](full-build.md) · [Hardware evidence](hardware.md)
+[中文](agent-guide.zh-CN.md) · [Overview](../README.md) · [Full-system inputs](full-build.md) · [Hardware evidence](hardware.md) · [Reproduction from zero](reproduce-from-zero.md)
 
 This is the handoff guide for coding agents and developers reproducing the
 HONOR MagicPad 3 Pro **YLP-W00 VB / SM8850P / ARM64** port. The current public
@@ -14,6 +14,8 @@ matched build, not to guess an installation method.
 > prepare recovery and accept the risk. Do not operate physical partitions
 > without explicit owner authorization. An offline build, a generic virtual
 > machine boot or earlier hardware evidence is not acceptance of a new device.
+
+For a new unit, read the [reproduction manual](reproduce-from-zero.md) first. It covers stock partition/file sources, the owner’s account/desktop/software choices, NixOS building, device-specific root pairing and staged diagnosis.
 
 ## 1. Establish the goal and revision
 
@@ -45,7 +47,7 @@ chosen NixOS generation on userdata.
 | boot_a | Android boot image v4, 96 MiB | ARMd + U-Boot BM01; a standalone ELF is not this image |
 | boot_b | Android boot image v4, 96 MiB | Independent RAM rescue system, not distributed |
 | recovery_a | Raw ext4, 64 MiB, 4 KiB blocks, no journal | Primary Linux volume |
-| recovery_b | Optional matching 64 MiB ext4 volume | Spare kernel; hardware boot not accepted |
+| recovery_b | Optional matching 64 MiB ext4 volume | Spare kernel; manual B selection and return to A tested on the development device |
 | userdata | Raw ext4, label YLP-ROOTFS | Shared persistent root, Nix store, generations and personal data |
 
 Linux A/B select **kernel volumes**, not the Android firmware active slot.

@@ -104,7 +104,7 @@ storage capacities can differ.
 | `boot_a` | Android boot image v4, 96 MiB | ARMd and BM01. The package identifies the two kernel partitions and rescue partition by GUID and holds the default Linux choice. |
 | `boot_b` | Android boot image v4, 96 MiB | B2 rescue kernel with built-in initramfs. Full partition readback matched B2. A historical B1 rescue session reached RAM and SSH, with the exact source slot unconfirmed. |
 | `recovery_a` | Raw ext4, 64 MiB | Tested primary Linux boot volume. BM01 expects a clean filesystem with 4 KiB blocks and no journal. |
-| `recovery_b` | 64 MiB | Optional independent Linux B volume with the same ext4 layout. Tested in host replay. Stock Android recovery contents cannot serve as a Linux volume. |
+| `recovery_b` | 64 MiB | Optional independent Linux B volume with the same ext4 layout. Tested in host replay and by manual Linux B selection/return to A on the development device. Stock Android recovery contents cannot serve as a Linux volume. |
 | `userdata` | Raw ext4, label `YLP-ROOTFS`, size varies | Persistent NixOS root, Nix store, profiles and user data. BM01 leaves this partition alone. Conversion from the Android format destroys the previous contents. |
 
 Keep ABL, EFISP, Gunyah, GPT and all other partitions intact. Back up
