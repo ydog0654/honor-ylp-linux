@@ -1,0 +1,536 @@
+diff --git a/drivers/misc/fastrpc-ylp-gyro.h b/drivers/misc/fastrpc-ylp-gyro.h
+new file mode 100644
+index 0000000000..800ebf10d9
+--- /dev/null
++++ b/drivers/misc/fastrpc-ylp-gyro.h
+@@ -0,0 +1,114 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* YLP SP4 apps_std. Only the four operations of an existing gyro group save. */
++#ifndef FASTRPC_YLP_GYRO_H
++#define FASTRPC_YLP_GYRO_H
++
++#define YLP_TMP "/mnt/vendor/persist/sensors/registry/fstempfile"
++#define YLP_GYRO "/mnt/vendor/persist/sensors/registry/registry/sns_gyro_cal_persist_s0"
++
++struct ylp_gyro_arg {
++	const u8 *p;
++	u32 len;
++};
++
++static bool ylp_gyro_string(const struct ylp_gyro_arg *a, const char *str)
++{
++	return a->len == strlen(str) + 1 && !memcmp(a->p, str, a->len);
++}
++
++static int ylp_gyro_group(const struct ylp_gyro_arg *a)
++{
++	static const char * const suffix[] = { YLP_GYRO_SUFFIXES };
++	const u32 base = sizeof(YLP_GYRO) - 1;
++	unsigned int i;
++
++	if (a->len <= base || memcmp(a->p, YLP_GYRO, base))
++		return -1;
++	for (i = 0; i < YLP_GYRO_GROUPS; i++)
++		if (a->len - base == strlen(suffix[i]) + 1 &&
++		    !memcmp(a->p + base, suffix[i], a->len - base))
++			return i;
++	return -1;
++}
++
++/* All lengths are LE32. Input buffers start at the next 8-byte boundary.
++ * Never follow pointers from a reverse call. The caller owns a zeroed reply.
++ * False leaves the transaction intact for ordinary listener dispatch.
++ */
++static bool ylp_gyro_answer(struct fastrpc_ylp_next *s, const u32 call[4],
++			    const u8 *data, u32 capacity, u32 reply[4])
++{
++	struct ylp_gyro_arg a[5];
++	u32 sc = call[2], len = call[3], pos = 0;
++	u32 i, n = (sc >> 16) & 255;
++	int slot;
++
++	if (!s->apps_std || call[1] != s->apps_std || len > capacity ||
++	    len > YLP_GYRO_BYTES + 256 || s->calls == U32_MAX)
++		return false;
++	if (sc != 0x13050100 && sc != 0x05020100 && sc != 0x03010000 && sc != 0x1f030000)
++		return false;
++	for (i = 0; i < n; i++) {
++		if (len - pos < 4)
++			return false;
++		a[i].len = get_unaligned_le32(data + pos);
++		pos = (pos + 4 + 7) & ~7U;
++		if (!a[i].len || pos > len || a[i].len > len - pos)
++			return false;
++		a[i].p = data + pos;
++		pos += a[i].len;
++	}
++	if (len - pos != (sc & 0xff00 ? 4 : 0))
++		return false;
++
++	switch (sc) {
++	case 0x13050100: /* fopen_with_env */
++		if (s->opened || s->temp.length || s->sequence == U32_MAX ||
++		    a[0].len != 16 || get_unaligned_le32(data + pos) != 4 ||
++		    !ylp_gyro_string(&a[1], "ADSP_LIBRARY_PATH") ||
++		    !ylp_gyro_string(&a[2], ";") || !ylp_gyro_string(&a[3], YLP_TMP) ||
++		    !(ylp_gyro_string(&a[4], "w") || ylp_gyro_string(&a[4], "wb")))
++			return false;
++		for (i = 1; i < 5; i++)
++			if (get_unaligned_le32(a[0].p + 4 * (i - 1)) != a[i].len)
++				return false;
++		s->opened = 1;
++		reply[0] = 4;
++		reply[2] = ++s->sequence;
++		break;
++	case 0x05020100: /* fwrite */
++		if (!s->opened || s->temp.length || a[0].len != 8 ||
++		    get_unaligned_le32(a[0].p) != s->sequence ||
++		    get_unaligned_le32(a[0].p + 4) != a[1].len ||
++		    a[1].len > YLP_GYRO_BYTES || get_unaligned_le32(data + pos) != 8)
++			return false;
++		memcpy(s->temp.data, a[1].p, a[1].len);
++		s->temp.length = a[1].len;
++		reply[0] = 8;
++		reply[2] = a[1].len;
++		break;
++	case 0x03010000: /* fclose */
++		if (!s->opened || !s->temp.length || a[0].len != 4 ||
++		    get_unaligned_le32(a[0].p) != s->sequence)
++			return false;
++		s->opened = 0;
++		break;
++	case 0x1f030000: /* extended method 33, frename */
++		if (s->opened || !s->temp.length || a[0].len != 12 ||
++		    get_unaligned_le32(a[0].p) != 33 ||
++		    get_unaligned_le32(a[0].p + 4) != a[1].len ||
++		    get_unaligned_le32(a[0].p + 8) != a[2].len ||
++		    !ylp_gyro_string(&a[1], YLP_TMP))
++			return false;
++		slot = ylp_gyro_group(&a[2]);
++		if (slot < 0)
++			return false;
++		s->groups[slot] = s->temp;
++		s->temp.length = 0;
++		break;
++	}
++	s->calls++;
++	return true;
++}
++
++#endif
+diff --git a/drivers/misc/fastrpc.c b/drivers/misc/fastrpc.c
+index 24d86414e6..00b9e9e4f0 100644
+--- a/drivers/misc/fastrpc.c
++++ b/drivers/misc/fastrpc.c
+@@ -32,6 +32,9 @@
+ #include <linux/bitops.h>
+ #include <linux/compiler.h>
+ #include <linux/iopoll.h>
++#include <linux/unaligned.h>
++#include <uapi/misc/fastrpc-ylp.h>
++#include "fastrpc-ylp-gyro.h"
+ 
+ #define ADSP_DOMAIN_ID (0)
+ #define MDSP_DOMAIN_ID (1)
+@@ -265,7 +268,21 @@ struct fastrpc_map {
+ 	struct kref refcount;
+ };
+ 
++struct fastrpc_gyro {
++	struct work_struct work;
++	struct fastrpc_invoke_ctx *ctx;
++	struct fastrpc_ylp_next state;
++	struct fastrpc_ylp_next backup;
++	/* Saved before handing off DMA, never decoded from a remote pointer. */
++	u32 *prev;
++	const u32 *call;
++	const u8 *data;
++	u32 capacity;
++	bool busy;
++};
++
+ struct fastrpc_invoke_ctx {
++	struct fastrpc_gyro *gyro;
+ 	int nscalars;
+ 	int nbufs;
+ 	int retval;
+@@ -370,6 +387,7 @@ struct fastrpc_user {
+ 	bool poll_mode;
+ 	/* One YLP listener per file, serialized with RX by cctx->lock. */
+ 	struct wakeup_source *listener_ws;
++	bool listener_closing;
+ 	u64 reply_due;
+ 	/* Lock for lists */
+ 	spinlock_t lock;
+@@ -655,6 +673,7 @@ static void fastrpc_context_free(struct kref *ref)
+ 	idr_remove(&cctx->ctx_idr, FIELD_GET(FASTRPC_CTXID_MASK, ctx->ctxid));
+ 	spin_unlock_irqrestore(&cctx->lock, flags);
+ 
++	kvfree_sensitive(ctx->gyro, sizeof(*ctx->gyro));
+ 	kfree(ctx->maps);
+ 	kfree(ctx->olaps);
+ 	kfree(ctx->args);
+@@ -1193,6 +1212,9 @@ static int fastrpc_get_args(u32 kernel, struct fastrpc_invoke_ctx *ctx)
+ 	inbufs = REMOTE_SCALARS_INBUFS(ctx->sc);
+ 	metalen = fastrpc_get_meta_size(ctx);
+ 	pkt_size = fastrpc_get_payload_size(ctx, metalen);
++	/* Leave space even if the original NEXT2 had an empty reply. */
++	if (ctx->gyro)
++		pkt_size = ALIGN(pkt_size, FASTRPC_ALIGN) + 16;
+ 
+ 	err = fastrpc_create_maps(ctx);
+ 	if (err)
+@@ -1314,6 +1336,12 @@ static int fastrpc_get_args(u32 kernel, struct fastrpc_invoke_ctx *ctx)
+ 		rpra[i].dma.offset = (u64) ctx->args[i].ptr;
+ 	}
+ 
++	if (ctx->gyro) {
++		ctx->gyro->prev = (void *)(uintptr_t)rpra[0].buf.pv;
++		ctx->gyro->call = (void *)(uintptr_t)rpra[2].buf.pv;
++		ctx->gyro->data = (void *)(uintptr_t)rpra[3].buf.pv;
++		ctx->gyro->capacity = ctx->args[3].length;
++	}
+ bail:
+ 	if (err)
+ 		dev_err(dev, "Error: get invoke args failed:%d\n", err);
+@@ -1454,6 +1482,103 @@ static int fastrpc_invoke_send(struct fastrpc_session_ctx *sctx,
+ 	return ret;
+ }
+ 
++/* Only called after the previous response has retired. Keep the two output
++ * buffers and the original file, client and listener thread identities.
++ */
++static void fastrpc_gyro_reply(struct fastrpc_invoke_ctx *ctx, u32 token, const u32 reply[4])
++{
++	struct fastrpc_invoke_buf *list = fastrpc_invoke_buf_start(ctx->rpra, 4);
++	struct fastrpc_phy_page *pages = fastrpc_phy_page_start(list, 4);
++	struct fastrpc_gyro *g = ctx->gyro;
++	struct fastrpc_remote_buf *out = &ctx->rpra[1].buf;
++	u64 offset = ctx->msg_sz - 16;
++	u32 len = reply[0] ? reply[0] + 8 : 0;
++
++	g->prev[0] = token;
++	g->prev[1] = 0;
++	g->prev[2] = len;
++	g->prev[3] = g->capacity;
++	memcpy(ctx->buf->virt + offset, reply, 16);
++	out->pv = len ? (uintptr_t)(ctx->buf->virt + offset) : 0;
++	out->len = len;
++	list[1].num = !!len;
++	pages[1].addr = len ? (ctx->buf->dma_addr + offset) & PAGE_MASK : 0;
++	pages[1].size = len ? PAGE_SIZE : 0;
++	dma_wmb();
++}
++
++/*
++ * The regular listener is frozen. Try one nonblocking, single GLINK frame
++ * on the existing mapping. No intent negotiation or userspace access here.
++ * A fresh sequence rejects a late duplicate even when the IDR slot is reused.
++ */
++static void fastrpc_gyro_work(struct work_struct *work)
++{
++	struct fastrpc_gyro *g = container_of(work, struct fastrpc_gyro, work);
++	struct fastrpc_invoke_ctx *ctx = g->ctx;
++	struct fastrpc_channel_ctx *cctx = ctx->cctx;
++	unsigned long flags;
++	u32 call[4], reply[4] = {};
++	u32 calls = 0, mask = 0;
++	int i, ret = -EAGAIN;
++	bool held;
++
++	held = down_read_trylock(&cctx->send_sem);
++	spin_lock_irqsave(&cctx->lock, flags);
++	if (!ctx->response_pending || ctx->disconnected)
++		goto out;
++	dma_rmb();
++	memcpy(call, g->call, sizeof(call));
++	if (!held || !cctx->rpdev || !ctx->fl->listener_ws || ctx->fl->listener_closing ||
++	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
++		goto fallback;
++
++	/* Prepare rollback before publishing the new sequence to RX. */
++	g->backup = g->state;
++	if (ctx->fdlist[0] ||
++	    !ylp_gyro_answer(&g->state, call, g->data, g->capacity, reply)) {
++		ret = -EOPNOTSUPP;
++		goto fallback;
++	}
++
++	calls = g->state.calls;
++	for (i = 0; i < YLP_GYRO_GROUPS; i++)
++		if (g->state.groups[i].length)
++			mask |= BIT(i);
++	fastrpc_gyro_reply(ctx, call[0], reply);
++	ctx->ctxid = (ctx->ctxid & FASTRPC_CTXID_MASK) |
++		     FIELD_PREP(FASTRPC_CTXID_SEQ_MASK, (u64)atomic_inc_return(&cctx->ctx_seq));
++	ctx->msg.ctx = ctx->ctxid | SENSORS_PD;
++	g->busy = false;
++	spin_unlock_irqrestore(&cctx->lock, flags);
++
++	ret = rpmsg_trysend(cctx->rpdev->ept, &ctx->msg, sizeof(ctx->msg));
++	if (!ret) {
++		/* A fast response may already be queued or delivered to the waiter. */
++		if (call[2] == 0x1f030000)
++			pr_info_ratelimited("ylp-sensors-pd: gyro save boot_ms=%llu calls=%u groups=%#x\n",
++					    ktime_get_boottime_ns() / NSEC_PER_MSEC, calls, mask);
++		goto done;
++	}
++	/* GLINK refused the frame before placing any data in the FIFO. */
++	spin_lock_irqsave(&cctx->lock, flags);
++	g->state = g->backup;
++fallback:
++	g->busy = false;
++	fastrpc_listener_received(ctx);
++	ctx->is_work_done = true;
++	complete(&ctx->work);
++	fastrpc_context_schedule_put_work(ctx);
++	pr_info_ratelimited("ylp-sensors-pd: listener fallback boot_ms=%llu sc=%#x calls=%u rc=%d\n",
++			    ktime_get_boottime_ns() / NSEC_PER_MSEC, call[2], g->state.calls, ret);
++out:
++	spin_unlock_irqrestore(&cctx->lock, flags);
++done:
++	if (held)
++		up_read(&cctx->send_sem);
++	fastrpc_context_put(ctx);
++}
++
+ static u32 fastrpc_read_poll_addr(struct fastrpc_invoke_ctx *ctx)
+ {
+ 	dma_rmb();
+@@ -1545,9 +1670,10 @@ static int fastrpc_wait_for_completion(struct fastrpc_invoke_ctx *ctx,
+ 	return fastrpc_wait_for_response(ctx, kernel);
+ }
+ 
+-static int fastrpc_internal_invoke(struct fastrpc_user *fl,  u32 kernel,
++static int __fastrpc_internal_invoke(struct fastrpc_user *fl, u32 kernel,
+ 				   u32 handle, u32 sc,
+-				   struct fastrpc_invoke_args *args)
++				   struct fastrpc_invoke_args *args,
++				   struct fastrpc_ylp_next __user *next)
+ {
+ 	struct fastrpc_invoke_ctx *ctx = NULL;
+ 	int err = 0;
+@@ -1573,6 +1699,35 @@ static int fastrpc_internal_invoke(struct fastrpc_user *fl,  u32 kernel,
+ 	if (IS_ERR(ctx))
+ 		return PTR_ERR(ctx);
+ 
++	if (next) {
++		struct fastrpc_gyro *gyro;
++		int i;
++
++		if (args[0].length != 16 || args[1].length > SZ_64K ||
++		    args[2].length != 16 || args[3].length > SZ_64K) {
++			err = -EINVAL;
++			goto bail;
++		}
++		for (i = 0; i < 4; i++) {
++			if (args[i].fd != -1 || args[i].attr || ctx->olaps[i].offset) {
++				err = -EINVAL;
++				goto bail;
++			}
++		}
++		/* Delegation is optional. Plain NEXT2 still works under pressure. */
++		gyro = kvzalloc(sizeof(*gyro), GFP_KERNEL | __GFP_NOWARN);
++		if (gyro) {
++			ctx->gyro = gyro;
++			gyro->ctx = ctx;
++			INIT_WORK(&gyro->work, fastrpc_gyro_work);
++			if (get_user(gyro->state.apps_std, &next->apps_std) ||
++			    get_user(gyro->state.sequence, &next->sequence)) {
++				err = -EFAULT;
++				goto bail;
++			}
++		}
++	}
++
+ 	err = fastrpc_get_args(kernel, ctx);
+ 	if (err)
+ 		goto bail;
+@@ -1624,6 +1779,16 @@ static int fastrpc_internal_invoke(struct fastrpc_user *fl,  u32 kernel,
+ 	if (err)
+ 		goto bail;
+ 
++	/* A parked NEXT2 retains its original state until the real completion. */
++	if (ctx->gyro && ctx->gyro->state.calls) {
++		struct fastrpc_ylp_next *st = &ctx->gyro->state;
++		size_t len = sizeof(*st) - offsetof(struct fastrpc_ylp_next, sequence);
++
++		if (!next || copy_to_user(&next->sequence, &st->sequence, len)) {
++			err = -EFAULT;
++			goto bail;
++		}
++	}
+ 	/* Check the response from remote dsp */
+ 	err = ctx->retval;
+ 	if (err)
+@@ -1648,6 +1813,12 @@ static int fastrpc_internal_invoke(struct fastrpc_user *fl,  u32 kernel,
+ 	return err;
+ }
+ 
++static int fastrpc_internal_invoke(struct fastrpc_user *fl, u32 kernel,
++				   u32 handle, u32 sc, struct fastrpc_invoke_args *args)
++{
++	return __fastrpc_internal_invoke(fl, kernel, handle, sc, args, NULL);
++}
++
+ static bool is_session_rejected(struct fastrpc_user *fl, bool unsigned_pd_request)
+ {
+ 	/* Check if the device node is non-secure and channel is secure*/
+@@ -1942,6 +2113,14 @@ static int fastrpc_device_release(struct inode *inode, struct file *file)
+ 	struct wakeup_source *ws;
+ 	unsigned long flags;
+ 
++	/* A parked listener can still have an RX worker. Drain any send
++	 * already in progress and forbid rearming after INIT_RELEASE.
++	 */
++	if (fl->front_guard && fl->pd == SENSORS_PD) {
++		guard(rwsem_write)(&cctx->send_sem);
++		guard(spinlock_irqsave)(&cctx->lock);
++		fl->listener_closing = true;
++	}
+ 	release_err = fastrpc_release_current_dsp_process(fl);
+ 	if (fl->front_guard)
+ 		ylp_camera_pd_close(&fl->front_pd, release_err);
+@@ -2095,7 +2274,7 @@ static int fastrpc_init_attach(struct fastrpc_user *fl, int pd)
+ 				       sc, &args[0]);
+ }
+ 
+-static int fastrpc_invoke(struct fastrpc_user *fl, char __user *argp)
++static int fastrpc_invoke(struct fastrpc_user *fl, char __user *argp, bool delegate)
+ {
+ 	struct fastrpc_invoke_args *args = NULL;
+ 	struct fastrpc_invoke inv;
+@@ -2110,6 +2289,14 @@ static int fastrpc_invoke(struct fastrpc_user *fl, char __user *argp)
+ 	    fl->front_pd.mode != YLP_PD_READY)
+ 		return -EACCES;
+ 
++	if (delegate) {
++		if (fl->pd != SENSORS_PD || inv.handle != FASTRPC_LISTENER_HANDLE ||
++		    inv.sc != FASTRPC_LISTENER_NEXT2)
++			return -EACCES;
++		/* A profile without the executable gate can only do ordinary NEXT2. */
++		delegate = fl->front_guard && fl->listener_ws;
++	}
++
+ 	/* nscalars is truncated here to max supported value */
+ 	nscalars = REMOTE_SCALARS_LENGTH(inv.sc);
+ 	if (nscalars) {
+@@ -2124,7 +2311,8 @@ static int fastrpc_invoke(struct fastrpc_user *fl, char __user *argp)
+ 		}
+ 	}
+ 
+-	err = fastrpc_internal_invoke(fl, false, inv.handle, inv.sc, args);
++	err = __fastrpc_internal_invoke(fl, false, inv.handle, inv.sc, args,
++					delegate ? (struct fastrpc_ylp_next __user *)argp : NULL);
+ 	kfree(args);
+ 
+ 	return err;
+@@ -2547,7 +2735,8 @@ static long fastrpc_device_ioctl(struct file *file, unsigned int cmd,
+ 
+ 	switch (cmd) {
+ 	case FASTRPC_IOCTL_INVOKE:
+-		err = fastrpc_invoke(fl, argp);
++	case FASTRPC_IOCTL_YLP_NEXT:
++		err = fastrpc_invoke(fl, argp, cmd == FASTRPC_IOCTL_YLP_NEXT);
+ 		break;
+ 	case FASTRPC_IOCTL_INIT_ATTACH:
+ 		err = fastrpc_init_attach(fl, ROOT_PD);
+@@ -3043,9 +3232,18 @@ static int fastrpc_rpmsg_callback(struct rpmsg_device *rpdev, void *data,
+ 		return 0;
+ 	}
+ 
+-	if (!ctx->response_pending)
++	if (!ctx->response_pending || (ctx->gyro && ctx->gyro->busy))
+ 		return 0;
+ 	ctx->retval = rsp->retval;
++	if (ctx->gyro && !ctx->retval && !ctx->fl->listener_closing &&
++	    fastrpc_listener_next(ctx) &&
++	    pm_suspend_target_state == PM_SUSPEND_TO_IDLE) {
++		/* Keep the transport reference. A second ref covers disconnect. */
++		ctx->gyro->busy = true;
++		fastrpc_context_get(ctx);
++		queue_work(system_highpri_wq, &ctx->gyro->work);
++		return 0;
++	}
+ 	fastrpc_listener_received(ctx);
+ 	ctx->is_work_done = true;
+ 	complete(&ctx->work);
+diff --git a/drivers/soc/qcom/ylp-camera-pd.c b/drivers/soc/qcom/ylp-camera-pd.c
+index 43e2ca3c53..b40dc3e464 100644
+--- a/drivers/soc/qcom/ylp-camera-pd.c
++++ b/drivers/soc/qcom/ylp-camera-pd.c
+@@ -13,6 +13,7 @@
+ #include <linux/soc/qcom/ylp-camera-gate.h>
+ #include <linux/soc/qcom/ylp-camera-pd.h>
+ #include <uapi/misc/fastrpc.h>
++#include <uapi/misc/fastrpc-ylp.h>
+ 
+ /* Selection is fixed before any ADSP FastRPC device can be opened. */
+ static bool front_pd_required __ro_after_init;
+@@ -91,7 +92,8 @@ int ylp_camera_pd_enter(struct ylp_camera_pd *pd, bool secure, unsigned int cmd)
+ 		}
+ 		ret = -EACCES;
+ 		if (pd == listener && pd->mode == YLP_PD_READY &&
+-		    cmd == FASTRPC_IOCTL_INVOKE && current->mm == listener_mm) {
++		    (cmd == FASTRPC_IOCTL_INVOKE || cmd == FASTRPC_IOCTL_YLP_NEXT) &&
++		    current->mm == listener_mm) {
+ 			exe = get_task_exe_file(current);
+ 			if (exe) {
+ 				if (exe == listener_exe)
+diff --git a/include/linux/soc/qcom/ylp-camera-pd.h b/include/linux/soc/qcom/ylp-camera-pd.h
+index d0b708dcf5..2c4ab93601 100644
+--- a/include/linux/soc/qcom/ylp-camera-pd.h
++++ b/include/linux/soc/qcom/ylp-camera-pd.h
+@@ -6,8 +6,8 @@
+ #include <linux/types.h>
+ 
+ /* Static daily listener. The build also checks the initramfs copy. */
+-#define YLP_CAMERA_PD_SHA256 "6cf99e8f2c727ee0cd573994c6635be5ce30f27b786ffeac06444e9040cc933c"
+-#define YLP_CAMERA_PD_BYTES 291352
++#define YLP_CAMERA_PD_SHA256 "ce1d9a68d2afe05463af2d748b71772d8a9b83ab9aaaa3df7a95baa779030afa"
++#define YLP_CAMERA_PD_BYTES 292024
+ 
+ struct module;
+ 
+diff --git a/include/uapi/misc/fastrpc-ylp.h b/include/uapi/misc/fastrpc-ylp.h
+new file mode 100644
+index 0000000000..ff5b435972
+--- /dev/null
++++ b/include/uapi/misc/fastrpc-ylp.h
+@@ -0,0 +1,36 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++#ifndef _UAPI_FASTRPC_YLP_H
++#define _UAPI_FASTRPC_YLP_H
++
++#include "fastrpc.h"
++
++/* Private YLP-W00 listener contract, little-endian. No remote ABI change. */
++#define YLP_GYRO_GROUPS 6
++#define YLP_GYRO_BYTES 1024
++#define YLP_GYRO_SUFFIXES "", ".bias", ".table_min_temp", ".table_max_temp", \
++			  ".table_min_temp.bias_min_temp", ".table_max_temp.bias_max_temp"
++
++struct fastrpc_ylp_blob {
++	__u32 length;
++	__u8 data[YLP_GYRO_BYTES];
++};
++
++/*
++ * Input: an ordinary NEXT2, the open apps_std handle and last allocated ID.
++ * Only grant this while the scratch file and all cursors are free.
++ * Output: import changed groups and any partial transaction BEFORE dispatching
++ * the returned call. A zero length means no update. No separate wake to drain.
++ */
++struct fastrpc_ylp_next {
++	struct fastrpc_invoke invoke;
++	__u32 apps_std;
++	__u32 sequence;
++	__u32 calls;
++	__u32 opened;
++	struct fastrpc_ylp_blob temp;
++	struct fastrpc_ylp_blob groups[YLP_GYRO_GROUPS];
++};
++
++#define FASTRPC_IOCTL_YLP_NEXT _IOWR('R', 14, struct fastrpc_ylp_next)
++
++#endif

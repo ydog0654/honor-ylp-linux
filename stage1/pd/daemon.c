@@ -16,6 +16,8 @@
 #include "service.h"
 
 static struct exchange x;
+static struct fastrpc_ylp_next next;
+static int system_listener;
 static int fd, events[2], listener_rc;
 static pthread_mutex_t ready_lock = PTHREAD_MUTEX_INITIALIZER;
 static atomic_int stopping, done;
@@ -45,6 +47,13 @@ static int transport(void *opaque, unsigned long cmd, struct fastrpc_invoke *msg
 		if (atomic_load(&stopping))
 			return -ECANCELED;
 		fetches += msg->sc == 0x07010200;
+		if (system_listener && msg->sc == 0x06020200 && gyro_prepare(&next, msg)) {
+			int rc = ioctl(fd, FASTRPC_IOCTL_YLP_NEXT, &next);
+
+			if (rc)
+				return rc < 0 ? -errno : rc;
+			return next.calls ? gyro_import(&next) : 0;
+		}
 	}
 	int rc = ioctl(fd, cmd, msg);
 	return rc < 0 ? -errno : rc;
@@ -197,6 +206,7 @@ int main(int argc, char **argv)
 		if (*tail || seconds < 1 || seconds > 3600)
 			return 2;
 	}
+	system_listener = system_service;
 	int rc = snapshot_load(argv[2]);
 	if (!rc && (run || system_service))
 		rc = serve(seconds);
