@@ -4,7 +4,7 @@
 
 **先决条件：已解锁且已经具备自定义系统启动条件的 HONOR MagicPad 3 Pro YLP-W00 VB / SM8850P。Use at your own risk（风险自担）。迁移会清除原 userdata，务必保留备份与独立恢复路径。**
 
-以 v0.1.2 为例；实际操作时固定目标发布版本和完整提交。本页面向有权操作目标设备的机主及协助构建的 Agent。它描述完整架构、可执行的公开构建入口、每项本地输入的取得和核对方式、以及尚未公开复现的阶段。**不是一键安装器，也不是已经在任意新机器上验证过的首装流程。** 原厂 Android 数据在迁移中会丢失；安装前由机主备份并确定可用的恢复方案。
+本手册的构建入口基于 v0.1.2，新增源码在原标签之后。固定可用快照：`89802242df41e2aaa5b2c988a2ac42abc3e91fec`；只浏览历史 v0.1.2 标签会缺少 reproduce/ 与 nixos/reproducible/。本页面向有权操作目标设备的机主及协助构建的 Agent。它描述完整架构、可执行的公开构建入口、每项本地输入的取得和核对方式、以及尚未公开复现的阶段。**不是一键安装器，也不是已经在任意新机器上验证过的首装流程。** 原厂 Android 数据在迁移中会丢失；安装前由机主备份并确定可用的恢复方案。
 
 ## 0. 构建环境与执行方式
 
@@ -13,6 +13,18 @@
 - Windows：可用 7-Zip 查看支持的档案，PowerShell `Get-FileHash -Algorithm SHA256` 校验原件。EROFS、动态分区逻辑镜像、DTB、Linux、U-Boot、NixOS、ext4 构建建议用 WSL2/Linux 虚拟机或远程 Linux 构建机。
 - macOS：可用 7-Zip/相应本地解包工具，`shasum -a 256` 核验普通文件；Android platform-tools 可用于设备官方支持的主机连接。编译和 ext4 制卷在 Linux 虚拟机或远程 Linux 主机处理。Apple Silicon 上的 ARM64 Linux 虚拟机构建 NixOS ARM64 用户态通常更直接；Intel Mac 需可信 ARM64 构建器或仿真。
 - Linux：推荐固定版本的 Nix 工具链；其他兼容环境可用于离线提取和普通文件核验。x86-64 主机的 NixOS ARM64 构建仍需 ARM64 构建能力。
+
+先准备以下工作区（变量指向用户自己的真实 ASCII 路径；示例不用维护者目录）：
+
+```sh
+git clone https://github.com/ydog0654/honor-ylp-linux.git
+cd honor-ylp-linux
+git switch --detach 89802242df41e2aaa5b2c988a2ac42abc3e91fec
+git rev-parse HEAD
+test -d reproduce/stock && test -d nixos/reproducible
+```
+
+目前已验的分区配对生成器按 512 GB 版六 LU 几何校验；其他容量即使型号相同也须先独立核对，不要为通过固定布局检查修改 GPT。
 
 **不要提前刷写。** 完成每个检查点的产物再进入下一项；不能通过检查的输入先确认来源和格式，不为通过检查而改变原厂安全状态或伪造数据。
 
@@ -27,7 +39,7 @@
 | 分区身份与几何 | 目标机六个 UFS LU 的主/备 GPT 只读记录、块设备清单、各分区的实际起止、逻辑/物理扇区尺寸与 PARTUUID；从自己设备保存，不复制维护者的记录 |
 | 备份 | 原厂 boot/recovery 镜像及 GPT 记录、原厂分区文件系统备份、设备自身身份和校准、需要保留的个人数据；校验摘要，保留独立恢复路径 |
 | 系统版本 | 选定 Git tag/完整 SHA、Linux/U-Boot 上游、Nixpkgs 固定版本；按 [sources](sources.md) 核对 |
-| 系统选择 | 用户名、主机名、语言、时区、GNOME 或 minimal、网络（DHCP 或离线）、软件包；SSH 公钥可选。密码由机主在本地秘密输入，不发给 Agent，不进入 Git 或 Nix Store |
+| 系统选择 | 用户名、主机名、语言、时区、GNOME 或 minimal、网络（DHCP 或离线）、软件包；桌面用户的 SSH 公钥可选；第一阶段临时 NCM 诊断要求机主自己的 Ed25519 公钥。密码由机主在本地秘密输入，不发给 Agent，不进入 Git 或 Nix Store |
 | 资源 | ARM64 原生构建或具备 ARM64 构建能力的主机，充足磁盘；内核、NixOS、虚拟机避免同时大量占用内存 |
 
 在已经运行 Linux 的目标机上，`lsblk -o NAME,SIZE,LOG-SEC,PHY-SEC,PARTLABEL,PARTUUID,FSTYPE,LABEL,UUID,MOUNTPOINTS`、`findmnt /`、`uname -r` 和正在运行的 `/sys/kernel/notes` 可作为只读记录的一部分；旧系统或原厂在不同环境下设备节点会变化。不要把维护者的 /dev/sdX 编号、GUID、根盘容量、MAC、密码、SSH 密钥、校准值当成默认值。
@@ -93,9 +105,9 @@ Linux A/B 是 BM01 菜单选择两份内核卷，**不是切换原厂活动槽**
 
 ### 4.2 先构建可登录的 ARM64 用户态
 
-新版 [NixOS 自定义配置构建入口](../nixos/reproducible/README.md)已有可执行参考：从 owner profile 选择用户名、主机名、locale、时区、GNOME/minimal、网络、软件和可选公钥，生成本机根盘，然后只对新建的普通根盘文件初始化私有密码及本机板级数据。Agent 也可以按下面 Nix 示例逐步执行，不必强制使用脚本。
+**正式日用优先走新版 [NixOS 自定义配置构建入口](../nixos/reproducible/README.md)**，选 `profile.daily.example.json`（GNOME，按意愿选择软件），minimal 用 `profile.example.json` 作基础。从 owner profile 选择用户名、主机名、locale、时区、GNOME/minimal、网络、软件和可选公钥，生成本机根盘，然后只对新建的普通根盘文件初始化私有密码及本机板级数据。Agent 也可以按下面 Nix 示例逐步执行，不必强制使用脚本。
 
-公开 `nixos/default.nix` 是**最小示例**（并非 GNOME 日用根盘）。按[构建指南](build.md)验证后，将自己的用户配置放在 Git 之外，采用同一发布版 `shell.nix` 的 Nixpkgs 固定输入。ARM64 可原生构建；x86_64 需要可信 ARM64 builder 或预先配置好的仿真环境。下面示例是用户态构建起点，不包含缺失的完整日用板级服务。把该版公开 `nixos/` 源码复制到用户配置目录的 `board/`，保留用户可编辑配置。这份配置不得写入密码或密码哈希。
+公开 `nixos/default.nix` 是**最小示例**（并非 GNOME 日用根盘）。按[构建指南](build.md)验证后，将自己的用户配置放在 Git 之外，采用同一发布版 `shell.nix` 的 Nixpkgs 固定输入。ARM64 可原生构建；x86_64 需要可信 ARM64 builder 或预先配置好的仿真环境。下面手工示例仅用于理解最小可登录闭包及其根盘构建；已有上面的完整日用参考时不要把这份示例当成等价替代。把该版公开 `nixos/` 源码复制到用户配置目录的 `board/`，保留用户可编辑配置。这份配置不得写入密码或密码哈希。
 
 ```nix
 # owner-config.nix（仅示例；不用公开的无登录 appliance 配置）
@@ -228,6 +240,30 @@ nix-build build-root.nix --arg repo "$REPO" --arg owner "$OWNER_CONFIG" -A rootf
 - 机主自己的 private registry、无线身份等输入保存在本地 root-only 目录。完整目标路径见对应服务源码；不复制维护者凭据或设备标识。
 
 按 [stage1 完整输入](../stage1/README.md) 生成本次 `layout.sha256`、`etc/userdata.sha256`、`etc/userdata.range`、`etc/ylp-blocks`、`etc/ylp-fs-uuid`、`etc/ylp-g1`、`etc/ylp-system`、`etc/ylp-root.sha256` 和适配的 cmdline，全部来自自己的最终 GPT 记录、根盘和真实闭包。用同次 Image、notes、DTS、模块、固件和 listener 构建 initramfs，四文件封装校验。所有操作首先针对离线文件；核对回读、容量、摘要、文件系统状态；不可仅凭文件名判断。
+
+### 5.1 把各阶段输出汇合到第一阶段
+
+建一个私有构建记录，先固定以下路径（均为自己刚生成的文件夹）。各子指南中的 WORK 是各自任务的工作目录：NixOS 与 Linux 内核必须使用两个独立目录，下表的 WORK 专指日用内核工作区；ROOT 指 NixOS 指南的 personalized 输出目录。
+
+| 变量/目录 | 来自哪一步 | 取什么 |
+| --- | --- | --- |
+| STOCK | [原厂提取](../reproduce/stock/README.md) | `seed/firmware/` → 日用工作区 `$WORK/seed/firmware/`；完整 72 项 `stage1/ylp/firmware/` → `$LOCAL/ylp/firmware/` |
+| BOARD | [板级源码](../reproduce/board-inputs/README.md) | exact base.dtb → `BASE_DTB`；完整 23 项通过 SHA 的 PCM40 输入 → `$WORK/seed/pcm/` |
+| PAIR | [本机 GPT 配对](../reproduce/loader/README.zh-CN.md) | `layout.sha256` 放 `$LOCAL/`；`etc/userdata.sha256` 与 `etc/userdata.range` 放 `$LOCAL/etc/`；另存 `selection.bin` 供 BM01 |
+| ROOT | [已个性化 NixOS 根盘](../nixos/reproducible/README.md) | `rootfs.ext4` 是目标 userdata 产物；并将本地的 `ylp-system`、`ylp-g1`、`ylp-fs-uuid`、`ylp-blocks`、`ylp-root.sha256` 五件放 `$LOCAL/etc/` |
+| WORK | [日用内核构建](local-build.md) | `daily-obj/arch/arm64/boot/Image`、`daily-obj/notes.bin`、`board.dtb`、`modules/early/` 中完整早期模块（37）; 其余树内模块从同次 Kbuild 暂存 |
+
+根盘最终分配的磁盘空间由用户决定。离线根盘可小于 userdata 分区容量，默认 reserve 只增加额外 1 GiB，而不自动使用整盘；若想使用接近完整容量，应在生成最终 UUID、块数及 stage1 配对前完成扩容（不得超过实测分区范围）。不要在封装 recovery 后再改变根盘大小。不要传输维护者的数百 GB 根盘。
+
+依据实际记录生成单行 cmdline（以下是 v0.1.2 布局模板，尖括号必须替换成本机实际值，文件末尾一个 LF）：
+
+```text
+rdinit=/fs18 root=PARTUUID=<本机userdata-PARTUUID> iommu.strict=1 iommu.passthrough=0 ylp.kernel=<同次Kbuild-release> ylp.mode=rw ylp.generation=unified1 firmware_class.path=/run/ylp/firmware init=<根盘实际ylp-system>/init panic=0 console=tty0
+```
+
+将其放 `$LOCAL/cmdline` 和四文件输出目录，同时取同次 Image 与 notes。以 [stage1/inputs.list](../stage1/inputs.list) 为最终清单：还须构建 busybox/dropbear、四件运行库与 sensor listener，渲染 Pogo 服务模板并加入本机的 early SSH 公钥。按[stage1 构建说明](../stage1/README.md)完成所有文件，先核对嵌套清单再生成 initramfs。在 [日用构建](local-build.md) 的最后阶段将 `Image, board.dtb, initramfs.cpio.gz, cmdline` 及 SHA 清单封入 `recovery_a.ext4`。
+
+树内模块共 66 个，按[模块树暂存入口](../tools/netfs-modules.sh)把同次 66 项生成到独立目录，记录目录 SHA-256、`notes.bin` 与依赖索引。晚期按需加载之前核验其 notes 与运行内核完全相同，使用对应目录的模块，而不是复制其他内核的 `/lib/modules`；详见 [local-build](local-build.md)。
 
 ## 6. 首装：产物、分区与执行顺序
 

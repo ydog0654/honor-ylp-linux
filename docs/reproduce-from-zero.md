@@ -4,7 +4,7 @@
 
 **Prerequisite: an already-unlocked HONOR MagicPad 3 Pro YLP-W00 VB / SM8850P ready for authorized custom-system boot. Use at your own risk. Migration erases original userdata; preserve backups and an independent recovery route.**
 
- The examples use v0.1.2; pin the actual selected release and complete commit. This guide is for the device owner and their authorized coding agent. It describes the entire architecture, available public build entry points, the location and provenance of local inputs, and the remaining reproducibility gaps. **It is not an installer or a validated first-install procedure for arbitrary new units.** Migration replaces the original Android userdata; the owner must back up their data and establish an independent recovery route first.
+ These recipes extend the v0.1.2 baseline at fixed public snapshot `89802242df41e2aaa5b2c988a2ac42abc3e91fec`. The older v0.1.2 tag does not contain reproduce/ or nixos/reproducible/. This guide is for the device owner and their authorized coding agent. It describes the entire architecture, available public build entry points, the location and provenance of local inputs, and the remaining reproducibility gaps. **It is not an installer or a validated first-install procedure for arbitrary new units.** Migration replaces the original Android userdata; the owner must back up their data and establish an independent recovery route first.
 
 ## 0. Host platforms and checkpoints
 
@@ -26,6 +26,18 @@ commit firmware or generated images.
   readback tools are fine if results match. x86-64 needs ARM64 build
   capability for NixOS.
 
+Prepare a clean, ASCII-path checkout and pin the source snapshot:
+
+```sh
+git clone https://github.com/ydog0654/honor-ylp-linux.git
+cd honor-ylp-linux
+git switch --detach 89802242df41e2aaa5b2c988a2ac42abc3e91fec
+git rev-parse HEAD
+test -d reproduce/stock && test -d nixos/reproducible
+```
+
+The validated GPT pairing recipe expects the six-LU geometry of the 512 GB variant. Other capacities need independent geometry checks; do not change GPT to make the fixed layout pass.
+
 Do not deploy until the matching checkpoint outputs and recovery route
 are verified. A mismatch calls for source/format/board investigation, not
 changing security state or making up missing values.
@@ -39,7 +51,7 @@ changing security state or making up missing values.
 | Partition identities and geometry | Owner's actual primary/backup GPT records for all six UFS LUs, partition labels, ranges, PARTUUIDs, logical/physical sector sizes and capacities |
 | Backups | Owner's original boot/recovery and GPT records, stock filesystem backups, board identity/calibration, and any personal data to retain; checksum and retain an independent recovery route |
 | Build version | Fixed project tag/full commit, Linux and U-Boot upstream pins, pinned Nixpkgs; see [source revisions](sources.md) |
-| System choices | Username, hostname, locale, time zone, GNOME or minimal, DHCP or offline network, optional software and the owner's SSH public key. The owner enters passwords locally; never disclose them to the agent or store them in Git/Nix Store |
+| System choices | Username, hostname, locale, time zone, GNOME or minimal, DHCP or offline network, optional software and the owner's SSH public key. A separate owner Ed25519 public key is mandatory for the stage1 transient diagnostic NCM SSH even when stage2 SSH is disabled. The owner enters passwords locally; never disclose them to the agent or store them in Git/Nix Store |
 | Resources | ARM64 native builder or suitable ARM64 build environment with sufficient storage; serialize large builds and VMs when memory is limited |
 
 On a Linux-running target, `lsblk -o NAME,SIZE,LOG-SEC,PHY-SEC,PARTLABEL,PARTUUID,FSTYPE,LABEL,UUID,MOUNTPOINTS`, `findmnt /`, `uname -r`, and the actual `/sys/kernel/notes` can form part of the read-only inventory. Device node numbers depend on the device and environment. Never reuse the maintainer's /dev/sdX names, UUIDs, disk capacities, MACs, credentials or per-device calibration.
@@ -111,11 +123,10 @@ Linux A/B in BM01 selects **kernel volumes**, not Android firmware active slots.
 
 ### 4.2 Build the ARM64 userspace and offline root
 
-The [customizable NixOS root build entry](../nixos/reproducible/README.md)
-provides a reference implementation: owner selects the username, hostname,
+**Prefer the [customizable NixOS root build entry](../nixos/reproducible/README.md)** for daily setup: choose profile.daily.example.json for GNOME, or profile.example.json for the starter/minimal profile. This provides a reference implementation: owner selects the username, hostname,
 locale, time zone, GNOME/minimal, network, packages and optional public key,
 then independently provisions credentials and target-specific data outside
-the Nix Store. The following Nix examples also explain the manual path. The
+the Nix Store. The following Nix examples explain the minimal userspace/manual path only; they are not an equivalent substitute for the daily configuration. The
 agent may use its own compatible tooling.
 
 The public `nixos/default.nix` is the minimal headless example, not a complete daily desktop. Verify it using the [build guide](build.md). Store owner configuration outside the checkout and use the selected release's Nixpkgs pin in `shell.nix`. ARM64 builds natively; an x86-64 host needs a suitable trusted ARM64 builder or preconfigured emulation. The following is a customizable userspace starting point, not a full daily service configuration. Copy this release’s public nixos/ source into board/ beside the owner configuration; replace the sample values. The configuration must never contain credentials or password hashes.
@@ -252,6 +263,44 @@ Build the root as an ordinary file first; prepare its filesystem layout for the 
 - Owner-only private registry and radio inputs according to actual service paths; never clone another unit's identity or credentials.
 
 Follow [stage1 recipe](../stage1/README.md) to derive `layout.sha256`, `etc/userdata.sha256`, `etc/userdata.range`, `etc/ylp-blocks`, `etc/ylp-fs-uuid`, `etc/ylp-g1`, `etc/ylp-system`, `etc/ylp-root.sha256` and matching cmdline from the target's actual GPT records, final root and closure. Build initramfs with the same Image, notes, DTB, modules, firmware and listener; pack and validate all four files. Operate on ordinary offline files first. Check readback, sizes, hashes and filesystem state; filenames alone do not identify a deployable artifact.
+
+### 5.1 Join the stage outputs
+
+Create a private build record and use actual directories just generated. Subguides use WORK as a task-local variable: keep NixOS and kernel workspaces separate. WORK below means the daily kernel workspace; ROOT means the personalized output directory in the NixOS guide.
+
+| Directory variable | Source | Copy into target staging |
+| --- | --- | --- |
+| STOCK | [Local stock extraction](../reproduce/stock/README.md) | seed/firmware/ → $WORK/seed/firmware/; complete 72 stage1/ylp/firmware/ files → $LOCAL/ylp/firmware/ |
+| BOARD | [Board source](../reproduce/board-inputs/README.md) | Exact base.dtb → BASE_DTB; 23 verified PCM40 source/inputs → $WORK/seed/pcm/ |
+| PAIR | [Target GPT pairing](../reproduce/loader/README.md) | layout.sha256 → $LOCAL/; etc/userdata.sha256 and etc/userdata.range → $LOCAL/etc/; selection.bin is a separate BM01 input |
+| ROOT | [Personalized root](../nixos/reproducible/README.md) | rootfs.ext4 for userdata; copy the five local ylp-system, ylp-g1, ylp-fs-uuid, ylp-blocks and ylp-root.sha256 files to $LOCAL/etc/ |
+| WORK | [Daily Linux](local-build.md) | daily-obj/arch/arm64/boot/Image, daily-obj/notes.bin, board.dtb, and modules/early/ with 37 early modules; retain other same-build in-tree modules |
+
+The owner decides how much userdata capacity to allocate; the default reserve
+adds 1 GiB, not the entire partition. Enlarge the ordinary root file to the
+desired size within the measured target extent before finalizing the root
+UUID/block count and stage1 pairing. Do not resize after packaging recovery.
+Do not transfer the maintainer's root.
+
+Create the following exact single-line v0.1.2 cmdline template, replacing all
+angle-bracket placeholders with the actual local values; one final LF:
+
+```text
+rdinit=/fs18 root=PARTUUID=<actual-userdata-PARTUUID> iommu.strict=1 iommu.passthrough=0 ylp.kernel=<same-build-kernel-release> ylp.mode=rw ylp.generation=unified1 firmware_class.path=/run/ylp/firmware init=<actual-ylp-system-toplevel>/init panic=0 console=tty0
+```
+
+Use it in $LOCAL/cmdline and the four-file output; use the same Image and
+notes. The [exact stage1 input list](../stage1/inputs.list) also requires
+busybox/dropbear, four runtime libraries, the matching sensor listener,
+rendered Pogo service templates and the owner's early SSH public key.
+Follow [stage1 recipe](../stage1/README.md) and verify nested manifests
+before building initramfs. Follow [daily volume assembly](local-build.md)
+to package the four matching files as recovery_a.ext4.
+
+The same build has 66 in-tree modules. Stage their independent indexed tree
+with [netfs-modules.sh](../tools/netfs-modules.sh), retain its manifest and
+notes.bin, and require the notes to match the booted kernel before an on-demand
+late module load. Never substitute another kernel's /lib/modules.
 
 ## 6. First install: exact artifact mapping and order
 

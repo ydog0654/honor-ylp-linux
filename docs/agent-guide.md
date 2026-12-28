@@ -31,7 +31,7 @@ For a new unit, read the [workflow index (Windows/macOS included)](../reproduce/
   required input or loader packaging step is missing, report the blocker.
   Never substitute preview outputs for integrated deployment artifacts.
 
-Choose the released source tag or an explicitly requested commit. Record the
+For first installation use the fixed post-v0.1.2 public build snapshot shown below; the historical release tag does not include the new reproduction entry points. Choose another matching snapshot only when explicitly requested.  Record the
 full commit ID and use the tools, configuration and matching sources at that
 revision. Do not mix outputs from unrelated builds.
 
@@ -73,11 +73,11 @@ ASCII-only paths. Serialize heavy builds and VMs when memory is constrained.
 ```sh
 git clone https://github.com/ydog0654/honor-ylp-linux.git
 cd honor-ylp-linux
-git switch --detach v0.1.2
+git switch --detach 89802242df41e2aaa5b2c988a2ac42abc3e91fec
 git rev-parse HEAD
 ```
 
-Record the tag and its resolved commit. Use the selected revision's own build entry points, ordered patch series,
+Record this full snapshot commit and its v0.1.2 release baseline. Do not switch back to the historical tag and expect the new reproduction files to exist. Use the selected revision's own build entry points, ordered patch series,
 configuration and hashes. Check [Linux upstream](../kernel/upstream),
 [series](../kernel/series), [manifest](../kernel/files.sha256), and the
 [separate U-Boot source pin](../u-boot/README.md). Do not substitute a rolling

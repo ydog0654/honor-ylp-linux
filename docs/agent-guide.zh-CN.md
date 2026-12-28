@@ -13,9 +13,9 @@
 1. **只复现或研究**：从公开预览构建开始，不需要平板或原厂固件。
 2. **构建日用系统**：需要同板本地输入、完整配置和封装依赖；先建立输入清单并确定缺口。
 3. **维护已运行的 NixOS**：优先在现有系统上增量构建普通文件；保留当前内核、根系统代和已验回退卷。
-4. **首次安装**：在完成上述所有依赖、设备身份和恢复条件核对后，由机主独立进行。没有可复现的完整引导封装或其他必要输入时，应报告阻塞，不把预览产物当成成品。
+4. **首次安装**：完成所有依赖、设备身份和恢复条件核对后，按[首装产物映射和部署顺序](reproduce-from-zero.zh-CN.md#6-首装产物分区与执行顺序)进行。没有可复现的完整引导封装或其他必要输入时，应报告阻塞，不把预览产物当成成品。
 
-确认范围后读取本次目标版本的文档与源码。优先使用已发布标签；若用户明确选择 main 或提交号，记录其完整 SHA，不能混用其他版本的补丁、DTB、模块与配置。
+确认范围后读取本次目标版本的文档与源码。首装使用本页固定的公开构建源码快照（基于 v0.1.2），因为新增复刻入口在发布标签之后；只复现历史发布时才检出 v0.1.2。若用户选择另一个 main 提交或版本，先核对本手册入口和全部源码配对。
 
 ## 2. 启动结构和分区
 
@@ -47,11 +47,11 @@ Linux A/B 只是内核卷选择，不等于 Android 固件活动槽。BM01 读�
 ```sh
 git clone https://github.com/ydog0654/honor-ylp-linux.git
 cd honor-ylp-linux
-git switch --detach v0.1.2
+git switch --detach 89802242df41e2aaa5b2c988a2ac42abc3e91fec
 git rev-parse HEAD
 ```
 
-记录发布标签和对应提交。后续构建须以选定版本中的固定配置和实际入口为准。核对 [kernel/upstream](../kernel/upstream)、[kernel/series](../kernel/series)、[kernel/files.sha256](../kernel/files.sha256)，以及独立的 [U-Boot 上游和补丁](../u-boot/README.md)；不要自行替换为 upstream master。用同次构建生成的配置、模块和板树。
+记录此公开构建快照的完整提交和对应发布基线 v0.1.2。不要切回 v0.1.2 标签然后执行新入口（历史标签没有新增文件）。后续构建须以选定版本中的固定配置和实际入口为准。核对 [kernel/upstream](../kernel/upstream)、[kernel/series](../kernel/series)、[kernel/files.sha256](../kernel/files.sha256)，以及独立的 [U-Boot 上游和补丁](../u-boot/README.md)；不要自行替换为 upstream master。用同次构建生成的配置、模块和板树。
 
 ## 4. 执行顺序与已有入口
 

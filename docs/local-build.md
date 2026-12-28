@@ -13,13 +13,13 @@ Linux v7.4 适配源码，12 月 26 日早期留用卷的内核版本另列。�
 
 ## 1. Linux
 
-Use a clean `v0.1.2` checkout. The release pairs the updated
+Use a clean post-v0.1.2 reproduction checkout pinned in the [Agent guide](agent-guide.md) (the new sources are absent from the original tag). The release pairs the updated
 [series](../kernel/series) and [Peach fragment](../board/honor-ylp-w00-peach.dtsi)
 with the PCM40 changes and [Pogo client](../pogo/auto.py). Rebuild the
 matching early and second-stage modules and regenerate the stage 1 sums.
 A matching release string alone does not establish module identity.
 
-请使用干净的 `v0.1.2` 工作树。内核补丁、Peach 板树、PCM40 和 Pogo 服务
+请使用 [Agent 指南](agent-guide.zh-CN.md) 固定的 v0.1.2 后续复刻源码快照；新增构建入口不在原始标签内。内核补丁、Peach 板树、PCM40 和 Pogo 服务
 按本版配对，重新生成早期模块、第二阶段模块和第一阶段清单。即使内核
 版本字符串相同，也要核对实际模块摘要。
 
@@ -105,6 +105,20 @@ cp -R "$WORK/modules/early/." "$WORK/local/"
 cp "$WORK/daily-obj/arch/arm64/boot/Image" "$WORK/daily-obj/notes.bin" "$WORK/local/"
 cp "$WORK/local/Image" "$WORK/board.dtb" "$WORK/payload/"
 ```
+
+The same Kbuild generates 66 in-tree modules, but the early module staging
+above is only 37. To stage the separate late module tree in the same shell:
+```sh
+bash tools/netfs-modules.sh "$WORK/daily-obj" "$WORK/netfs"
+(cd "$WORK/netfs" && sha256sum --strict -c SHA256SUMS)
+```
+Preserve this local tree with its matching notes.bin and dependency indexes.
+Before using an on-demand late module on the running system, compare that
+notes.bin byte-for-byte against /sys/kernel/notes; use the corresponding
+tree, never an unrelated /lib/modules or the previous A/B kernel's tree.
+
+同次 Kbuild 的 66 个树内模块应另外暂存对应第二阶段模块目录，完整核验摘要、
+依赖及 notes；只有内核 notes 与实际启动完全一致才使用对应目录按需加载。
 
 ## 3. Early userspace and ext4 / 第一阶段与封装
 
