@@ -4,7 +4,7 @@
 
 **Prerequisite: an already-unlocked HONOR MagicPad 3 Pro YLP-W00 VB / SM8850P ready for authorized custom-system boot. Use at your own risk. Migration erases original userdata; preserve backups and an independent recovery route.**
 
- These recipes extend the v0.1.2 baseline at fixed public snapshot `89802242df41e2aaa5b2c988a2ac42abc3e91fec`. The older v0.1.2 tag does not contain reproduce/ or nixos/reproducible/. This guide is for the device owner and their authorized coding agent. It describes the entire architecture, available public build entry points, the location and provenance of local inputs, and the remaining reproducibility gaps. **It is not an installer or a validated first-install procedure for arbitrary new units.** Migration replaces the original Android userdata; the owner must back up their data and establish an independent recovery route first.
+ These recipes are included in the v0.1.3 source release; the earlier v0.1.2 reproduction snapshot remains available at `89802242df41e2aaa5b2c988a2ac42abc3e91fec`. The older v0.1.2 tag does not contain reproduce/ or nixos/reproducible/. This guide is for the device owner and their authorized coding agent. It describes the entire architecture, available public build entry points, the location and provenance of local inputs, and the remaining reproducibility gaps. **It is not an installer or a validated first-install procedure for arbitrary new units.** Migration replaces the original Android userdata; the owner must back up their data and establish an independent recovery route first.
 
 ## 0. Host platforms and checkpoints
 
@@ -31,7 +31,7 @@ Prepare a clean, ASCII-path checkout and pin the source snapshot:
 ```sh
 git clone https://github.com/ydog0654/honor-ylp-linux.git
 cd honor-ylp-linux
-git switch --detach 89802242df41e2aaa5b2c988a2ac42abc3e91fec
+git switch --detach v0.1.3
 git rev-parse HEAD
 test -d reproduce/stock && test -d nixos/reproducible
 ```
@@ -355,4 +355,4 @@ Accept on the actual device: cold boot, normal login, 165 Hz, touch/Pogo, speake
 
 ## 8. Reproduction completion and remaining work
 
-A complete reproduction must include lawful target-specific inputs, fixed source, repeatable BM01/rescue/kernel/stage1/NixOS builds, pairing and offline readback, independent recovery, and physical target acceptance. **v0.1.2 is not yet a fully independent all-features daily build from public source plus lawfully acquired stock firmware alone.** The exact base/control DTBs, pre-signing ARMd payload, stock files/W00 NVM preparation, part of PCM40 and customizable NixOS now have source entries. The authorized final carrier, independent rescue, per-device protection input compatibility and complete daily service verification remain bounded by the respective reference manuals. A new unit needs separate acceptance. Report missing file, provenance, expected format/version and affected stage rather than substituting an unverified artifact.
+A complete reproduction must include lawful target-specific inputs, fixed source, repeatable BM01/rescue/kernel/stage1/NixOS builds, pairing and offline readback, independent recovery, and physical target acceptance. **v0.1.3 is not yet a fully independent all-features daily build from public source plus lawfully acquired stock firmware alone.** The exact base/control DTBs, pre-signing ARMd payload, stock files/W00 NVM preparation, part of PCM40 and customizable NixOS now have source entries. The authorized final carrier, independent rescue, per-device protection input compatibility and complete daily service verification remain bounded by the respective reference manuals. A new unit needs separate acceptance. Report missing file, provenance, expected format/version and affected stage rather than substituting an unverified artifact.

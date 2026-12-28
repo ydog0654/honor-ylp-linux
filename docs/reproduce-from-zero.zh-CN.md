@@ -4,7 +4,7 @@
 
 **先决条件：已解锁且已经具备自定义系统启动条件的 HONOR MagicPad 3 Pro YLP-W00 VB / SM8850P。Use at your own risk（风险自担）。迁移会清除原 userdata，务必保留备份与独立恢复路径。**
 
-本手册的构建入口基于 v0.1.2，新增源码在原标签之后。固定可用快照：`89802242df41e2aaa5b2c988a2ac42abc3e91fec`；只浏览历史 v0.1.2 标签会缺少 reproduce/ 与 nixos/reproducible/。本页面向有权操作目标设备的机主及协助构建的 Agent。它描述完整架构、可执行的公开构建入口、每项本地输入的取得和核对方式、以及尚未公开复现的阶段。**不是一键安装器，也不是已经在任意新机器上验证过的首装流程。** 原厂 Android 数据在迁移中会丢失；安装前由机主备份并确定可用的恢复方案。
+本手册的构建入口已纳入 v0.1.3 源码发布版。此前基于 v0.1.2 的复刻快照仍可查阅：`89802242df41e2aaa5b2c988a2ac42abc3e91fec`；只浏览历史 v0.1.2 标签会缺少 reproduce/ 与 nixos/reproducible/。本页面向有权操作目标设备的机主及协助构建的 Agent。它描述完整架构、可执行的公开构建入口、每项本地输入的取得和核对方式、以及尚未公开复现的阶段。**不是一键安装器，也不是已经在任意新机器上验证过的首装流程。** 原厂 Android 数据在迁移中会丢失；安装前由机主备份并确定可用的恢复方案。
 
 ## 0. 构建环境与执行方式
 
@@ -19,7 +19,7 @@
 ```sh
 git clone https://github.com/ydog0654/honor-ylp-linux.git
 cd honor-ylp-linux
-git switch --detach 89802242df41e2aaa5b2c988a2ac42abc3e91fec
+git switch --detach v0.1.3
 git rev-parse HEAD
 test -d reproduce/stock && test -d nixos/reproducible
 ```

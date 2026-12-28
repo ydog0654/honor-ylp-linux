@@ -2,7 +2,7 @@
 
 [English](agent-guide.md) · [项目导览](zh-CN.md) · [完整构建依赖](full-build.zh-CN.md) · [硬件验收](hardware.md) · [从零复刻实施手册](reproduce-from-zero.zh-CN.md)
 
-本页供接手本项目的编程 Agent 和开发者使用。目标是从公开源码独立复现可构建部分、识别日用系统所需的本地输入，并准确交付配对产物，而非猜测安装方法。当前公开版本是 **v0.1.2 源码发布版**，面向 HONOR MagicPad 3 Pro **YLP-W00 VB / SM8850P / ARM64**，Linux 基线为 v7.4。
+本页供接手本项目的编程 Agent 和开发者使用。目标是从公开源码独立复现可构建部分、识别日用系统所需的本地输入，并准确交付配对产物，而非猜测安装方法。当前公开版本是 **v0.1.3 源码发布版**，面向 HONOR MagicPad 3 Pro **YLP-W00 VB / SM8850P / ARM64**，Linux 基线为 v7.4。
 
 > 仅面向已解锁并具备自定义启动条件的目标平板。**Use at your own risk。** 首次安装工具不公开。公开仓不提供可直接刷入的镜像。首次迁移会清除原 userdata，可能无法启动；用户必须自行备份、准备恢复路径并承担风险。不要在没有设备所有者明确授权的情况下操作真实分区。离线构建成功、QEMU 启动或历史同型号实测均不构成当前设备的实机验收。
 
@@ -15,7 +15,7 @@
 3. **维护已运行的 NixOS**：优先在现有系统上增量构建普通文件；保留当前内核、根系统代和已验回退卷。
 4. **首次安装**：完成所有依赖、设备身份和恢复条件核对后，按[首装产物映射和部署顺序](reproduce-from-zero.zh-CN.md#6-首装产物分区与执行顺序)进行。没有可复现的完整引导封装或其他必要输入时，应报告阻塞，不把预览产物当成成品。
 
-确认范围后读取本次目标版本的文档与源码。首装使用本页固定的公开构建源码快照（基于 v0.1.2），因为新增复刻入口在发布标签之后；只复现历史发布时才检出 v0.1.2。若用户选择另一个 main 提交或版本，先核对本手册入口和全部源码配对。
+确认范围后读取本次目标版本的文档与源码。首装使用本页固定的 v0.1.3 源码发布版，新增复刻入口已纳入本版；只复现历史发布时才检出 v0.1.2。若用户选择另一个 main 提交或版本，先核对本手册入口和全部源码配对。
 
 ## 2. 启动结构和分区
 
@@ -47,11 +47,11 @@ Linux A/B 只是内核卷选择，不等于 Android 固件活动槽。BM01 读�
 ```sh
 git clone https://github.com/ydog0654/honor-ylp-linux.git
 cd honor-ylp-linux
-git switch --detach 89802242df41e2aaa5b2c988a2ac42abc3e91fec
+git switch --detach v0.1.3
 git rev-parse HEAD
 ```
 
-记录此公开构建快照的完整提交和对应发布基线 v0.1.2。不要切回 v0.1.2 标签然后执行新入口（历史标签没有新增文件）。后续构建须以选定版本中的固定配置和实际入口为准。核对 [kernel/upstream](../kernel/upstream)、[kernel/series](../kernel/series)、[kernel/files.sha256](../kernel/files.sha256)，以及独立的 [U-Boot 上游和补丁](../u-boot/README.md)；不要自行替换为 upstream master。用同次构建生成的配置、模块和板树。
+记录 v0.1.3 标签对应完整提交。不要切回 v0.1.2 标签然后执行新入口（历史标签没有新增文件）。后续构建须以选定版本中的固定配置和实际入口为准。核对 [kernel/upstream](../kernel/upstream)、[kernel/series](../kernel/series)、[kernel/files.sha256](../kernel/files.sha256)，以及独立的 [U-Boot 上游和补丁](../u-boot/README.md)；不要自行替换为 upstream master。用同次构建生成的配置、模块和板树。
 
 ## 4. 执行顺序与已有入口
 

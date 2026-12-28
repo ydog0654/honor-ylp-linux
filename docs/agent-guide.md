@@ -4,7 +4,7 @@
 
 This is the handoff guide for coding agents and developers reproducing the
 HONOR MagicPad 3 Pro **YLP-W00 VB / SM8850P / ARM64** port. The current public
-source release is v0.1.2, based on Linux v7.4. The objective is to reproduce
+source release is v0.1.3, based on Linux v7.4. The objective is to reproduce
 the available components, identify missing local inputs, and deliver a
 matched build, not to guess an installation method.
 
@@ -31,7 +31,7 @@ For a new unit, read the [workflow index (Windows/macOS included)](../reproduce/
   required input or loader packaging step is missing, report the blocker.
   Never substitute preview outputs for integrated deployment artifacts.
 
-For first installation use the fixed post-v0.1.2 public build snapshot shown below; the historical release tag does not include the new reproduction entry points. Choose another matching snapshot only when explicitly requested.  Record the
+For first installation use the v0.1.3 source release shown below; the historical v0.1.2 tag does not include the new reproduction entry points. Choose another matching snapshot only when explicitly requested.  Record the
 full commit ID and use the tools, configuration and matching sources at that
 revision. Do not mix outputs from unrelated builds.
 
@@ -73,11 +73,11 @@ ASCII-only paths. Serialize heavy builds and VMs when memory is constrained.
 ```sh
 git clone https://github.com/ydog0654/honor-ylp-linux.git
 cd honor-ylp-linux
-git switch --detach 89802242df41e2aaa5b2c988a2ac42abc3e91fec
+git switch --detach v0.1.3
 git rev-parse HEAD
 ```
 
-Record this full snapshot commit and its v0.1.2 release baseline. Do not switch back to the historical tag and expect the new reproduction files to exist. Use the selected revision's own build entry points, ordered patch series,
+Record the exact commit behind v0.1.3. Do not switch back to the historical tag and expect the new reproduction files to exist. Use the selected revision's own build entry points, ordered patch series,
 configuration and hashes. Check [Linux upstream](../kernel/upstream),
 [series](../kernel/series), [manifest](../kernel/files.sha256), and the
 [separate U-Boot source pin](../u-boot/README.md). Do not substitute a rolling

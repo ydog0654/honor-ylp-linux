@@ -3,23 +3,23 @@
 [English inventory](full-build.md) · [中文依赖表](full-build.zh-CN.md) · [Firmware / 固件](firmware.md) · [Licensing / 许可](../LICENSE.md)
 
 Start with the [public preview](build.md) if you have no local inputs.
-The commands below use the v0.1.2 port of Linux v7.4. The kernel
+The commands below use the v0.1.3 port of Linux v7.4. The kernel
 revision for the December 26 retained volume is older. No command here
 installs a system or selects a boot slot. Keep all outputs private.
 
-无同板输入时先按[预览构建](build.md)验证公开代码。下列步骤使用 v0.1.2 发布的
+无同板输入时先按[预览构建](build.md)验证公开代码。下列步骤使用 v0.1.3 发布的
 Linux v7.4 适配源码，12 月 26 日早期留用卷的内核版本另列。以下命令只生成普通文件，不接触
 平板。所有输出留在仓库外的私有目录。
 
 ## 1. Linux
 
-Use a clean post-v0.1.2 reproduction checkout pinned in the [Agent guide](agent-guide.md) (the new sources are absent from the original tag). The release pairs the updated
+Use a clean v0.1.3 reproduction checkout pinned in the [Agent guide](agent-guide.md). The release pairs the updated
 [series](../kernel/series) and [Peach fragment](../board/honor-ylp-w00-peach.dtsi)
 with the PCM40 changes and [Pogo client](../pogo/auto.py). Rebuild the
 matching early and second-stage modules and regenerate the stage 1 sums.
 A matching release string alone does not establish module identity.
 
-请使用 [Agent 指南](agent-guide.zh-CN.md) 固定的 v0.1.2 后续复刻源码快照；新增构建入口不在原始标签内。内核补丁、Peach 板树、PCM40 和 Pogo 服务
+请使用 [Agent 指南](agent-guide.zh-CN.md) 固定的 v0.1.3 源码发布版；新增构建入口已纳入本版。内核补丁、Peach 板树、PCM40 和 Pogo 服务
 按本版配对，重新生成早期模块、第二阶段模块和第一阶段清单。即使内核
 版本字符串相同，也要核对实际模块摘要。
 
