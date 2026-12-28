@@ -91,7 +91,7 @@ cmdline=<SHA-256>
 | 文件 | 格式 / 内容 | 对应位置 |
 | --- | --- | --- |
 | 公开构建的 `u-boot` ELF | AArch64 引导器可执行文件 | 是后续板级封装的输入，不能直接作为 boot_a 镜像。 |
-| 实机集成引导器的 `boot.img` | 包含匹配 ARMd 与 U-Boot 的 Android v4 封装 | 配对的 `boot_a`，本仓不提供成品。 |
+| 实机集成引导器的 `boot.img` | 包含匹配 ARMd 与 U-Boot 的 Android v4 封装 | 配对的 `boot_a`，本仓不提供成品；[控制树与本机 ARMd 中间载荷源码](../reproduce/loader/README.zh-CN.md)。 |
 | `arch/arm64/boot/Image` | 裸 ARM64 Linux 内核 | 所选 Linux 启动卷中的 `/Image`。 |
 | Linux 板级 DTB | 生效的内核设备树 | 启动卷中的 `/board.dtb`。公开基础 DTB 与 U-Boot 控制树各有其他用途。 |
 | `initramfs.cpio.gz` | gzip 压缩的 CPIO，第一阶段 PID 1、模块、固件及切根逻辑 | 启动卷中的 `/initramfs.cpio.gz`。 |

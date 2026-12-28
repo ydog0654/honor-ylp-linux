@@ -4,9 +4,9 @@
 
 本页供接手本项目的编程 Agent 和开发者使用。目标是从公开源码独立复现可构建部分、识别日用系统所需的本地输入，并准确交付配对产物，而非猜测安装方法。当前公开版本是 **v0.1.2 源码发布版**，面向 HONOR MagicPad 3 Pro **YLP-W00 VB / SM8850P / ARM64**，Linux 基线为 v7.4。
 
-> 首次安装工具不公开。公开仓不提供可直接刷入的镜像。首次迁移会清除原 userdata，可能无法启动；用户必须自行备份、准备恢复路径并承担风险。不要在没有设备所有者明确授权的情况下操作真实分区。离线构建成功、QEMU 启动或历史同型号实测均不构成当前设备的实机验收。
+> 仅面向已解锁并具备自定义启动条件的目标平板。**Use at your own risk。** 首次安装工具不公开。公开仓不提供可直接刷入的镜像。首次迁移会清除原 userdata，可能无法启动；用户必须自行备份、准备恢复路径并承担风险。不要在没有设备所有者明确授权的情况下操作真实分区。离线构建成功、QEMU 启动或历史同型号实测均不构成当前设备的实机验收。
 
-首次接手或迁移请先读[从零复刻实施手册](reproduce-from-zero.zh-CN.md)，包括原厂分区和文件来源、机主账户/桌面/软件选择、NixOS 构建、根盘独立配对和失败分层诊断。
+首次接手或迁移请先读[构建入口索引（含 Windows/macOS）](../reproduce/README.md)与[从零复刻实施手册](reproduce-from-zero.zh-CN.md)，包括原厂分区和文件来源、机主账户/桌面/软件选择、NixOS 构建、根盘独立配对和失败分层诊断。
 
 ## 1. 接手后先确定目标
 
@@ -60,11 +60,11 @@ git rev-parse HEAD
 | 顺序 | 工作 | 公开入口 / 交付 |
 | --- | --- | --- |
 | 1 | Linux 预览：固定代码、补丁、配置、主机测试、ARM64 编译 | [构建指南](build.md) 或 [原生平板构建](tablet-build.zh-CN.md)，Image / 预览 DTB / 配套模块 |
-| 2 | 独立 BM01 | [u-boot/README.md](../u-boot/README.md)，主机测试、AArch64 ELF、菜单预览 |
-| 3 | NixOS 最小 ARM64 根系统 | [build.md](build.md) 中 stage 2 章节、[nixos/default.nix](../nixos/default.nix)，toplevel / 裸 ext4 根盘 |
-| 4 | 日用 Linux / 合成板树 / 外部模块 | [local-build.md](local-build.md)、[firmware.md](firmware.md)，正式 Image / 同批 DTB / 早期与后期模块 |
+| 2 | 独立 BM01 | [u-boot/README.md](../u-boot/README.md)，主机测试、AArch64 ELF、菜单预览、[控制 DTB 与本机载荷](../reproduce/loader/README.zh-CN.md) |
+| 3 | NixOS 最小 ARM64 根系统 | [build.md](build.md) 中 stage 2 章节、[自定义 NixOS](../nixos/reproducible/README.md)，toplevel / 裸 ext4 根盘 |
+| 4 | 日用 Linux / 合成板树 / 外部模块 | [local-build.md](local-build.md)、[原厂提取](../reproduce/stock/README.md)、[板级源](../reproduce/board-inputs/README.md)，正式 Image / 同批 DTB / 早期与后期模块 |
 | 5 | 第一阶段 | [stage1/README.md](../stage1/README.md)，匹配的 initramfs 和本地 cmdline；第一阶段只读检查固件槽 |
-| 6 | 独立引导、救援、完整桌面组合 | [full-build.zh-CN.md](full-build.zh-CN.md) 列出仍缺的输入、公共构建入口和限制 |
+| 6 | 独立引导、救援、完整桌面组合 | [构建入口索引](../reproduce/README.md)、[完整依赖](full-build.zh-CN.md)及当前复现边界 |
 | 7 | 离线启动卷封装 | [tools/volume.py](../tools/volume.py)，普通 64 MiB ext4 文件、四文件摘要与只读回读 |
 
 最小 NixOS 示例不含桌面、账户密码、远程登录和完整硬件服务；并不是首次安装成品。日用 NixOS 需要独立配置系统、合法本地资源和必要的账户初始化。记录实际可访问的系统代，而不是猜测 Nix Store 路径。

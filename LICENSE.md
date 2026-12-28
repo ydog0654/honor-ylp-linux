@@ -72,6 +72,17 @@ notices, copyright lines and SPDX identifiers with each file.
   identifiers specify GPL-2.0-only. Other files, including the desktop
   sleep policy and guard, carry no separate license declaration.
   Nixpkgs packages retain their own terms.
+* **reproduce/** — The source-only reconstruction code and offline reference
+  builders specify GPL-2.0-only where marked. Historical device-tree
+  and upstream binding sources preserve the exact original SPDX and
+  copyright notices; the included Linux-syscall-note applies only to the
+  upstream files carrying that exception. No OEM firmware, calibration
+  payload, signed per-device record, boot image or root filesystem is
+  distributed. Compatibility digests do not grant rights to these inputs.
+* **nixos/reproducible/** — Build/finalization source and modules carry
+  their individual license notices; dependencies and media components
+  retain their own terms. Private credentials and per-device data are
+  supplied locally and stay outside the Nix Store and the repository.
 * **shell.nix** and project documentation — The source project supplied no
   separate license for these files. No additional license is asserted here.
 

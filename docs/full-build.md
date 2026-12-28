@@ -10,17 +10,19 @@ and the additional inputs used for the integrated daily build.
 **A clone alone cannot yet reproduce the complete integrated tablet.**
 An installer, a flashable image and the proprietary inputs are not provided.
 
+[Reproduction workflow](../reproduce/README.md) collects the newly available source builders, local stock preparation and customizable NixOS configuration.
+
 ## 1. Build graph
 
 | Stage | Inputs | Output | Public status |
 | --- | --- | --- | --- |
 | Linux | [Pinned Linux](../kernel/upstream), [ordered patches](../kernel/series), [board sources](../board/), [pinned toolchain](../shell.nix) | ARM64 Image, preview DTBs and matching modules | Reproducible independently; [build guide](build.md) |
 | BM01 | [Pinned U-Boot](../u-boot/upstream), its patches, board source and defconfig | AArch64 ELF, menu preview | Reproducible independently; [instructions](../u-boot/README.md) |
-| NixOS | [Public minimal ARM64 stage 2 example](../nixos/default.nix), optional board/media components | Minimal system closure and ext4 root image | Evaluates/builds with an appropriate ARM64 builder; not the full desktop |
-| Integrated board | Full production configuration, Linux DT composition, matching local firmware/calibration and board metadata | Production Image, DTB and same-build modules | [Daily build](local-build.md) requires a local base DTB, PCM40 inputs and [firmware](firmware.md) |
+| NixOS | [Customizable ARM64 stage2](../nixos/reproducible/README.md), optional board/media components | Minimal system closure and ext4 root image | Customizable minimal/GNOME and optional daily profile; see explicit hardware boundaries |
+| Integrated board | Full production configuration, Linux DT composition, matching local firmware/calibration and board metadata | Production Image, DTB and same-build modules | [Daily build](local-build.md) uses [reconstructed base DTB and PCM40](../reproduce/board-inputs/README.md) plus [locally extracted firmware](../reproduce/stock/README.md) |
 | Early userspace | Full stage 1 source, matching modules and local firmware, root/boot parameter pairing | Gzip CPIO initramfs | [BM01 A-slot builder](../stage1/README.md) with local inputs |
-| Boot integration | BM01 ELF, ARMd carrier, U-Boot control FDT, device selection record; separate rescue sources | Board-specific loader and rescue packages | Packaging and rescue build entry not yet exported |
-| Daily desktop | Full NixOS host configuration, UCM, optional media services, local device data and selected system generation | Integrated root closure | The repository includes [optional media components](../nixos/media/) and [Iris player recipes](../nixos/media/iris/). Full desktop composition remains local |
+| Boot integration | BM01 ELF, ARMd carrier, U-Boot control FDT, device selection record; separate rescue sources | Board-specific loader and rescue packages | [Control tree, target pairing and ARMd intermediate](../reproduce/loader/README.md) reproduced; authorized final carrier and rescue boundaries remain |
+| Daily desktop | Full NixOS host configuration, UCM, optional media services, local device data and selected system generation | Integrated root closure | The repository includes [optional media components](../nixos/media/) and [Iris player recipes](../nixos/media/iris/). [Customizable daily hardware composition](../nixos/reproducible/README.md) describes service inputs and separate acceptance |
 | Volume assembly | Matching Image, Linux DTB, initramfs, command line and intended system generation | Raw ext4 volume with four files | [Packer](../tools/volume.py) consumes local checksums and omits the optional menu manifest |
 
 Build Linux, BM01 and the minimal NixOS example independently with their
@@ -46,7 +48,7 @@ There are three distinct classes of board description:
   They are not replacements for Linux or U-Boot trees.
 - The U-Boot control FDT and runtime firmware memory/handoff data have
   different roles from the Linux DTB; the complete device-specific
-  control-tree and handoff input assembly is not yet publicly reproducible.
+  control-tree and target pairing can now be prepared via [loader source](../reproduce/loader/README.md); authorized carrier and rescue boundaries remain.
 
 The following inventory identifies the expected *runtime firmware lookup
 names or families* from the integrated build. It is not a claim that all

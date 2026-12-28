@@ -74,17 +74,16 @@ See [sleep selection and fallback](integration.md#wcn7861-sleep).
 `BASE_DTB` is the previous integrated **Linux** board tree with SHA-256
 `000d922076124a3be4154b477db95f01588e596eedcc6d535c186121ac9f33ce`.
 Set `BASE_DTB` to its absolute path **inside the daily shell**.
-The Audio41 joint source and its idle, bus and VA overlays are missing
-from this export. A stock FDT, the U-Boot control FDT and the standalone
+The [source-only board reconstruction](../reproduce/board-inputs/README.md) now reproduces this exact historical integrated base DTB (including the equivalent overlay history); verify the required SHA-256. A stock FDT, the U-Boot control FDT and the standalone
 preview DTB cannot replace it. The final tree includes landscape camera
 orientation, DP and the three microphones. The flash stays disabled.
 
 须另备上述摘要的 Linux 基础树，在日用 shell 内设置 `BASE_DTB` 绝对路径。
-当前缺少 Audio41 的组合源码及三份覆盖层。
+[板级源码重建入口](../reproduce/board-inputs/README.md) 已可重建该历史组合基础树到完全相同的摘要。
 原厂 FDT、引导控制树和预览 DTB 均不能代替。最终板树含横屏三摄、DP、三麦，
 闪光灯保持禁用。
 
-Place all 23 [PCM40 inputs](../kernel/pcm40/base.sha256) under
+Use the [PCM40 source and local input guide](../reproduce/board-inputs/README.md). Place all 23 [PCM40 inputs](../kernel/pcm40/base.sha256) under
 `$WORK/seed/pcm`. These include the protected speaker graph and tuning.
 Do not substitute defaults. The [module builder](../tools/daily/modules.sh)
 checks the 24 [patched files](../kernel/pcm40/result.sha256), builds
@@ -92,7 +91,7 @@ PCM40, Pogo, USB and the volatile Bluetooth identity provider against
 the same object tree, then stages the 37 early modules and release.
 The provider checks a local signed record at runtime. No record is included.
 
-把同板 PCM40 的 23 个基件放入 `$WORK/seed/pcm`。保留受保护的扬声器图和
+按[PCM40 基件和本机校准生成指南](../reproduce/board-inputs/README.md)把同板 PCM40 的 23 个基件放入 `$WORK/seed/pcm`。保留受保护的扬声器图和
 调校参数，禁止使用猜测值。脚本核对补丁后的 24 项、四个外置模块与 37 项
 早期模块的来源。MACBT 在运行时读取本机签名记录，仓库不含记录。
 

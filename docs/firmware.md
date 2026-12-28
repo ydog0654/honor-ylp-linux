@@ -12,6 +12,8 @@ may lawfully use. Keep proprietary files and device data outside Git.
 版本匹配的输入，私有文件及设备数据不入库。
 
 For the exact stage 1 paths, see [inputs.list](../stage1/inputs.list).
+The [independent local input guide](../reproduce/stock/README.md) describes the exact extraction paths, optional offline reference implementations and original OEM-signature checks.
+
 The [MACBT driver](../kernel/identity/macbt.c) requests the device's signed
 `qca/ylp-macbt.bin` record separately at runtime. Keep this record local
 and outside the 72-file bundle.
@@ -42,10 +44,10 @@ the firmware directory. Ranges are inclusive.
 ### Radio / 无线
 
 - The [driver](../kernel/series) selects the **w10** board file on this W00. Keep the signed cfg80211 pair together. Both files matched the uncompressed `wireless-regdb` release above. The separate `regdb.bin` belongs to the radio firmware.
-- **Bluetooth input still required.** The stock `bluetooth` file `/image/brhbtnv20.b34` and the adjusted NVM both have 14,049 bytes, but their contents differ. Renaming the stock file fails `qca_brahma_firmware_ok()`. This tree contains no verified RF adjustment procedure. Keep the driver checks intact and provision device addresses separately.
+- **Bluetooth input still required.** The stock `bluetooth` file `/image/brhbtnv20.b34` and the adjusted NVM both have 14,049 bytes, but their contents differ. Renaming the stock file fails `qca_brahma_firmware_ok()`. The [local stock recipe](../reproduce/stock/README.md) reproduces the original 234 verified W00 factory adjustment records from the owner's SP4 Bluetooth filesystem; the result must match the driver hash. Keep the driver checks intact and provision device addresses separately.
 
 - 本板驱动选择 **w10** 板级文件。cfg80211 签名与数据库必须配套，解压后的上述发行版两件与集成版逐字节相同。无线固件另用 `regdb.bin`。
-- **蓝牙仍需另备输入。** 原厂 `bluetooth` 的 `/image/brhbtnv20.b34` 与调整后 NVM 同为 14,049 字节，内容不同。仅改名会被驱动拒绝。本仓尚无已验证的射频调整流程。保留驱动校验，设备地址单独在本机配置。
+- **蓝牙仍需另备输入。** 原厂 `bluetooth` 的 `/image/brhbtnv20.b34` 与调整后 NVM 同为 14,049 字节，内容不同。仅改名会被驱动拒绝。已从 SP4 的 Bluetooth `/image/hn_bt_rf_ylp_w00` 复现同板 234 条原厂调整，见[本地提取/生成](../reproduce/stock/README.md)；保留固定摘要。保留驱动校验，设备地址单独在本机配置。
 
 ### Touch / 触摸
 

@@ -6,17 +6,19 @@
 
 **仅克隆 v0.1.2 源码无法复现完整日用系统。** 下表列出 YLP-W00 VB 各组件的构建入口和所需本地输入。本仓不提供安装器、成品刷机镜像和原厂私有输入。
 
+[新版离线构建索引](../reproduce/README.md)汇总已补充的源码入口、原厂取件和自定义 NixOS 配置。
+
 ## 1. 构建阶段与依赖关系
 
 | 阶段 | 输入 | 输出 | 当前公开状态 |
 | --- | --- | --- | --- |
 | Linux | [固定上游](../kernel/upstream)、[有序补丁](../kernel/series)、[板级源码](../board/)、[编译环境](../shell.nix) | ARM64 Image、预览 DTB、配对模块 | 可独立复现，[构建指南](build.md) |
 | BM01 | [固定 U-Boot 上游](../u-boot/upstream)、补丁、板级源码和 defconfig | AArch64 ELF、菜单预览 | 可独立复现，[构建指南](../u-boot/README.md) |
-| NixOS | [最小 ARM64 stage 2 示例](../nixos/default.nix)、可选板级及媒体组件 | 最小系统闭包、ext4 根盘 | 有合适 ARM64 构建器时可构建；不是完整桌面 |
-| 日用板级组合 | 正式配置、Linux 组合 DT、匹配固件与校准、板级元数据 | 正式 Image、DTB 和同批模块 | [日用构建](local-build.md)需本地 Linux 基础树、PCM40 基件和[固件](firmware.md) |
+| NixOS | [自定义 ARM64 stage 2](../nixos/reproducible/README.md)、可选板级及媒体组件 | 最小系统闭包、ext4 根盘 | 支持 minimal/GNOME 与可选日用组合；实际硬件依赖另验 |
+| 日用板级组合 | 正式配置、[Linux 组合 DT 源](../reproduce/board-inputs/README.md)、匹配固件与校准、板级元数据 | 正式 Image、DTB 和同批模块 | [日用构建](local-build.md)可由公开源重建基础树；仍需 PCM40 保护输入及[本地固件提取](../reproduce/stock/README.md) |
 | 第一阶段 | 完整 stage 1 源码、同批模块、本地固件、切根与启动参数配对 | gzip CPIO initramfs | [已提供只读 A 槽入口](../stage1/README.md)，需配套本地输入 |
-| 引导集成 | BM01 ELF、ARMd 封装、U-Boot 控制 FDT 与设备选择记录；独立救援源码 | 引导与救援封装 | 完整封装与救援构建入口尚未公开 |
-| 日用桌面 | 完整 NixOS 主机配置、UCM、可选媒体服务、本地数据和系统代 | 集成根盘闭包 | 已公开[媒体组件](../nixos/media/)及 [Iris 播放配方](../nixos/media/iris/)，完整桌面组合仍需本地提供 |
+| 引导集成 | BM01 ELF、ARMd 封装、U-Boot 控制 FDT 与设备选择记录；独立救援源码 | 引导与救援封装 | [控制 DTB、本机配对与 ARMd](../reproduce/loader/README.zh-CN.md) 已可重建；最终受支持封装及独立救援仍待完备 |
+| 日用桌面 | 完整 NixOS 主机配置、UCM、可选媒体服务、本地数据和系统代 | 集成根盘闭包 | 已公开[媒体组件](../nixos/media/)及 [Iris 播放配方](../nixos/media/iris/)，[可配置 NixOS 根盘入口](../nixos/reproducible/README.md)已提供；完整日用硬件组合须核对各项依赖 |
 | 启动卷封装 | 配对 Image、Linux DTB、initramfs、cmdline 和对应系统代 | 四文件 ext4 卷 | [封装器](../tools/volume.py)核对本地摘要，不含菜单清单 |
 
 先按各自指南独立构建 Linux、BM01 与最小 NixOS。预览 DTB 或选配配置不等同于实机已验的组合配置。仅编译出内核不代表完整系统已经可以部署。
@@ -29,7 +31,7 @@
 
 - 本仓 [board/](../board/) 的 Linux DTS/DTSI 是项目维护的源码；不需要先提取整份原厂 DTS 才能构建公开预览。
 - 原厂 DTB/DTS、运行时 FDT 记录是核对接线、资源与固件契约的参考证据，不可直接替代 Linux 或 U-Boot 设备树。
-- U-Boot 控制 FDT、运行时固件内存交接数据与 Linux DTB 的用途不同；完整的设备专用控制树与交接输入组合尚未公开复现入口。
+- U-Boot 控制 FDT、运行时固件内存交接数据与 Linux DTB 的用途不同；已有[控制树及目标机配对构建](../reproduce/loader/README.zh-CN.md)和[历史基础 Linux 板树重建](../reproduce/board-inputs/README.md)；均生成本地普通文件。
 
 以下清单列出日用实测构建中的**运行时固件查找名称或文件族**，不代表原始提取位置及工具已经全部公开。
 
@@ -38,7 +40,7 @@
 | Adreno 840 | `qcom/gen80200_aqe.fw`、`qcom/gen80200_gmu.bin`、`qcom/gen80200_sqe.fw`、`qcom/kaanapali/gen80200_zap.mbn` | 已验 SP4 的 vendor 文件系统中 `/firmware/` 下同 basename 文件；集成版内建于 Image，保持正常固件认证路径。 |
 | Iris 硬解 | `qcom/kaanapali/ylp-w00/vpu40_2v.mbn` | 已验 SP4 的 vendor 文件系统 `/firmware/vpu40_2v.mbn`；集成版内建于 Image。 |
 | Wi-Fi | `ath12k/WCN7861/hw2.0/`，含 amss20、辅助/PHY 代码、trace config、regdb 与配套 board data | 匹配 WCN7861 固件及板级输入，进入本地早期固件包；详见[SP4 文件映射](firmware.md)。 |
-| 蓝牙 | `qca/brhbtfw20.*`、板级 NVM、PERI 固件/NVM、Peach 固件 | 同板射频输入，进入本地早期固件包；需[W00 射频调整件](firmware.md)。 |
+| 蓝牙 | `qca/brhbtfw20.*`、板级 NVM、PERI 固件/NVM、Peach 固件 | 同板射频输入，进入本地早期固件包；按[原厂 W00 RF 本地生成](../reproduce/stock/README.md)取得。 |
 | 触摸 | `ilitek/ylp-w00-t174bj320-b2.ili`、`ilitek/ylp-w00-t174bj320.cal` | 匹配屏幕的固件与板级调校，进入本地早期固件包；已核对[SP4 HAL 提取区间](firmware.md)。 |
 | 音频、传感器 | `qcom/kaanapali/ylp/adsp.mdt` 及匹配分段、`adsp_dtb.mdt` 及分段、板级拓扑与 UCM | 配套 DSP 固件和板级资源，使用正常认证加载；已公开拓扑/滤镜源码不等同于完整受保护的音频数据与集成 UCM。 |
 | 射频监管数据库 | `regulatory.db`、匹配的 `regulatory.db.p7s` | 配套签名数据库，必须配对。 |

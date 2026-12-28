@@ -2,7 +2,19 @@
 
 [English](reproduce-from-zero.md) · [Agent 主指南](agent-guide.zh-CN.md) · [完整依赖表](full-build.zh-CN.md) · [原厂文件映射](firmware.md)
 
-适用 HONOR MagicPad 3 Pro YLP-W00 VB / SM8850P。以 v0.1.2 为例；实际操作时固定目标发布版本和完整提交。本页面向有权操作目标设备的机主及协助构建的 Agent。它描述完整架构、可执行的公开构建入口、每项本地输入的取得和核对方式、以及尚未公开复现的阶段。**不是一键安装器，也不是已经在任意新机器上验证过的首装流程。** 原厂 Android 数据在迁移中会丢失；安装前由机主备份并确定可用的恢复方案。
+**先决条件：已解锁且已经具备自定义系统启动条件的 HONOR MagicPad 3 Pro YLP-W00 VB / SM8850P。Use at your own risk（风险自担）。迁移会清除原 userdata，务必保留备份与独立恢复路径。**
+
+以 v0.1.2 为例；实际操作时固定目标发布版本和完整提交。本页面向有权操作目标设备的机主及协助构建的 Agent。它描述完整架构、可执行的公开构建入口、每项本地输入的取得和核对方式、以及尚未公开复现的阶段。**不是一键安装器，也不是已经在任意新机器上验证过的首装流程。** 原厂 Android 数据在迁移中会丢失；安装前由机主备份并确定可用的恢复方案。
+
+## 0. 构建环境与执行方式
+
+主路线见[完整构建入口索引](../reproduce/README.md)。手册每个步骤给出实际输入位置、输出格式和验收标准，不要求使用某个 Agent 或照抄参考脚本。所有脚本都是离线源码参考，原厂输入和生成的镜像不入 Git。
+
+- Windows：可用 7-Zip 查看支持的档案，PowerShell `Get-FileHash -Algorithm SHA256` 校验原件。EROFS、动态分区逻辑镜像、DTB、Linux、U-Boot、NixOS、ext4 构建建议用 WSL2/Linux 虚拟机或远程 Linux 构建机。
+- macOS：可用 7-Zip/相应本地解包工具，`shasum -a 256` 核验普通文件；Android platform-tools 可用于设备官方支持的主机连接。编译和 ext4 制卷在 Linux 虚拟机或远程 Linux 主机处理。Apple Silicon 上的 ARM64 Linux 虚拟机构建 NixOS ARM64 用户态通常更直接；Intel Mac 需可信 ARM64 构建器或仿真。
+- Linux：推荐固定版本的 Nix 工具链；其他兼容环境可用于离线提取和普通文件核验。x86-64 主机的 NixOS ARM64 构建仍需 ARM64 构建能力。
+
+**不要提前刷写。** 完成每个检查点的产物再进入下一项；不能通过检查的输入先确认来源和格式，不为通过检查而改变原厂安全状态或伪造数据。
 
 ## 1. 接手时收集什么
 
@@ -46,16 +58,20 @@ dump.erofs --cat --path=/firmware/vpu40_2v.mbn "$VENDOR_IMAGE" > "$PRIVATE/vpu40
 | 原厂 DTB/DTS、板端运行时 FDT | 兼容串、板级地址、GPIO、供电、时钟、资源和接线 | 仅作为参考；项目维护的 Linux DTS/DTSI 在 [board/](../board/)；不等于日用组合 Linux DTB 或 U-Boot 控制 FDT |
 | 合法公开来源 | wireless-regdb 的 regulatory.db 与配对签名；项目提供的两个音频拓扑构建入口 | 按[固件表](firmware.md)整理；签名及数据不可拆分 |
 
+原厂蓝牙 NVM 不必索取维护者文件：在 Bluetooth 文件系统 `/image/brhbtnv20.b34` 与 `/image/hn_bt_rf_ylp_w00`，取本版原件：前者 14049 B、后者 6195 B；按原厂文本中的 234 条 Tag/Offset/Value 调整记录合成，校验最终 14049 B 和驱动固定摘要。规则、输入及输出摘要、可选参考实现见[本地提取](../reproduce/stock/README.md#2-factory-w00-bluetooth-nvm--w00-原厂射频表)。已用原厂真实镜像复现。
+
+MACBT 使用目标设备自己原厂备份的 `images/oeminfo.img`，配合原厂 vendor 文件系统 `/lib64/libfacsignedapi_share.so`。从匹配 SP4 已验布局中的签名项和公钥整理成 813 B 私有记录；严格核对原备份、布局和厂商公钥，最终仍由原驱动按实际 UFS CID 验签。见[具体输入与本地处理方式](../reproduce/stock/README.md#5-owners-signed-macbt--本机原厂无线签名记录)，不生成新签名、不复制他人的记录。传感器配置及 registry 的 YLPSPD3 容器文件格式也在[同页](../reproduce/stock/README.md#4-owners-sensors-pd-snapshot--本机传感器快照)说明。
+
 本项目的 [stage1/inputs.list](../stage1/inputs.list) 是 initramfs 文件名的精确要求；[完整依赖表](full-build.zh-CN.md) 列出其他本地输入。为每件记录：原厂版本、源分区/路径、文件大小、原件 SHA、取出后 SHA、目标相对路径、许可和对应功能。校验不一致时先排查版本、提取偏移、稀疏/容器格式；不要用同名其他板文件补齐。
 
-**必须另行准备的非纯固件输入：** 固定摘要的日用 Linux 基础 DTB（当前 Audio41 组合树覆盖层尚未公开完整来源）、BM01 控制 DTB 和目标机选择记录、PCM40 的 [23 个基础源码/保护输入](../kernel/pcm40/base.sha256)、W00 调整后蓝牙 NVM、该机独立的合法无线身份记录、Sensors PD snapshot、音频 UCM 与日用硬件服务组合。PCM40 不是从某个原厂 .so 直接改名得到的；不能猜测保护系数。如果无法取得匹配的任何一项，明确哪些功能/制卷阶段阻塞。公开固件表已覆盖可核实的 SP4 来源，但不能由此保证所有额外输入均可独立取得。
+**非纯固件输入：** [日用 Linux 基础 DTB 与 PCM40](../reproduce/board-inputs/README.md)（历史基础 DTB 已可按源码重建到完全相同摘要，PCM40 部分保护/校准输入须从合法本机资料生成）；[BM01 控制 DTB 和目标机选择记录](../reproduce/loader/README.zh-CN.md)（控制树已成功重建）；W00 调整后蓝牙 NVM、该机独立的合法无线身份记录、Sensors PD snapshot 和完整日用硬件服务组合。PCM40 不是从某个原厂 .so 直接改名得到的；不能猜测保护系数。如果无法取得匹配的任何一项，明确哪些功能/制卷阶段阻塞。公开固件表已覆盖可核实的 SP4 来源，但不能由此保证所有额外输入均可独立取得。
 
 ## 3. 四层产物不能混淆
 
 | 层 | 输出 | 构建入口、要求 |
 | --- | --- | --- |
-| 1 · 引导器 | `boot_a` Android v4 96 MiB，ARMd + U-Boot BM01 | [U-Boot 源码](../u-boot/README.md)生成 ELF；还需目标板专属控制 FDT、分区选择记录和匹配的外层封装，公开仓尚未包含完整复现入口 |
-| 2 · 独立救援 | `boot_b` Android v4 96 MiB，独立 RAM 根 | 不应依赖 userdata；B2 救援实机入口仍未验收，完整救援构建入口未公开。不能将未验收 B2 当唯一恢复路径 |
+| 1 · 引导器 | `boot_a` Android v4 96 MiB，ARMd + U-Boot BM01 | [U-Boot 源码](../u-boot/README.md)生成 ELF；[控制 FDT、分区配对和 ARMd 中间载荷](../reproduce/loader/README.zh-CN.md)有公开源码入口，外层有效授权封装仍需按目标机的支持方式准备 |
+| 2 · 独立救援 | `boot_b` Android v4 96 MiB，独立 RAM 根 | 不应依赖 userdata；B2 救援实机入口仍未验收，[独立 RAM 诊断参考和 B2 空缺](../reproduce/loader/README.zh-CN.md)说明了重建条件。不能将未验收 B2 当唯一恢复路径 |
 | 3 · Linux | `recovery_a` 和可选 `recovery_b`，各 64 MiB 无日志裸 ext4 | 通过[日用构建](local-build.md)编译并配对 Image、board.dtb、initramfs.cpio.gz、cmdline，[封装/回读工具](../tools/volume.py)产生普通文件 |
 | 4 · 根盘 | `userdata`：带内部日志、4 KiB 块的裸 ext4，卷标 YLP-ROOTFS，尺寸以目标机为准 | 机主自己构建 NixOS 闭包、账户、桌面、软件、私有板级数据；系统代与第三层绑定 |
 
@@ -76,6 +92,8 @@ Linux A/B 是 BM01 菜单选择两份内核卷，**不是切换原厂活动槽**
 | 软件 | 用户选择浏览器、mpv/FFmpeg、编辑器、编译工具、输入法等。媒体硬解、三麦、六扬声器、Droidloom 属独立板级集成；普通软件包不能取代驱动与配套服务。Droidloom 不等于已安装 Android 容器 |
 
 ### 4.2 先构建可登录的 ARM64 用户态
+
+新版 [NixOS 自定义配置构建入口](../nixos/reproducible/README.md)已有可执行参考：从 owner profile 选择用户名、主机名、locale、时区、GNOME/minimal、网络、软件和可选公钥，生成本机根盘，然后只对新建的普通根盘文件初始化私有密码及本机板级数据。Agent 也可以按下面 Nix 示例逐步执行，不必强制使用脚本。
 
 公开 `nixos/default.nix` 是**最小示例**（并非 GNOME 日用根盘）。按[构建指南](build.md)验证后，将自己的用户配置放在 Git 之外，采用同一发布版 `shell.nix` 的 Nixpkgs 固定输入。ARM64 可原生构建；x86_64 需要可信 ARM64 builder 或预先配置好的仿真环境。下面示例是用户态构建起点，不包含缺失的完整日用板级服务。把该版公开 `nixos/` 源码复制到用户配置目录的 `board/`，保留用户可编辑配置。这份配置不得写入密码或密码哈希。
 
@@ -211,9 +229,25 @@ nix-build build-root.nix --arg repo "$REPO" --arg owner "$OWNER_CONFIG" -A rootf
 
 按 [stage1 完整输入](../stage1/README.md) 生成本次 `layout.sha256`、`etc/userdata.sha256`、`etc/userdata.range`、`etc/ylp-blocks`、`etc/ylp-fs-uuid`、`etc/ylp-g1`、`etc/ylp-system`、`etc/ylp-root.sha256` 和适配的 cmdline，全部来自自己的最终 GPT 记录、根盘和真实闭包。用同次 Image、notes、DTS、模块、固件和 listener 构建 initramfs，四文件封装校验。所有操作首先针对离线文件；核对回读、容量、摘要、文件系统状态；不可仅凭文件名判断。
 
-## 6. 首次部署前的完整核对与故障分层
+## 6. 首装：产物、分区与执行顺序
 
-面向陌生设备，Agent 应交付计划、镜像到分区映射、容量、普通文件核验和风险，由机主选择执行。首次安装不能假定救援已实机验证，不自动操作真实分区。当前仓库不提供可用于所有设备的首装、解锁或修改安全验证的工具。以[分区说明](boot-layout.zh-CN.md)为准。
+此处指已经解锁且具备自定义系统启动条件的目标机，不包含解锁、修改验证或 GPT 迁移方案。Use at your own risk。备份原数据和原厂分区，确认独立的恢复路线，核对实际标签和容量。Linux A/B 与原厂槽是不同概念。
+
+| 检查点 | 本地构建产物 | 将它部署到哪个分区 | 先决条件 |
+| --- | --- | --- | --- |
+| ① Loader | 完整经授权的 Android v4 BM01 96 MiB 载荷 | `boot_a` | ELF + 控制 FDT + 目标机配对 + 受支持的外层封装；不是裸 ELF 或未完成的中间 payload |
+| ② 独立恢复 | 独立完整 Android v4 RAM 救援 96 MiB | `boot_b` | 必须不依赖 userdata；B2 仍未独立实机验收，确保另有已知有效的恢复途径 |
+| ③ Root | 最终 `rootfs.ext4` / 用户自己生成的 NixOS 文件系统 | `userdata` | 本次闭包、权限、登录、目标机本地身份、实际尺寸，数据会丢失；不是别人的 userdata |
+| ④ Daily Linux | 配对的 `recovery_a.ext4`，64 MiB，四文件 | `recovery_a` | 根盘最终 UUID/块数、实际系统代、对应 Linux Image/DTB/initramfs/cmdline 已验证 |
+| ⑤ Spare Linux | 配对的备用 64 MiB 卷（可选） | `recovery_b` | A 首次启动稳定并有回退方案后再准备；不要求首次安装就覆写 B |
+
+**实施顺序**：先完整构建并核验上述 ①–④ 的离线产物（③ 的最终文件系统与闭包必须早于 ④ 的封装）。然后在已验证的设备维护环境中核对分区标签、范围和实际容量，逐件部署至表中分区；先确保可恢复，根盘和主用卷正确配对后才启动。使用目标设备支持的正常部署接口；每次对照已授权目标、大小和摘要，独立核对写入结果。不要改 GPT、ABL、EFISP、Gunyah 或其他分区，不把 Android 固件槽当作 BM01 Linux 卷选择。
+
+若原厂引导失败或固件 A 成功状态不满足第一阶段要求，依据原厂支持的恢复机制完成合法的启动准备；构建工具不会更改校验或伪造成功标记。首次启动先验证 BM01、四文件 Linux 卷、切根及实际登录，再验证驱动。若关键前提不具备，报告阻塞而非重复写入其他分区。
+
+### 启动故障分层
+
+下面从失败发生的阶段反查组件。设备实际写入须有所有者授权并核对回读；仓库不提供通用自动安装或解锁工具。见[分区说明](boot-layout.zh-CN.md)。
 
 | 现象 | 首先排查什么 |
 | --- | --- |
@@ -234,4 +268,4 @@ nix-build build-root.nix --arg repo "$REPO" --arg owner "$OWNER_CONFIG" -A rootf
 
 ## 8. 复刻完成的标准与仍缺的工作
 
-最终应有独立目标设备的合法输入清单、固定源码、完整可重复的 BM01/救援/内核/第一阶段/NixOS 构建、目标机配对、普通文件离线读回、独立恢复方案和实际设备验收。当前公开版**尚未达到仅从公开源码＋原厂合法输入就可独立构建全功能日用**的一致性标准：完整引导封装、救援源码、日用组合 DTB、PCM40 基件、W00 调整件以及完整日用配置仍需补齐可公开构建入口，且第二台设备需要独立验收。不要掩盖这些缺口；逐项报告实际缺失文件、来源、格式、所需版本和阻塞阶段。
+最终应有独立目标设备的合法输入清单、固定源码、完整可重复的 BM01/救援/内核/第一阶段/NixOS 构建、目标机配对、普通文件离线读回、独立恢复方案和实际设备验收。当前公开版**尚未达到仅从公开源码＋原厂合法输入就可独立构建全功能日用**的一致性标准：已补充可复现的基础/控制 DTB、离线 ARMd 中间载荷、原厂 W00 提取与 NVM 生成、部分 PCM40 源码及本机自定义 NixOS 构建；最终授权引导封装、独立救援、每机保护校准配对及全功能日用服务仍以相应参考入口的真实状态为准，第二台设备需要独立验收。不要掩盖这些缺口；逐项报告实际缺失文件、来源、格式、所需版本和阻塞阶段。

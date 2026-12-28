@@ -2,7 +2,33 @@
 
 [中文](reproduce-from-zero.zh-CN.md) · [Agent guide](agent-guide.md) · [Full-system inputs](full-build.md) · [Stock file map](firmware.md)
 
-For HONOR MagicPad 3 Pro YLP-W00 VB / SM8850P. The examples use v0.1.2; pin the actual selected release and complete commit. This guide is for the device owner and their authorized coding agent. It describes the entire architecture, available public build entry points, the location and provenance of local inputs, and the remaining reproducibility gaps. **It is not an installer or a validated first-install procedure for arbitrary new units.** Migration replaces the original Android userdata; the owner must back up their data and establish an independent recovery route first.
+**Prerequisite: an already-unlocked HONOR MagicPad 3 Pro YLP-W00 VB / SM8850P ready for authorized custom-system boot. Use at your own risk. Migration erases original userdata; preserve backups and an independent recovery route.**
+
+ The examples use v0.1.2; pin the actual selected release and complete commit. This guide is for the device owner and their authorized coding agent. It describes the entire architecture, available public build entry points, the location and provenance of local inputs, and the remaining reproducibility gaps. **It is not an installer or a validated first-install procedure for arbitrary new units.** Migration replaces the original Android userdata; the owner must back up their data and establish an independent recovery route first.
+
+## 0. Host platforms and checkpoints
+
+Read the [reproduction workflow index](../reproduce/README.md) for exact
+inputs, output formats and reference implementations. Use your own tools
+where possible; the scripts are optional offline source references. Do not
+commit firmware or generated images.
+
+- Windows: supported archive extraction (e.g. 7-Zip) and PowerShell
+  `Get-FileHash -Algorithm SHA256` work locally. Use WSL2, a Linux VM or
+  remote Linux host for EROFS, dynamic partition decoding, DTB, Linux,
+  U-Boot, NixOS and ext4 build steps.
+- macOS: available archive tools and `shasum -a 256` check ordinary
+  inputs. Android platform-tools support device connections where
+  supported by the device. Use a Linux VM or remote host for building
+  and ext4 handling. Apple Silicon can use an ARM64 Linux VM; Intel
+  Macs need an ARM64 builder or configured emulation.
+- Linux: prefer the pinned Nix toolchain; compatible extraction and
+  readback tools are fine if results match. x86-64 needs ARM64 build
+  capability for NixOS.
+
+Do not deploy until the matching checkpoint outputs and recovery route
+are verified. A mismatch calls for source/format/board investigation, not
+changing security state or making up missing values.
 
 ## 1. Establish the target and owner choices
 
@@ -43,16 +69,27 @@ dump.erofs --cat --path=/firmware/vpu40_2v.mbn "$VENDOR_IMAGE" > "$PRIVATE/vpu40
 | Stock DTB/DTS and runtime FDT | board compatible strings, wiring, GPIO, supplies, clocks and resources | Reference evidence only, not replacements for the [adapted Linux DTS](../board/), integrated Linux base DTB or U-Boot control FDT |
 | Lawful public inputs | wireless-regdb data/signature pair and the two project-built audio topologies | Follow [firmware map](firmware.md); keep paired regulatory inputs together |
 
+The W00 NVM need not be supplied by the maintainer: use Bluetooth's
+`/image/brhbtnv20.b34` and `/image/hn_bt_rf_ylp_w00` (14,049 B and 6,195 B for this
+verified SP4 release). Apply the 234 original tag/offset/value records and
+check the final digest. [Stock preparation](../reproduce/stock/README.md)
+documents all input hashes, formats, source paths and optional reference tools.
+This was reproduced from the actual SP4 stock image. The same guide describes
+the owner's original `images/oeminfo.img` and vendor
+`/lib64/libfacsignedapi_share.so` for the 813-byte device-bound MACBT record,
+and the Sensors PD file-container format. Preserve the original signature and
+CID verification; never reuse another unit's data or fabricate a signature.
+
 [stage1/inputs.list](../stage1/inputs.list) lists exact initramfs paths; [full-system inputs](full-build.md) describes the remaining local inputs. For each file record stock version, source partition/path, size, original and extracted hashes, runtime relative path, rights and intended feature. If hashes differ, check firmware revision, extraction format and offsets; never fill a gap with another board's files.
 
-**Additional non-firmware inputs:** the pinned integrated Linux base DTB (the complete Audio41 overlay source is not yet public), the BM01 control DTB and target selection record, [23 PCM40 base source/protection inputs](../kernel/pcm40/base.sha256), adjusted W00 radio NVM, independent lawful board radio identity, Sensors PD snapshot, and full UCM and daily hardware service configuration. PCM40 cannot be reconstructed by renaming a stock shared library; never guess protection coefficients. Report the affected stage/feature if an input cannot be obtained. The firmware map covers the verified SP4 paths, not guaranteed independent acquisition of every extra input.
+**Additional non-firmware inputs:** [reconstructed integrated Linux base DTB and PCM40](../reproduce/board-inputs/README.md) (the historical base DTB is byte-identically rebuildable, and some protection/calibration data must be derived locally), [BM01 control DTB and target selection record](../reproduce/loader/README.md), adjusted W00 radio NVM, independent lawful board radio identity, Sensors PD snapshot, and full daily hardware service configuration. PCM40 cannot be reconstructed by renaming a stock shared library; never guess protection coefficients. Report the affected stage/feature if an input cannot be obtained. The firmware map covers the verified SP4 paths, not guaranteed independent acquisition of every extra input.
 
 ## 3. Build the four separate layers
 
 | Layer | Artifact | Entry and requirements |
 | --- | --- | --- |
-| Loader | boot_a, 96 MiB Android v4 image, ARMd + U-Boot BM01 | [U-Boot guide](../u-boot/README.md) creates an ELF; the device-specific control FDT, selection record and matching outer carrier are also required; complete public packaging entry still missing |
-| Independent rescue | boot_b, 96 MiB Android v4 image with RAM root | Must not depend on userdata. B2 rescue boot has not been hardware accepted; public build entry is incomplete. Do not rely on it as the sole recovery path |
+| Loader | boot_a, 96 MiB Android v4 image, ARMd + U-Boot BM01 | [U-Boot guide](../u-boot/README.md) creates an ELF; [control FDT, target record and ARMd intermediate payload](../reproduce/loader/README.md) are now source-buildable; authorized final carrier still required |
+| Independent rescue | boot_b, 96 MiB Android v4 image with RAM root | Must not depend on userdata. B2 rescue boot has not been hardware accepted; see [independent RAM diagnostic and historical B2 boundary](../reproduce/loader/README.md). Do not rely on it as the sole recovery path |
 | Linux | recovery_a and optional recovery_b, each 64 MiB raw ext4 without journal | [Daily build](local-build.md) prepares matched Image, board.dtb, initramfs.cpio.gz and cmdline; [volume packer](../tools/volume.py) creates/checks ordinary files |
 | Root | userdata, raw ext4 with internal journal, 4 KiB blocks, label YLP-ROOTFS, target-specific capacity | Build the owner's own NixOS closure, accounts, desktop, packages and local board data; pair its system generations with the Linux volume |
 
@@ -73,6 +110,13 @@ Linux A/B in BM01 selects **kernel volumes**, not Android firmware active slots.
 | Software | Choose browser, mpv/FFmpeg, editor, dev tools, input methods, etc. Media hardware decode, six speakers, three microphones and Droidloom need separate matching hardware integration; installing packages alone does not enable them |
 
 ### 4.2 Build the ARM64 userspace and offline root
+
+The [customizable NixOS root build entry](../nixos/reproducible/README.md)
+provides a reference implementation: owner selects the username, hostname,
+locale, time zone, GNOME/minimal, network, packages and optional public key,
+then independently provisions credentials and target-specific data outside
+the Nix Store. The following Nix examples also explain the manual path. The
+agent may use its own compatible tooling.
 
 The public `nixos/default.nix` is the minimal headless example, not a complete daily desktop. Verify it using the [build guide](build.md). Store owner configuration outside the checkout and use the selected release's Nixpkgs pin in `shell.nix`. ARM64 builds natively; an x86-64 host needs a suitable trusted ARM64 builder or preconfigured emulation. The following is a customizable userspace starting point, not a full daily service configuration. Copy this release’s public nixos/ source into board/ beside the owner configuration; replace the sample values. The configuration must never contain credentials or password hashes.
 
@@ -209,9 +253,39 @@ Build the root as an ordinary file first; prepare its filesystem layout for the 
 
 Follow [stage1 recipe](../stage1/README.md) to derive `layout.sha256`, `etc/userdata.sha256`, `etc/userdata.range`, `etc/ylp-blocks`, `etc/ylp-fs-uuid`, `etc/ylp-g1`, `etc/ylp-system`, `etc/ylp-root.sha256` and matching cmdline from the target's actual GPT records, final root and closure. Build initramfs with the same Image, notes, DTB, modules, firmware and listener; pack and validate all four files. Operate on ordinary offline files first. Check readback, sizes, hashes and filesystem state; filenames alone do not identify a deployable artifact.
 
-## 6. First-install planning and layered diagnosis
+## 6. First install: exact artifact mapping and order
 
-Give the owner a target-device inventory, artifact-to-partition mapping, capacity and digest report, risks and recovery requirements before deployment. No automated writing, unlocking or changing security verification. Do not assume the untested rescue path is available. See [partition layout](boot-layout.md).
+For an already-unlocked target ready for authorized custom boot. Use at your
+own risk; keep the original data backups and an independent recovery route.
+Check real labels, geometry and supported device interface rather than
+copying another unit's block device names.
+
+| Checkpoint | Local artifact | Deploy to | Prerequisite |
+| --- | --- | --- | --- |
+| 1. Loader | Complete authorized 96 MiB Android v4 BM01 carrier | `boot_a` | ELF, control FDT, device-local record and supported outer carrier; not an ELF or intermediate payload |
+| 2. Independent recovery | Complete independent 96 MiB Android v4 RAM rescue | `boot_b` | Must not depend on userdata; B2 not independently hardware accepted; retain another proven recovery route |
+| 3. Root | Owner's finalized `rootfs.ext4` / NixOS filesystem | `userdata` | Real closure, login, root identity and size; erases previous data; never clone a stranger's userdata |
+| 4. Daily Linux | Matched four-file 64 MiB `recovery_a.ext4` | `recovery_a` | Final root UUID/block count, actual system generation, matching Image/DTB/initramfs/cmdline |
+| 5. Spare Linux | Optional matching 64 MiB spare volume | `recovery_b` | Prepare separately after stable A and rollback; not mandatory for first install |
+
+Build and check all four required layer artifacts as ordinary files first.
+The finalized root in step 3 precedes packaging step 4. In a verified
+device maintenance environment, check each actual partition label,
+range and capacity; deploy one at a time to the indicated partition,
+using the supported device interface. Confirm each authorized target,
+size, digest and readback; preserve recovery, then boot the matching
+root and primary volume. Do not change GPT, ABL, EFISP, Gunyah or other
+partitions. Android firmware active slot and BM01 Linux A/B are separate.
+
+If original boot prerequisites or existing firmware A success state fail,
+use the supported official recovery procedure, not a changed verification
+check or forged success record. First boot verifies BM01, actual Linux
+payload, root switch and login, then the hardware. If necessary prerequisites
+are missing, stop at the named layer rather than rewrite unrelated partitions.
+
+### Layered diagnosis
+
+Diagnose according to the stage that actually failed; physical deployment needs owner authorization and readback. No generic unlocking or security modification tool is provided. See [partition layout](boot-layout.md).
 
 | Symptom | First diagnostic layer |
 | --- | --- |
@@ -232,4 +306,4 @@ Accept on the actual device: cold boot, normal login, 165 Hz, touch/Pogo, speake
 
 ## 8. Reproduction completion and remaining work
 
-A complete reproduction must include lawful target-specific inputs, fixed source, repeatable BM01/rescue/kernel/stage1/NixOS builds, pairing and offline readback, independent recovery, and physical target acceptance. **v0.1.2 is not yet a fully independent all-features daily build from public source plus lawfully acquired stock firmware alone.** Complete carrier/rescue sources, integrated base DTB, PCM40 base inputs, W00 adjustments and complete daily configuration still need public build entry points, and the second unit needs separate acceptance. Report missing file, provenance, expected format/version and affected stage rather than substituting an unverified artifact.
+A complete reproduction must include lawful target-specific inputs, fixed source, repeatable BM01/rescue/kernel/stage1/NixOS builds, pairing and offline readback, independent recovery, and physical target acceptance. **v0.1.2 is not yet a fully independent all-features daily build from public source plus lawfully acquired stock firmware alone.** The exact base/control DTBs, pre-signing ARMd payload, stock files/W00 NVM preparation, part of PCM40 and customizable NixOS now have source entries. The authorized final carrier, independent rescue, per-device protection input compatibility and complete daily service verification remain bounded by the respective reference manuals. A new unit needs separate acceptance. Report missing file, provenance, expected format/version and affected stage rather than substituting an unverified artifact.

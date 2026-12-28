@@ -8,14 +8,14 @@ source release is v0.1.2, based on Linux v7.4. The objective is to reproduce
 the available components, identify missing local inputs, and deliver a
 matched build, not to guess an installation method.
 
-> This repository does not distribute an installer or flashable images.
+> For already-unlocked devices prepared for authorized custom-system boot. **Use at your own risk.** This repository does not distribute an installer or flashable images.
 > First installation replaces the original userdata contents and can leave
 > the tablet unable to boot. The owner must independently back up data,
 > prepare recovery and accept the risk. Do not operate physical partitions
 > without explicit owner authorization. An offline build, a generic virtual
 > machine boot or earlier hardware evidence is not acceptance of a new device.
 
-For a new unit, read the [reproduction manual](reproduce-from-zero.md) first. It covers stock partition/file sources, the owner’s account/desktop/software choices, NixOS building, device-specific root pairing and staged diagnosis.
+For a new unit, read the [workflow index (Windows/macOS included)](../reproduce/README.md) and the [reproduction manual](reproduce-from-zero.md) first. It covers stock partition/file sources, the owner’s account/desktop/software choices, NixOS building, device-specific root pairing and staged diagnosis.
 
 ## 1. Establish the goal and revision
 
@@ -91,11 +91,11 @@ the needed local inputs. Success at one stage does not prove the next.
 | Step | Work | Public entry and expected output |
 | --- | --- | --- |
 | 1 | Linux public preview | [Build](build.md) or [native tablet build](tablet-build.md): Image, preview DTB, matching modules |
-| 2 | Independent BM01 | [U-Boot guide](../u-boot/README.md): host checks, AArch64 ELF and menu preview |
-| 3 | Minimal ARM64 NixOS | [Build guide](build.md) stage 2 and [nixos/default.nix](../nixos/default.nix): toplevel and raw ext4 root |
-| 4 | Daily Linux, composite DT and external modules | [Local build](local-build.md) and [firmware map](firmware.md): matching daily kernel, board DTB, early and late modules |
+| 2 | Independent BM01 | [U-Boot guide](../u-boot/README.md): host checks, AArch64 ELF, menu preview, [control DTB and local carrier inputs](../reproduce/loader/README.md) |
+| 3 | Minimal ARM64 NixOS | [Build guide](build.md) stage 2 and [customizable NixOS](../nixos/reproducible/README.md): toplevel and raw ext4 root |
+| 4 | Daily Linux, composite DT and external modules | [Local build](local-build.md) and [local stock](../reproduce/stock/README.md), [board source](../reproduce/board-inputs/README.md): matching daily kernel, board DTB, early and late modules |
 | 5 | Stage 1 | [Stage 1 recipe](../stage1/README.md): paired initramfs and local cmdline; read-only firmware slot check |
-| 6 | Deployed loader, rescue and complete desktop | [Full-system inventory](full-build.md): remaining private inputs and missing public build entry points |
+| 6 | Deployed loader, rescue and complete desktop | [Workflow index](../reproduce/README.md) and [full-system inventory](full-build.md): local inputs and acceptance boundaries |
 | 7 | Offline Linux volume | [Volume packer](../tools/volume.py): ordinary 64 MiB ext4 file, four-file checksums and readback |
 
 The minimal NixOS example lacks desktop, account credentials, remote access
