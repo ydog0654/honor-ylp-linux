@@ -9,7 +9,7 @@
 ## Integrated system status
 
 The table combines evidence from several integrated builds on one
-YLP-W00 VB. See [v0.1.2](#v012) for wireless sleep, [v0.1.0](#v010) for the release boot and media tests
+YLP-W00 VB. See [v0.1.3](#v013) for the hourly ADSP calibration fix, [v0.1.2](#v012) for wireless sleep, [v0.1.0](#v010) for the release boot and media tests
 and [December 26](#december-26-daily-build) for the earlier daily build.
 The [public preview target](build.md) has offline coverage only.
 
@@ -27,6 +27,26 @@ The [public preview target](build.md) has offline coverage only.
 | [Video and Android apps](#v010) | mpv and Firefox used Iris for H.264. One foreground HEVC stream used Surface import in Droidloom. Earlier [ByteBuffer tests](#screen-on-power-and-video) matched 8/10-bit samples. | Apps can still choose software decoding. HDR, sustained playback and net power savings across workloads remain unverified. |
 | [Cameras](#cameras) | Three RAW streams tested separately, main autofocus, CPU software ISP and PipeWire. GNOME Snapshot switched sources and saved three photos. | Flash disabled. ISP parameters estimated. Full calibration, camera resume and long-run tests pending. |
 | Backlight efficiency | Manual brightness and [Medium CABL](integration.md#optional-desktop-sources) demonstrated. | Savings vary with content. Brightness restoration across different saved levels needs further testing. |
+
+### v0.1.3
+
+The updated integrated daily A volume (`d185518a`, Linux `8b588216b`)
+booted into the existing NixOS system; 37 loaded early modules matched.
+The B fallback was retained. This is one on-device acceptance cycle, not a
+first-install or generic preview test.
+
+| Check | Observation |
+| --- | --- |
+| Battery-only s2idle | 65 min 10.18 s, no ADSP-initiated exit. |
+| Hourly calibration | 24 requests, all six groups completed; no listener fallback. |
+| Remaining sleep | About 9 min 39 s after calibration; final wake was the power key. |
+| Wireless | MHI M3, same firmware generation on resume, bidirectional traffic passed. |
+| Battery | Displayed 86% → 85%; insufficient granularity for precise power estimation. |
+| Owner observation | No spontaneous screen illumination observed; wake felt much faster. Exact latency and contribution of Wi-Fi versus other changes were not measured. |
+| Separate observations | One boot-time sensor service EROFS, no recurrence after sleep; one battery-temperature read returned -121 after wake. Other hardware paths not independently retested in this cycle. |
+
+This trial verifies the specific hourly-wake fix. Actual L1.2/SS3 residency,
+long-duration standby power and broader device regressions remain separate.
 
 ### v0.1.2
 

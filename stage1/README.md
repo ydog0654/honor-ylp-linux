@@ -80,6 +80,13 @@ nix-shell stage1/shell.nix --pure --keep LINUX --keep LOCAL --run '
 '
 ```
 
+For v0.1.3, the pinned toolchain and paired kernel source must produce the
+292024-byte listener, SHA-256
+`ce1d9a68d2afe05463af2d748b71772d8a9b83ab9aaaa3df7a95baa779030afa`.
+Verify this digest before generating the checksums below. It is also pinned
+in the matching camera driver header; do not mix the v0.1.2 listener with
+the v0.1.3 kernel or vice versa.
+
 The listener's board-specific sensor registry remains a local stage 2
 dependency. The source package includes no device identity, registry,
 firmware, module binary, disk image or key.

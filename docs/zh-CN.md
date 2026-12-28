@@ -11,13 +11,19 @@
 
 [English](../README.md) · [快速开始](getting-started.md#中文快速开始) · [Agent 指南](agent-guide.zh-CN.md) · [从零复刻](reproduce-from-zero.zh-CN.md) · [硬件状态](hardware.md) · [启动链与分区](boot-layout.zh-CN.md) · [完整构建依赖](full-build.zh-CN.md) · [贡献指南](../CONTRIBUTING.md#中文) · [更新记录](../CHANGELOG.md)
 
-**YLP-W00 VB · SM8850P · Linux v7.4 · ARM64 · [v0.1.2 源码发布版](https://github.com/ydog0654/honor-ylp-linux/releases/tag/v0.1.2)**
+**YLP-W00 VB · SM8850P · Linux v7.4 · ARM64 · [v0.1.3 源码发布版](https://github.com/ydog0654/honor-ylp-linux/releases/tag/v0.1.3)**
 
 本项目为独立社区适配，并非荣耀官方项目。公开仓提供内核补丁、设备树、独立 U-Boot 移植、Pogo 键盘与触控板支持及最小 NixOS 第二阶段示例。
 
 **本仓不提供可直接刷入的镜像。** 实机日用系统采用另外集成的引导封装、组合设备树、第一阶段早期用户态、固件、校准及完整桌面环境。公开基础设备树保留继承的帧缓冲，默认关闭原生显示、PCIe0 和 ADSP。请勿把公开构建产物直接替换实机启动文件。
 
 [日用离线构建](local-build.md)提供内核、组合板树、配套模块、[第一阶段](../stage1/README.md)及四文件封装入口。请先核对[固件来源](firmware.md)和额外板级依赖。
+
+## v0.1.3 更新
+
+修复 ADSP 陀螺仪每小时校准造成的异常唤醒。FastRPC 与第一阶段传感器服务必须配对构建；已知校准请求在挂起期间处理，不影响正常唤醒。日用 A 卷实机连续睡眠 65 分 10 秒，24 次请求覆盖六组校准，之后仍睡眠约 9 分 39 秒，由电源键正常唤醒，Wi-Fi 同世代恢复且双向流量通过。[实机回执](hardware.md#v013)。
+
+本次同时纳入中英双语从零构建及平板更新手册，仍仅发布源码。
 
 ## v0.1.2 更新
 

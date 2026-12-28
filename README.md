@@ -1,6 +1,6 @@
 # Mainline Linux on HONOR MagicPad 3 Pro
 
-**YLP-W00 VB · SM8850P · Linux v7.4 · ARM64 · [v0.1.2 source release](https://github.com/ydog0654/honor-ylp-linux/releases/tag/v0.1.2)**
+**YLP-W00 VB · SM8850P · Linux v7.4 · ARM64 · [v0.1.3 source release](https://github.com/ydog0654/honor-ylp-linux/releases/tag/v0.1.3)**
 
 ## Start here / 从零安装必读
 
@@ -19,12 +19,12 @@
 It covers Windows/macOS/Linux host choices, input extraction, target-specific
 pairing, configurable NixOS, artifact-to-partition mapping, and staged
 diagnosis. Remaining prerequisites and validation limits are marked at
-their build stages. The new-device source entries are on main after the
-v0.1.2 release tag; use the exact reproducible snapshot listed in the manual.
+their build stages. The new-device source entries are included in v0.1.3. Use that
+release and the matching instructions in the manual.
 
 **第一次安装请先读完整实施手册（不是预览构建）。** 手册按原厂输入、独立引导、
 NixOS 自定义用户名/密码/桌面/软件、配对制卷、分区对应及首启排错逐项说明，并
-标出仍需的本地依赖与实机验收。不要直接检出旧 v0.1.2 标签后执行新增入口。
+标出仍需的本地依赖与实机验收。请使用 v0.1.3 或同次配对源码；旧 v0.1.2 标签没有新增入口。
 
 [中文导览](docs/zh-CN.md) · [Getting started](docs/getting-started.md) · [Agent guide](docs/agent-guide.md) · [From zero](docs/reproduce-from-zero.md) · [Hardware status](docs/hardware.md) · [Build](docs/build.md) · [Full-system input checklist](docs/full-build.md) · [Boot layout](docs/boot-layout.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
 
@@ -47,6 +47,18 @@ Check the [local firmware map](docs/firmware.md) and board dependencies first.
 update guide](docs/tablet-build.md) or [中文平板构建说明](docs/tablet-build.zh-CN.md).
 The default preview uses the same pinned tools and Kbuild targets on
 AArch64 and x86-64 Linux.
+
+## Changes in v0.1.3
+
+Fix the hourly ADSP gyroscope-calibration wake during s2idle. A paired
+FastRPC driver and stage 1 sensor listener handle the known calibration
+transactions without waking the desktop; ordinary wake behavior remains.
+The [tablet acceptance](docs/hardware.md#v013) recorded 65 minutes 10 seconds
+of uninterrupted sleep, 24 requests covering six calibration groups, a
+manual power-key resume and same-generation Wi-Fi recovery.
+
+This source-only release also includes the bilingual first-install and
+native-update documentation. See [Changelog](CHANGELOG.md).
 
 ## Changes in v0.1.2
 

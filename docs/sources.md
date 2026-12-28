@@ -8,6 +8,8 @@ patch series, build and verification record.
 | Input | Revision |
 | --- | --- |
 | Linux v7.4 | `87b69755cfd30f028f8f8822a7f1ea88036f7d88` |
+| Linux port for v0.1.3 | `8b588216b3691f672dc9c2f7a781ce595f12f86b` |
+| Integration build for v0.1.3 | `e4885fecc7d286064e311caeab40199dfabf77c3` |
 | Linux port for v0.1.2 | `462470117e989c05a3cd629ac9ad77d510de4ef8` |
 | Integration main for v0.1.2 | `84dda88a72df3716ded9fc9947a8ef797efbdfb5` |
 | Linux port used for the 96 patches and v0.1.0 daily build | `b8205657a9acdb4f9c740253a7dc2d4f5453a3ab` |
@@ -17,7 +19,7 @@ patch series, build and verification record.
 | December 26 integration main | `73bf9633966db8c3dbb13d8d37c6e3176692f41d` |
 | December 26 first boot | `c982f3df48048aaba125f1a5ae72f0c21b1d289f` |
 | December 26 desktop update | `1c8cf98c4f331c778fecd9986b4a138ecfd9199d` |
-| Tagged source release | [v0.1.2](https://github.com/ydog0654/honor-ylp-linux/releases/tag/v0.1.2) |
+| Tagged source release | [v0.1.3](https://github.com/ydog0654/honor-ylp-linux/releases/tag/v0.1.3) |
 | Previous public snapshot | [`b6285505`](https://github.com/ydog0654/honor-ylp-linux/commit/b6285505c6e4542c720fe7c3f3e8f4fc02424c3e) |
 
 The port and integration hashes identify snapshots in separate repositories.
@@ -28,6 +30,16 @@ the historical gap before 0004. The order matters. Use the complete series
 and the matching [board files](../board/) together.
 
 ## What changed
+
+### v0.1.3
+
+[0101](../kernel/0101-ylp-adsp-hourly.patch) adds the paired FastRPC
+hourly-calibration handling and camera listener identity update.
+The five changed Linux source paths reproduce the accepted kernel bytes;
+unchanged paths match the previous verified manifest, for 629 source entries
+in total. The matching [stage 1 listener](../stage1/pd/) was rebuilt with the
+public pinned toolchain and matched the accepted static executable digest.
+See [tablet evidence](hardware.md#v013).
 
 ### v0.1.2
 

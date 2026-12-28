@@ -5,6 +5,50 @@
 This log tracks source releases. Dates use UTC+8. See the
 [hardware notes](docs/hardware.md) for the integrated tablet results.
 
+## v0.1.3 · 2026-12-28
+
+[Release](https://github.com/ydog0654/honor-ylp-linux/releases/tag/v0.1.3) ·
+[Compare v0.1.2…v0.1.3](https://github.com/ydog0654/honor-ylp-linux/compare/v0.1.2...v0.1.3) ·
+[Hardware evidence](docs/hardware.md#v013)
+
+### Suspend and sensors
+
+- Pair the FastRPC driver and the static sensor listener for hourly ADSP
+  gyroscope calibration during s2idle. Process the known bounded calibration
+  workload while suspended; retain the ordinary wake path for other requests.
+- Preserve calibration updates in RAM and import them on normal service
+  execution. Preserve the camera listener identity pairing.
+- Add [patch 0101](kernel/0101-ylp-adsp-hourly.patch) and the matching
+  [stage 1 source](stage1/pd/). The tested listener is reproducible with
+  the pinned toolchain. The public kernel manifest lists 629 source entries.
+
+### Actual tablet validation
+
+- Daily Linux A: 65 min 10.18 s s2idle, 24 calibration requests, six groups,
+  no ADSP-initiated wake or fallback; slept another 9 min 39 s after calibration.
+- Power-key wake succeeded; Wi-Fi M3 and same-generation recovery with
+  bidirectional traffic. Battery display 86% → 85%. The owner reports markedly
+  faster wake; cause and exact latency are not isolated.
+- One startup sensor service error and one post-resume battery-temperature
+  read error remain separately recorded. No whole-system power or long-term
+  reliability claim.
+
+### Reproducible builds and documentation
+
+- Include the bilingual [from-zero manual](docs/reproduce-from-zero.md),
+  [Agent guide](docs/agent-guide.md), [local firmware/source references](reproduce/README.md),
+  customizable [NixOS stage 2](nixos/reproducible/) and native tablet-build guide.
+  Known independent reproduction gaps remain explicitly documented.
+- Source only; no flashable images, proprietary firmware or unit-specific
+  calibration and identity material are distributed.
+
+### 中文摘要
+
+修复 ADSP 每小时校准导致的异常亮屏唤醒；实机 65 分 10.18 秒连续挂起，
+24 次校准请求覆盖六组，零 ADSP 主动唤醒，电源键恢复正常，Wi-Fi 同世代恢复。
+机主主观反馈唤醒显著更快；未隔离原因或量化真实延迟。
+新增源代码补丁、配对传感器服务与完整双语构建文档，仍为纯源码发布。
+
 ## v0.1.2 · 2026-12-28
 
 [Release](https://github.com/ydog0654/honor-ylp-linux/releases/tag/v0.1.2) ·
