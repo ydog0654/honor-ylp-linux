@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/dts-v1/;
+/plugin/;
+
+&{/soc@0/pinctrl@7760000} {
+	a16active: pa1-va-active-state {
+		clk-pins {
+			pins = "gpio6";
+			function = "i2s1_clk";
+			bias-disable;
+			drive-strength = <4>;
+			output-high;
+		};
+		ws-pins {
+			pins = "gpio7";
+			function = "i2s1_ws";
+			bias-disable;
+			drive-strength = <4>;
+			output-high;
+		};
+		data-pins {
+			pins = "gpio8", "gpio9";
+			function = "i2s1_data";
+			bias-disable;
+			drive-strength = <4>;
+			output-high;
+		};
+	};
+	a16idle: pa1-va-sleep-state {
+		clk-pins {
+			pins = "gpio6";
+			function = "i2s1_clk";
+			bias-pull-down;
+			drive-strength = <2>;
+			input-enable;
+		};
+		ws-pins {
+			pins = "gpio7";
+			function = "i2s1_ws";
+			bias-pull-down;
+			drive-strength = <2>;
+			input-enable;
+		};
+		data-pins {
+			pins = "gpio8", "gpio9";
+			function = "i2s1_data";
+			bias-pull-down;
+			drive-strength = <2>;
+			input-enable;
+		};
+	};
+};
+&{/} {
+    ylp-audio16 {
+        compatible = "honor,ylp-audio16";
+        pinctrl-names = "va-active", "va-idle";
+        pinctrl-0 = <&a16active>;
+        pinctrl-1 = <&a16idle>;
+        reset-gpios = <0x50 173 0>, <0x50 176 0>;
+    };
+};

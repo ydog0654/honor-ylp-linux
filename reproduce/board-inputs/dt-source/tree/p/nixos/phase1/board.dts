@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include "platform.dtsi"
+#include "honor-ylp-w00-sleep.dtsi"
+
+/ {
+	suspend-log {
+		compatible = "honor,ylp-w00-ramoops";
+		memory-region = <&ramoops_mem>;
+	};
+};

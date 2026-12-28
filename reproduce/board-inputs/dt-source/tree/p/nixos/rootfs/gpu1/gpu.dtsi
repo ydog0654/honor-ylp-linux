@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/* Include after v28. Keep the shared GMU frequencies and all provider links. */
+&gpu {
+	status = "okay";
+};
+
+&gpu_zap_shader {
+	firmware-name = "qcom/kaanapali/gen80200_zap.mbn";
+};
+
+/* GMU initial perf index is the highest available OPP. Limit the first trial
+ * to the common low bins without replacing the matched voltages/ICC votes.
+ */
+&gpu_opp_table {
+	opp-578000000 { status = "disabled"; };
+	opp-646000000 { status = "disabled"; };
+	opp-726000000 { status = "disabled"; };
+	opp-826000000 { status = "disabled"; };
+	opp-902000000 { status = "disabled"; };
+	opp-1000000000 { status = "disabled"; };
+	opp-1050000000 { status = "disabled"; };
+	opp-1200000000 { status = "disabled"; };
+	opp-1300000000 { status = "disabled"; };
+};

@@ -1,0 +1,3 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/* Resolve the board include against DEV19 power-ro's Linux source. */
+#include "../power120/display.dts"

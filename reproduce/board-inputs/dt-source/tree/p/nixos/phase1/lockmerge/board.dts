@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include "../lock-only/board.dts"
+
+// The VB HAL trip is reused for Linux step_wise, not a stock frequency table.
+#define ZONE(name, sensor, policy, passive_ms) \
+ name { \
+    polling-delay = <1000>; \
+    polling-delay-passive = <passive_ms>; \
+    trips { sensor: cpu-throttle { temperature = <105000>; \
+        hysteresis = <5000>; type = "passive"; }; }; \
+    cooling-maps { cpu-limit { trip = <&sensor>; \
+        cooling-device = <&policy 0 THERMAL_NO_LIMIT>; }; }; \
+ };
+
+/ {
+ thermal-zones {
+    ZONE(cpu-0-0-0-thermal, ylp_trip0, cpu0, 100)
+    ZONE(cpu-0-0-1-thermal, ylp_trip1, cpu0, 100)
+    ZONE(cpu-0-1-0-thermal, ylp_trip2, cpu0, 100)
+    ZONE(cpu-0-1-1-thermal, ylp_trip3, cpu0, 100)
+    ZONE(cpu-0-2-0-thermal, ylp_trip4, cpu0, 100)
+    ZONE(cpu-0-2-1-thermal, ylp_trip5, cpu0, 100)
+    ZONE(cpu-0-3-0-thermal, ylp_trip6, cpu0, 100)
+    ZONE(cpu-0-3-1-thermal, ylp_trip7, cpu0, 100)
+    ZONE(cpu-0-4-0-thermal, ylp_trip8, cpu0, 100)
+    ZONE(cpu-0-4-1-thermal, ylp_trip9, cpu0, 100)
+    ZONE(cpu-0-5-0-thermal, ylp_trip10, cpu0, 100)
+    ZONE(cpu-0-5-1-thermal, ylp_trip11, cpu0, 100)
+    ZONE(cpu-1-0-0-thermal, ylp_trip12, cpu6, 30)
+    ZONE(cpu-1-0-1-thermal, ylp_trip13, cpu6, 30)
+    ZONE(cpu-1-1-0-thermal, ylp_trip14, cpu6, 30)
+    ZONE(cpu-1-1-1-thermal, ylp_trip15, cpu6, 30)
+ };
+};

@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: BSD-3-Clause
+#include "../dev19/board.dts"
+
+/* GPIO97 and the backlight rails remain under firmware configuration. */
+&gpi_dma2 { status = "okay"; };
+&qupv3_2 { status = "okay"; };
+&i2c_master_hub { status = "okay"; };
+
+&i2c11 {
+	status = "okay";
+
+	ylp_bl_secondary: backlight@2e {
+		compatible = "honor,ylp-w00-syr73758-secondary";
+		reg = <0x2e>;
+	};
+};
+
+&i2c_hub_3 {
+	status = "okay";
+
+	backlight@2e {
+		compatible = "honor,ylp-w00-syr73758";
+		reg = <0x2e>;
+		honor,secondary = <&ylp_bl_secondary>;
+	};
+};

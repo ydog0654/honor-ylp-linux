@@ -1,0 +1,25 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+&{/soc@0/dma-controller@a00000} {
+	status = "okay";
+};
+
+&{/soc@0/geniqup@ac0000} {
+	status = "okay";
+};
+
+&{/soc@0/geniqup@ac0000/spi@a88000} {
+	qcom,split-tx-dma-tre;
+	status = "okay";
+
+	touchscreen@0 {
+		compatible = "honor,ylp-t174-active";
+		reg = <0>;
+		spi-max-frequency = <20000000>;
+		spi-cs-inactive-delay-ns = <200>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&t174_irq>;
+		interrupt-parent = <&{/soc@0/pinctrl@f100000}>;
+		interrupts = <158 2>;
+		reset-gpios = <&{/soc@0/pinctrl@f100000} 13 1>;
+	};
+};

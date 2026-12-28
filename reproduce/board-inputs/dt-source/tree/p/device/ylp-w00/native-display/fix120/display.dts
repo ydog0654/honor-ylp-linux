@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/* Standalone YLP-W00 v2 diagnostic, 181cf RAM + 120 Hz only. */
+#include "../reset/reset.dts"
+
+&mdss {
+	memory-region = <&{/reserved-memory/splash_region}>;
+};
+
+/* Do not make the modeset master wait for an unpowered Adreno GPU. */
+&gpu {
+	status = "disabled";
+};

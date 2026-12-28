@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/* 170_570 normal panel commands on the already powered YLP-W00 board. */
+#include "../fix120/display.dts"
+#include <dt-bindings/gpio/gpio.h>
+
+&mdss_dsi0 {
+	panel@0 {
+		/* Shared panel reset. Leave VSP, VSN and BL_EN at firmware levels. */
+		reset-gpios = <&tlmm 98 GPIO_ACTIVE_LOW>;
+	};
+};

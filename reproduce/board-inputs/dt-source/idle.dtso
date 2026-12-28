@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/dts-v1/;
+/plugin/;
+
+&{/soc@0/arbiter@c400000/spmi@c426000} {
+	pmic@3 {
+		compatible = "qcom,pmh0110", "qcom,spmi-pmic";
+		reg = <3 0>;
+		honor,ylp-pa6-observe;
+	};
+	pmic@5 {
+		compatible = "qcom,pmh0110", "qcom,spmi-pmic";
+		reg = <5 0>;
+		honor,ylp-pa6-observe;
+	};
+};

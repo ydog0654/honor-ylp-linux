@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: BSD-3-Clause
+#include <dt-bindings/interrupt-controller/irq.h>
+
+/*
+ * CPU0..5 retain cluster_pd. The second cluster has the same PSCI
+ * parameter but needs its own last-CPU accounting. Only the common
+ * ancestor may request apps-pc and coordinate the AP RSC.
+ */
+&{/psci} {
+	ylp_prime_pd: power-domain-cluster1 {
+		#power-domain-cells = <0>;
+		domain-idle-states = <&cluster_cl5>;
+		power-domains = <&system_pd>;
+	};
+};
+
+&cpu_pd6 {
+	power-domains = <&ylp_prime_pd>;
+};
+
+&cpu_pd7 {
+	power-domains = <&ylp_prime_pd>;
+};
+
+&apps_rsc {
+	power-domains = <&system_pd>;
+};
+
+&{/smp2p-adsp} {
+	ylp_sleep_out: sleepstate-out {
+		qcom,entry-name = "sleepstate";
+		#qcom,smem-state-cells = <1>;
+	};
+
+	ylp_sleep_in: sleepstate-in {
+		qcom,entry-name = "sleepstate_see";
+		interrupt-controller;
+		#interrupt-cells = <2>;
+	};
+};
+
+/ {
+	sleep-notifier {
+		compatible = "honor,ylp-w00-adsp-sleepstate";
+		qcom,smem-states = <&ylp_sleep_out 12>;
+		interrupt-parent = <&ylp_sleep_in>;
+		interrupts = <0 IRQ_TYPE_EDGE_BOTH>;
+	};
+};

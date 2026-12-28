@@ -1,0 +1,31 @@
+#include "board.dts"
+#include "honor-ylp-w00-audio2.dtsi"
+
+/ {
+	sound {
+		model = "YLP-W00-Mic1";
+		audio-routing = "AMIC1", "MIC BIAS1",
+				"AMIC3", "MIC BIAS3",
+				"TX SWR_INPUT4", "ADC1_OUTPUT",
+				"TX SWR_INPUT9", "ADC4_OUTPUT";
+
+		/delete-node/ wcd-playback-dai-link;
+		wcd-capture-dai-link {
+			link-name = "WCD Capture";
+			codec {
+				sound-dai = <&ylp_wcd 1>, <&swr2 0>, <&lpass_txmacro 0>;
+			};
+			cpu {
+				sound-dai = <&q6apmbedai TX_CODEC_DMA_TX_3>;
+			};
+			platform {
+				sound-dai = <&q6apm>;
+			};
+		};
+	};
+};
+&swr2 {
+ qcom,ports-lane-control = [01 02 01 02];
+ qcom,ports-offset1 = [00 00 00 00];
+};
+&ylp_wcd_tx { qcom,tx-port-mapping = <3 4 3 4>; };

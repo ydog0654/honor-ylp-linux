@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include "../board.dts"
+#include "pogo.dtsi"
+
+/* Same TLMM output-enable choice as Combo6 via ylp-combo1/board.dts. */
+&pogo_gpio_rx {
+	/delete-property/ input-enable;
+	output-disable;
+};

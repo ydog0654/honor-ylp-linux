@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: BSD-3-Clause
+#include "../full120/display.dts"
+
+/* Enable only the wrapper and DMA provider serving the OCP2140. */
+&qupv3_1 { status = "disabled"; };
+&qupv3_2 { status = "disabled"; };
+&qupv3_3 { status = "disabled"; };
+&i2c_master_hub { status = "disabled"; };
+&gpi_dma1 { status = "disabled"; };
+&gpi_dma2 { status = "disabled"; };
+&gpi_dma3 { status = "disabled"; };
+
+&i2c20 {
+	status = "okay";
+
+	ocp2140: bias@3e {
+		compatible = "honor,hw_ocp2140";
+		reg = <0x3e>;
+	};
+};
+
+&mdss_dsi0 {
+	panel@0 {
+		vsp-gpios = <&tlmm 87 GPIO_ACTIVE_HIGH>;
+		vsn-gpios = <&tlmm 88 GPIO_ACTIVE_HIGH>;
+		honor,bias-controller = <&ocp2140>;
+	};
+};

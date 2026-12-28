@@ -1,0 +1,32 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* Query the two ordinary volume blocks. Do not apply guessed volume keys,
+ * force unmute, or substitute an SIA selector for the standard header. */
+static int level28(u32 iid, u32 pid)
+{
+	u32 p[6] = {iid, pid, 4};
+	int rc;
+
+	state.level_iid = iid;
+	state.query_pid = pid;
+	state.level = U32_MAX;
+	rc = send16(1, APM_CMD_GET_CFG, APM_CMD_RSP_GET_CFG, p, sizeof(p));
+	state.level_iid = 0;
+	pr_info("A40 level iid=%x pid=%x token=%u value=%u rc=%d\n",
+		iid, pid, state.token, state.level, rc);
+	if (rc)
+		return rc;
+	if (pid == 0x08001036)
+		return state.level ? -EACCES : 0;
+	/* Master gain Q13, reserved halfword zero. */
+	return !state.level || state.level > 0x2000 ? -ERANGE : 0;
+}
+
+static int levels28(void)
+{
+	if (!state.started || state.raised || state.resets || state.touched)
+		return -EPROTO;
+	TRY(level28(0x40c3, 0x08001036));
+	TRY(level28(0x40c3, 0x08001035));
+	TRY(level28(0x4057, 0x08001036));
+	return level28(0x4057, 0x08001035);
+}

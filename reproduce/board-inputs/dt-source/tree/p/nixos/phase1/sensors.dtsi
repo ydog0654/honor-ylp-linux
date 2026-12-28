@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+/* Reuse the YLP Mic2 ADSP suppliers. No AP-side IMU or Hall GPIO. */
+&{/smp2p-adsp} {
+	status = "okay";
+};
+
+&remoteproc_adsp {
+	firmware-name = "qcom/kaanapali/ylp/adsp.mdt",
+			"qcom/kaanapali/ylp/adsp_dtb.mdt";
+	status = "okay";
+};

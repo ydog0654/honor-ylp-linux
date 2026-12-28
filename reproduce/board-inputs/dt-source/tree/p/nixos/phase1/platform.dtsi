@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: BSD-3-Clause
+#include "../unified/board.dts"
+
+&i2c_hub_3 {
+	ylp_lamps: backlight@2e {
+	};
+};
+
+&mdss_dsi0 {
+	panel@0 {
+		backlight = <&ylp_lamps>;
+	};
+};
+
+&ylp_lamps { enable-gpios = <&tlmm 97 0>; };
+#include "pon.dtsi"
+#include "honor-ylp-w00-dual-radio.dtsi"
+#include "sensors.dtsi"

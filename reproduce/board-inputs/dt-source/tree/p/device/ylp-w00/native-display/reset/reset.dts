@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/* Standalone offline test tree. Pair only with the guarded diagnostic. */
+#include "../first-scanout.dts"
+
+&mdss {
+	status = "okay";
+};

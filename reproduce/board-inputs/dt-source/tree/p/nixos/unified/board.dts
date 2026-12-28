@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include "../../device/ylp-w00/native-display/dev19v28/board.dts"
+#include "../rootfs/gpu1/gpu.dtsi"
+/* T174D GPIO158. TLMM maps legacy input-enable to the same OE=0. */
+&{/soc@0/pinctrl@f100000} {
+	t174_irq: t174-irq-state {
+		pins = "gpio158";
+		function = "gpio";
+		output-disable;
+		bias-disable;
+		drive-strength = <8>;
+	};
+};
+
+#include "../../audit/ylp-t174d/active.dtsi"

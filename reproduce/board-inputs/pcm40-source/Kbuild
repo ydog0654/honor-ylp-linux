@@ -1,0 +1,3 @@
+ccflags-y += -I$(srctree)/sound/soc/qcom/qdsp6
+obj-m += ylp_pcm40.o
+ylp_pcm40-y := play.o

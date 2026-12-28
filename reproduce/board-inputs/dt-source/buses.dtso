@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/dts-v1/;
+/plugin/;
+
+/* No PA clients or pinctrl additions. The stock bus bindings are in Kaanapali. */
+&{/soc@0/geniqup@9c0000/i2c@990000} {
+	status = "okay";
+	honor,ylp-audio15-observe;
+};
+
+&{/soc@0/geniqup@1ac0000/i2c@1a8c000} {
+	status = "okay";
+	honor,ylp-audio15-observe;
+};
