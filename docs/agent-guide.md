@@ -123,6 +123,84 @@ guess protection coefficients, remove validation, or reuse another
 unit's identity, calibration or credentials. Keep private inputs and build
 outputs outside the repository.
 
+### 5.1 Mandatory per-device check: ARMd / UFS power handoff
+
+Even for the same YLP-W00 VB model, do not assume that stock firmware hands
+the tablet to ARMd with the development unit's rail state. Firmware revision,
+cold/warm boot and runtime power management may change it. A second unit was
+reported to show L4G configured for 912 mV in Android but with
+`state=disabled` and `num_users=0`, unlike the enabled rail observed during early Linux diagnostics on the
+development unit, before enabling the UFS host or PHY. Its actual VRM/PMIC state at ARMd entry
+has not yet been established. Neither a physically disabled rail nor a
+firmware-version cause follows from the Android observation alone.
+
+**Measure first; do not copy the development unit's initial state.**
+
+1. Record the target model, hardware revision, stock firmware version, boot
+   route and UFS state. With existing authorized root, collect read-only
+   Android regulator summaries or individual regulator names, voltage,
+   mode, enable state and user counts, plus UFS runtime PM state if available.
+   Android runtime samples are not ARMd entry samples. A zero user count
+   is not proof that the aggregated physical supply is off.
+2. Check stock device-tree phandles for the UFS host and QMP PHY supplies,
+   parent dependencies, electrical constraints and Command DB resource
+   mappings. At ARMd/U-Boot entry, after establishing the necessary read path and
+   **before changing the relevant supply state**, record this boot's raw
+   RPMh ACTIVE VRM VOLT/EN/MODE (only fields valid to read in that state)
+   and SPMI PMIC enable, ready and voltage-code readings. Record the first failing stage, address,
+   actual and expected values, and return code. Do not substitute Android
+   samples for entry evidence.
+
+| Supply purpose | Development-unit reference resource | Reference VRM base | Reference voltage |
+| --- | --- | --- | --- |
+| UFS VCCQ | L4D_E0 | `0x41700` | 1200 mV |
+| UFS VCC | L17B_E0 | `0x42000` | 2504 mV |
+| QMP vdda-phy | L4G_E0 | `0x42b00` | 912 mV |
+| QMP vdda-pll (shared with M31) | L1D_E0 | `0x42700` | 1200 mV |
+
+These are development-board references, not substitutes for target-device
+wiring and constraints. L4G was read as `VOLT=0x80000390,
+EN=0x80000001, MODE=0x80000007` on the development unit. The meaning of
+bit 31 remains unconfirmed; do not interpret it as exclusive ownership.
+
+**Locate and adapt the responsible code.** In the
+[U-Boot UFS patch](../u-boot/patches/0003-ylp-sm8850-ufs-host.patch),
+`drivers/ufs/ylp_power.c` assumes an already enabled supply at RAILS
+(`sample()`), PHY_SUPPLIERS (G4 mode check), and QMP_POWER
+(`ylp_power_qmp()` → `hold(G4)`). The current `hold()` has no
+cold-enable branch. A mismatch can return `-EPROTO` even before
+QMP_POWER. Do not just change a comparison constant, bypass
+`sample()`, forge readiness or report unverified success.
+
+- If the supply is already enabled and valid at target entry, preserve
+  the inherited-power path, acquire this consumer's own RPMh reference
+  and verify completion and PMIC readiness.
+- If a valid disabled entry state is confirmed, add a state-dependent
+  cold-enable path consistently across all three stages, not only in
+  `hold()`. Verify the L4G/S7G dependency, shared consumers and board
+  electrical constraints first. Set MODE, VOLT and EN in the
+  target-validated sequence, await completion and read back stable
+  power before initializing QMP. Same-value MODE=7 → VOLT=912 → EN=1
+  requests succeeded on the development unit with power already on;
+  that is **not** validation of a cold ramp on a second unit.
+  Apply the same state-based reasoning to other supplies, without
+  lowering or withdrawing another consumer's shared vote.
+- For contradictory readbacks, resource/constraint mismatches or failed
+  requests, retain the raw state and completed prefix; diagnose the
+  specific provider or state-machine step. Do not guess voltages or
+  blindly withdraw votes. Writing the root volume through another route
+  does not repair loader power handoff.
+- Update the target revision's U-Boot patch and affected file digest
+  manifests and artifact pairing (see [contributing](../CONTRIBUTING.md)).
+  Exercise enabled, valid-disabled, shared-rail, invalid-readback and
+  failed-request cases offline; rebuild the matched BM01, control DTB and
+  ARMd carrier. With owner authorization, test cold and warm boots on
+  the target unit, QMP readiness, UFS link and read-only GPT access,
+  followed by Linux handoff and root boot. Separate model results from
+  physical acceptance. Do not modify ABL, EFISP, Gunyah or GPT. The
+  current public sources do not establish cross-device hardware validation
+  of this proposed cold-enable path.
+
 ## 6. Deliver paired artifacts and evidence
 
 Record the project and upstream commits, toolchain, configuration, device
