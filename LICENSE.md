@@ -38,6 +38,9 @@ notices, copyright lines and SPDX identifiers with each file.
   U-Boot source. The root selector, early USB script, policy and service
   templates have no separate license declaration.
 * **pogo/** — GPL-2.0-only as marked in the Python sources.
+* **reproduce/board-inputs/pcm40-tools/** — Project-owned offline generation
+  scripts use GPL-2.0-only. External stock inputs and derived private outputs
+  are not included or granted redistribution rights by these scripts.
 * **tools/** — The preparation, build, DT check and test scripts specify
   GPL-2.0-only. The diagnostic helper has no separate license declaration.
 * **nixos/media/** — The microphone array, PipeWire bridge and voice

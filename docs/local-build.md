@@ -83,7 +83,7 @@ orientation, DP and the three microphones. The flash stays disabled.
 原厂 FDT、引导控制树和预览 DTB 均不能代替。最终板树含横屏三摄、DP、三麦，
 闪光灯保持禁用。
 
-Use the [PCM40 source and local input guide](../reproduce/board-inputs/README.md). Place all 23 [PCM40 inputs](../kernel/pcm40/base.sha256) under
+Use the [PCM40 source and local input guide](../reproduce/board-inputs/README.md) and [offline generators](../reproduce/board-inputs/pcm40-tools/README.md). Place all 23 [PCM40 inputs](../kernel/pcm40/base.sha256) under
 `$WORK/seed/pcm`. These include the protected speaker graph and tuning.
 Do not substitute defaults. The [module builder](../tools/daily/modules.sh)
 checks the 24 [patched files](../kernel/pcm40/result.sha256), builds
@@ -91,7 +91,7 @@ PCM40, Pogo, USB and the volatile Bluetooth identity provider against
 the same object tree, then stages the 37 early modules and release.
 The provider checks a local signed record at runtime. No record is included.
 
-按[PCM40 基件和本机校准生成指南](../reproduce/board-inputs/README.md)把同板 PCM40 的 23 个基件放入 `$WORK/seed/pcm`。保留受保护的扬声器图和
+按[PCM40 基件和本机校准生成指南](../reproduce/board-inputs/README.md)及[完整离线生成流程](../reproduce/board-inputs/pcm40-tools/README.md)把同板 PCM40 的 23 个基件放入 `$WORK/seed/pcm`。保留受保护的扬声器图和
 调校参数，禁止使用猜测值。脚本核对补丁后的 24 项、四个外置模块与 37 项
 早期模块的来源。MACBT 在运行时读取本机签名记录，仓库不含记录。
 
